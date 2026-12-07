@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from _exits import WorkerExit, process_exit, typed, worker_env
+from _exits import WorkerExit, matching, matching_text, process_exit, typed, worker_env
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github/scripts/check_release_version.py"
@@ -199,14 +199,15 @@ def test_a_tag_of_another_form_cannot_be_checked(repo, tmp_path, tag):
 
 
 def test_a_directory_outside_any_repo_cannot_be_checked(tmp_path):
-    """说明里转述 git 自己的报错：期望取自同一个环境里现场执行的同一条 git 命令。"""
+    """说明里转述 git 自己的报错：期望取自同一个环境里现场执行的同一条 git 命令。git 的报错原文随 git 的版本与区域设置而变，这一次
+    执行只按要素比：退出码不是 0、标准输出为空、标准错误有非空白的内容。"""
     outside = tmp_path / "plain"
     outside.mkdir()
-    git = subprocess.run(["git", "-C", str(outside), "rev-parse", "--show-toplevel"], env=_env(tmp_path),
-                         capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    assert git.returncode != 0 and git.stderr.strip(), "前提：tmp_path 之下不是仓库"
+    git = process_exit(["git", "-C", str(outside), "rev-parse", "--show-toplevel"], env=_env(tmp_path))
+    assert typed(git) == WorkerExit(matching("不是 0 的退出码", lambda code: code != 0), "",
+                                    matching_text(r"(?s).*\S.*")), "前提：tmp_path 之下不是仓库"
     assert _check(outside, "v1.5.0", tmp_path) == WorkerExit(
-        2, "", f"::error::执行 git rev-parse --show-toplevel 失败：{git.stderr.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用\n")
+        2, "", f"::error::执行 git rev-parse --show-toplevel 失败：{git.err.strip()}。请在这个仓库的检出里执行（工作流里排在取代码之后），并确认 git 可用\n")
 
 
 # PATH 上放的 git：None 即没有；不能执行的文件；可以执行、首行指向不存在的解释器的脚本（execve 报的同是「没有这个文件」）

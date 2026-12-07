@@ -57,12 +57,11 @@ _DESCRIPTION = "说明\udc00"
 @pytest.fixture
 def cli(tmp_path):
     """在 tmp_path 下执行 `python -m gherkai_cli <参数…>` 的函数：返回 (退出码, 标准输出的字节, 标准错误的字节)。两个引擎都指向假
-    worker；不继承宿主的 gherkai 配置与输出流编码的设置，输出流编码只由调用时给的 `encoding` 定。"""
+    worker；不继承宿主输出流编码的设置，输出流编码只由调用时给的 `encoding` 定（gherkai 读的环境变量已由共用的测试环境去掉）。"""
     script = tmp_path / "fake_worker.py"
     script.write_text(_FAKE_WORKER, encoding="utf-8")
     (tmp_path / "n.feature").write_text("@engine:novaact\nFeature: f\n  Scenario: s\n    When 输入表情 x\n", encoding="utf-8")
-    base = {k: v for k, v in os.environ.items()
-            if not k.startswith("GHERKAI_") and k not in ("PYTHONIOENCODING", "PYTHONUTF8", "NOVA_ACT_TIMEOUT_S")}
+    base = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
 
     def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> tuple[int, bytes, bytes]:
         env = dict(base, PYTHONIOENCODING=encoding)
@@ -86,8 +85,14 @@ def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(cli):
     """`list-deterministic --json`：以 0 结束、标准错误为空；不成对的代理项在标准输出的字节里是 `\\udc00` 这样的转义，整份输出按 UTF-8
     解码之后恰是一个标准 JSON 值加一个换行（`json_doc`），读出的值连同类型与自述里的相同。"""
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json")
-    assert (rc, err) == (0, b"")
-    assert b"\\ud800-\\udbff][\\udc00-\\udfff]" in out and b"\\u8bf4" not in out  # 写不出的转义，写得出的中文照原样
+    # 写不出的代理项写成转义，写得出的中文照原样
+    assert (rc, out.decode("utf-8"), err) == (0, (
+        '{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
+        '      "pattern": "^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$",\n'
+        '      "description": "说明\\udc00",\n'
+        '      "example": "When 输入表情 x",\n'
+        '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n            "web"\n'
+        '          ]\n        }\n      ]\n    }\n  ]\n}\n'), b"")
     assert json_doc(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
@@ -152,11 +157,10 @@ def test_plan_writes_the_annotation_with_a_lone_surrogate_as_an_escape(cli):
 def test_list_engines_json_reads_back_with_both_engines_available(cli):
     """`list-engines --json`：能力自述里有不成对的代理项的引擎照常判为可用，以 0 结束、标准错误为空，输出读得回。"""
     rc, out, err = cli("list-engines", "--json")
-    assert (rc, err) == (0, b"")
-    assert json_doc(out.decode("utf-8")) == [
+    assert (rc, json_doc(out.decode("utf-8")), err) == (0, [
         {"engine": engine, "available": True, "cmd": [sys.executable, cli.script, "ok", engine], "cwd": None,
          "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None, "reason": None}
-        for engine in ("midscene", "novaact")]
+        for engine in ("midscene", "novaact")], b"")
 
 
 def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
@@ -168,8 +172,7 @@ def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
     rc, out, err = cli("plan", "n.feature", encoding="ascii")
     assert (rc, out.decode("ascii"), err) == (0, _PLAN_IN_ASCII, b"")
     rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
-    assert (rc, err) == (0, b"")
-    assert json_doc(out.decode("ascii")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+    assert (rc, json_doc(out.decode("ascii")), err) == (0, {"engine": "novaact", "deterministic_steps": [_listed_step()]}, b"")
 
 
 @pytest.mark.parametrize("argv", [("--help",), ("plan", "--help")])
@@ -188,13 +191,12 @@ def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cl
     """标准错误与标准输出是同一种写法：编码是 ASCII 时，worker 输出里的拉丁字母扩展区字符与基本平面之外的字符同样写成 `\\uXXXX`（后者
     写成一对代理项的转义），不是解释器缺省的 `\\xNN` 与 `\\UNNNNNNNN`。这里是 plan 降级那一句：匹配查询的输出不是 JSON，句末引出它的开头。"""
     rc, out, err = cli("plan", "n.feature", encoding="ascii", novaact_mode="match_not_json")
-    assert rc == 0
-    assert err.decode("ascii") == (
+    assert (rc, out.decode("ascii"), err.decode("ascii")) == (
+        0, _PLAN_IN_ASCII.replace(_PLAN_ANNOTATION_IN_ASCII, ""),  # 那一步没有标注
         "\\uff08\\u6807\\u6ce8\\u964d\\u7ea7\\uff09\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027\\u547d\\u4e2d\\u67e5\\u8be2"
         "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684"
         "\\u786e\\u5b9a\\u6027 step \\u67e5\\u8be2\\u8f93\\u51fa\\u975e JSON\\uff1a\\u300ccaf\\u00e9 \\ud83d\\ude00 "
         "\\u4e0d\\u662f JSON\\u300d\n")
-    assert out.decode("ascii") == _PLAN_IN_ASCII.replace(_PLAN_ANNOTATION_IN_ASCII, "")  # 那一步没有标注
 
 
 def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_path):

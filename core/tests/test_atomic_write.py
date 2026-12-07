@@ -8,8 +8,10 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,7 +22,7 @@ from gherkai_core.adapters._atomic import atomic_write_json, atomic_write_text
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import json_doc  # noqa: E402
+from _exits import Dir, File, Raised, matching_text, outcome, tree, typed  # noqa: E402
 
 _HTML_READER = r"""
 import json, sys, pathlib
@@ -72,10 +74,18 @@ def test_json_round_trip_and_default_mode_readable_by_others(tmp_path):
     而 tmp 文件本身是 0600——不显式 chmod 就会静默变 owner-only。"""
     path = tmp_path / "manifest.json"
     atomic_write_json(path, {"schema_version": 1, "中文": ["a", 2]})
-    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {"schema_version": 1, "中文": ["a", 2]}
-    assert path.read_bytes().decode("utf-8").startswith("{\n  ")  # indent=2，与全仓落盘口径一致
-    assert "中文" in path.read_bytes().decode("utf-8")            # ensure_ascii=False
-    assert path.stat().st_mode & 0o044, oct(path.stat().st_mode & 0o777)
+    # indent=2 与 ensure_ascii=False，与全仓落盘口径一致；目录里只有目标文件，没有留下 tmp
+    assert tree(tmp_path) == {
+        ".": Dir(),
+        "manifest.json": File(('{\n'
+                               '  "schema_version": 1,\n'
+                               '  "中文": [\n'
+                               '    "a",\n'
+                               '    2\n'
+                               '  ]\n'
+                               '}').encode("utf-8")),
+    }
+    assert path.stat().st_mode & 0o777 == 0o644, oct(path.stat().st_mode & 0o777)
 
 
 def test_mode_can_be_narrowed(tmp_path):
@@ -96,17 +106,18 @@ def test_target_name_at_name_max_still_writable(tmp_path):
     path = tmp_path / ("x" * (name_max - len(".json")) + ".json")
     assert len(path.name) == name_max, len(path.name)
     atomic_write_json(path, {"scope_id": "顶到上限的落点名"})
-    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {"scope_id": "顶到上限的落点名"}
-    assert not list(tmp_path.glob("*.tmp"))
+    assert tree(tmp_path) == {".": Dir(), path.name: File('{\n  "scope_id": "顶到上限的落点名"\n}'.encode("utf-8"))}
 
 
 def test_failed_replace_leaves_no_tmp_behind(tmp_path):
     """写失败（这里让目标是个目录，os.replace 必然失败）时 tmp 要清掉、异常照常冒泡——不留残骸给 glob 到。"""
     target = tmp_path / "occupied"
     target.mkdir()
-    with pytest.raises(OSError):
-        atomic_write_text(target, "x")
-    assert not list(tmp_path.glob("*.tmp"))
+    # 异常的整句里有 tmp 文件名，其中 8 个字符是 mkstemp 随机取的、用例固定不了：只这一段按要素比
+    assert typed(outcome(atomic_write_text, target, "x")) == Raised(IsADirectoryError, matching_text(
+        re.escape(f"[Errno {errno.EISDIR}] {os.strerror(errno.EISDIR)}: '{target}.")
+        + "[a-z0-9_]{8}" + re.escape(f".tmp' -> '{target}'")))
+    assert tree(tmp_path) == {".": Dir(), "occupied": Dir()}
 
 
 @pytest.mark.parametrize("step", ["mkstemp", "replace"])
@@ -115,7 +126,6 @@ def test_einval_from_a_directory_being_removed_reads_as_not_found(step, gone, tm
     """所在的目录正被删去时，建临时文件或改名得到的可能是 EINVAL 而不是「不存在」（macOS 的 APFS，见 `hit_vanished_dir`）。目录已不在
     的，原子写以「不存在」报出；目录还在的，EINVAL 原样抛出、不吞成「不存在」。注入只换出错的那一步：按 gone 先真的删去目录，再以
     EINVAL 失败。"""
-    import errno
     import shutil
     import tempfile
 
@@ -128,12 +138,13 @@ def test_einval_from_a_directory_being_removed_reads_as_not_found(step, gone, tm
         raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
 
     monkeypatch.setattr(tempfile if step == "mkstemp" else os, step, fail)
+    got = outcome(atomic_write_text, directory / "run_state.json", "x")
+    einval = Raised(OSError, f"[Errno {errno.EINVAL}] {os.strerror(errno.EINVAL)}")
     if gone:
-        with pytest.raises(FileNotFoundError):
-            atomic_write_text(directory / "run_state.json", "x")
-        assert not directory.exists()
+        assert (got, Raised.of(got.error.__cause__)) == (
+            Raised(FileNotFoundError, f"[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: '{directory / 'run_state.json'}'"),
+            einval)
+        assert tree(tmp_path) == {".": Dir()}
     else:
-        with pytest.raises(OSError) as e:
-            atomic_write_text(directory / "run_state.json", "x")
-        assert e.value.errno == errno.EINVAL and not isinstance(e.value, FileNotFoundError)
-        assert os.listdir(directory) == []  # 临时文件已清掉
+        assert got == einval
+        assert tree(directory) == {".": Dir()}  # 临时文件已清掉

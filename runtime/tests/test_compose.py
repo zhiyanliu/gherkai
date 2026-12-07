@@ -1,8 +1,10 @@
-"""compose（组合根逻辑）单测：零费用；除带 `real_filesystem` 标记、真起一个建 run 的子进程核对锁持有到进程退出的那一例之外，
-不起任何子进程。"""
+"""compose（组合根逻辑）单测：零费用。拉起 worker 的用例多数换掉 subprocess.run、不起子进程；要核真实拉起行为的几例起真实的子进程：
+起不来时的各种 OSError、坏的 NOVA_ACT_TIMEOUT_S 不影响导入、假 worker 自称别的引擎，与带 `real_filesystem` 标记、核对锁持有到进程
+退出的那一例。"""
 from __future__ import annotations
 
 import dataclasses
+import errno
 import json
 import os
 import signal
@@ -21,11 +23,19 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome, spawns, typed  # noqa: E402
+from _exits import Raised, WorkerExit, json_doc, outcome, process_exit, spawns, tree, typed  # noqa: E402
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
 _CLI = "1.5.0"
+
+
+@pytest.fixture(autouse=True)
+def _host_without_owned_worker_env(monkeypatch):
+    """执行测试的机器上不带组合根拥有的 worker 环境变量（共用的测试环境只去掉其中的 GHERKAI_STEPS_DIR）：交给 worker 的环境相对本进程
+    环境的差量（见 `_env_change`）因此不随机器变。用例要宿主带着某一个时自己再设。"""
+    for key in ("GHERKAI_NO_ARTIFACTS", "GHERKAI_EXTRA_HTTP_HEADERS", "GHERKAI_SESSION_WARMUP_URL", "RUN_ID"):
+        monkeypatch.delenv(key, raising=False)
 
 
 # dev 环境里 midscene 恒走定位链第一级（env 覆写）——它没有已安装的 npm 包、也没有 PATH 上的 bin
@@ -44,24 +54,24 @@ def test_chain_level1_env_cmd_wins_with_optional_cwd(monkeypatch):
     """第一级 env 覆写最高优先（shlex 拆分）+ 可选配套 _CWD：contributor 指向 repo 内源码/自建 worker 走这里。"""
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "python -m my.worker --flag 'a b'")
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CWD", "/tmp/somewhere")
-    wc = compose.resolve_worker_cmd("novaact", version=None)
-    assert wc.cmd == ["python", "-m", "my.worker", "--flag", "a b"]  # shlex：带引号的整体是一个 arg
-    assert wc.cwd == "/tmp/somewhere"
-    assert "GHERKAI_WORKER_NOVAACT_CMD" in wc.source
+    # shlex：带引号的整体是一个 arg
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == compose.WorkerCmd(
+        cmd=["python", "-m", "my.worker", "--flag", "a b"], cwd="/tmp/somewhere", source="env GHERKAI_WORKER_NOVAACT_CMD")
 
 
 def test_chain_level1_env_cmd_without_cwd_gives_none(monkeypatch):
     # _CWD 是**可选**配套：不给则 cwd 为 None，即继承调用者 CWD（worker 不再有专属 cwd）
     monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "node worker.mjs")
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CWD", raising=False)
-    assert compose.resolve_worker_cmd("midscene", version=None).cwd is None
+    assert outcome(compose.resolve_worker_cmd, "midscene", version=None) == compose.WorkerCmd(
+        cmd=["node", "worker.mjs"], cwd=None, source="env GHERKAI_WORKER_MIDSCENE_CMD")
 
 
 def test_chain_level1_blank_env_falls_through(monkeypatch):
     # 空/纯空白的 env 值不算覆写（shlex 拆出空表）——否则 `export ...CMD=` 会把定位链整条掐死、只报 miss
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "   ")
-    wc = compose.resolve_worker_cmd("novaact", version=None)
-    assert wc.cmd == [sys.executable, "-m", "gherkai_worker_novaact"]  # 落到第二级
+    # 落到第二级
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == compose.WorkerCmd(
+        cmd=[sys.executable, "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
 
 
 # 定位链没有定位到时的两种指引，照现文手写：GHERKAI_WORKER_NOVAACT_CMD 是 'unterminated（引号不配对）时修正或取消它的那一句（值按
@@ -102,11 +112,16 @@ def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
     assert (outcome(compose.resolve_worker_cmd, "novaact", version=None), outcome(compose.resolve_worker_cmd, "midscene", version=None)) == (
         Raised(compose.WorkerOverrideUnparsableError, _NOVAACT_OVERRIDE_UNPARSABLE), Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))
     with spawns() as spawned:
-        for engine, kind in (("midscene", compose.WorkerNotFoundError), ("novaact", compose.WorkerOverrideUnparsableError)):
-            for check in (compose.locate_engine(engine, cli_version=None), compose.check_engine(engine, cli_version=None, steps_dir=None)):
-                assert type(check.not_found) is kind and check.worker is None, engine
-                assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (False, True, None, None, None)
-        assert spawned == []
+        # 没有定位到时带的异常按确切类型与整句比，其余各项整份比
+        checks = [(dataclasses.replace(check, not_found=None), Raised.of(check.not_found), check.available, check.judged, check.reason)
+                  for engine in ("midscene", "novaact")
+                  for check in (compose.locate_engine(engine, cli_version=None),
+                                compose.check_engine(engine, cli_version=None, steps_dir=None))]
+    missed = {engine: compose.EngineCheck(engine=engine, worker=None, not_found=None, capabilities=None, failure=None)
+              for engine in ("midscene", "novaact")}
+    midscene = (missed["midscene"], Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND), False, True, None)
+    novaact = (missed["novaact"], Raised(compose.WorkerOverrideUnparsableError, _NOVAACT_OVERRIDE_UNPARSABLE), False, True, None)
+    assert (checks, spawned) == ([midscene, midscene, novaact, novaact], [])
 
 
 @pytest.mark.parametrize("failure, reason", [
@@ -128,12 +143,13 @@ def test_check_engine_located_but_unavailable_gives_the_fact_without_why_the_com
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "w x")
     monkeypatch.setattr(compose, "query_capabilities", lambda *a, **k: (_ for _ in ()).throw(failure))
     check = compose.check_engine("novaact", cli_version=None, steps_dir=None)
-    assert check.worker == compose.WorkerCmd(cmd=["w", "x"], cwd=None, source="env GHERKAI_WORKER_NOVAACT_CMD")
-    assert (check.available, check.judged, check.not_found, check.capabilities) == (False, True, None, None)
-    assert check.failure is failure and check.reason == reason
-    assert "没有用它执行" not in check.reason and compose.DATA_VERSIONS_MUST_MATCH not in check.reason
+    # 带的是那一次失败本身；原因不带「没有用它执行。」与固定话
+    assert (check, check.available, check.judged, check.reason) == (
+        compose.EngineCheck(engine="novaact", worker=compose.WorkerCmd(cmd=["w", "x"], cwd=None, source="env GHERKAI_WORKER_NOVAACT_CMD"),
+                            not_found=None, capabilities=None, failure=failure),
+        False, True, reason)
     if isinstance(failure, compose.WorkerProtocolMismatchError):
-        assert str(failure) == f"{reason}，没有用它执行。{compose.DATA_VERSIONS_MUST_MATCH}"
+        assert str(failure) == f"{reason}，没有用它执行。数据版本相同的两方才能一起使用。"
     elif isinstance(failure, compose.WorkerIncompatibleError):
         assert str(failure) == f"{reason}。没有用它执行。"
 
@@ -144,12 +160,15 @@ def test_check_engine_available_and_locate_only(monkeypatch, tmp_path):
     asked: list = []
     caps = {"engine": "midscene"}
     monkeypatch.setattr(compose, "query_capabilities", lambda engine, *, cli_version, steps_dir: asked.append(steps_dir) or caps)
+    worker = compose.WorkerCmd(cmd=["node", "w.mjs"], cwd=None, source="env GHERKAI_WORKER_MIDSCENE_CMD")
     check = compose.check_engine("midscene", cli_version=None, steps_dir=str(tmp_path))
-    assert (check.available, check.judged, check.capabilities, check.failure, check.reason) == (True, True, caps, None, None)
-    assert asked == [str(tmp_path)]
+    assert (check, check.available, check.judged, check.reason, asked) == (
+        compose.EngineCheck(engine="midscene", worker=worker, not_found=None, capabilities={"engine": "midscene"}, failure=None),
+        True, True, None, [str(tmp_path)])
     located = compose.locate_engine("midscene", cli_version=None)
-    assert located.worker.cmd == ["node", "w.mjs"] and (located.available, located.judged) == (False, False)
-    assert asked == [str(tmp_path)]
+    assert (located, located.available, located.judged, located.reason, asked) == (
+        compose.EngineCheck(engine="midscene", worker=worker, not_found=None, capabilities=None, failure=None),
+        False, False, None, [str(tmp_path)])
 
 
 def test_chain_level2_same_venv_module_no_wrapper(monkeypatch):
@@ -158,29 +177,25 @@ def test_chain_level2_same_venv_module_no_wrapper(monkeypatch):
     **无包装层**是硬要求：EVENTS_FD 经 pass_fds 只到被直接 spawn 的那个进程（ADR 0024 三通道）——
     故这一级恒是 `python -m`，不是任何脚本/wrapper。
     """
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
-    wc = compose.resolve_worker_cmd("novaact", version=None)
-    assert wc.cmd == [sys.executable, "-m", "gherkai_worker_novaact"]
-    assert wc.cwd is None and "gherkai_worker_novaact" in wc.source
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == compose.WorkerCmd(
+        cmd=[sys.executable, "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
 
 
 def test_chain_level3_path_executable(monkeypatch):
     # 第二级 miss（非 Python 引擎 / 包没装）→ 第三级 PATH 可执行 `gherkai-worker-<engine>`
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose.shutil, "which",
                         lambda n: "/usr/local/bin/gherkai-worker-midscene" if n == "gherkai-worker-midscene" else None)
-    wc = compose.resolve_worker_cmd("midscene", version=None)
-    assert wc.cmd == ["/usr/local/bin/gherkai-worker-midscene"] and wc.cwd is None
-    assert "PATH" in wc.source
+    assert outcome(compose.resolve_worker_cmd, "midscene", version=None) == compose.WorkerCmd(
+        cmd=["/usr/local/bin/gherkai-worker-midscene"], cwd=None, source="PATH 可执行 gherkai-worker-midscene")
 
 
 def test_chain_level2_skipped_when_module_missing(monkeypatch):
     # Python 引擎的第二级只在 find_spec 命中时用（否则继续往下）——防「包没装也拼 -m」拼出必崩的 cmd
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which",
                         lambda n: "/opt/bin/gherkai-worker-novaact" if n == "gherkai-worker-novaact" else None)
-    assert compose.resolve_worker_cmd("novaact", version=None).cmd == ["/opt/bin/gherkai-worker-novaact"]
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == compose.WorkerCmd(
+        cmd=["/opt/bin/gherkai-worker-novaact"], cwd=None, source="PATH 可执行 gherkai-worker-novaact")
 
 
 def test_chain_level4_uvx_only_on_pure_release(monkeypatch):
@@ -188,15 +203,12 @@ def test_chain_level4_uvx_only_on_pure_release(monkeypatch):
     不是兼容判断，ADR 0037 决策 7「发行版本作为取哪一份的缺省」）。
     midscene **没有第四级**——fd 预演实测 npx 把 EVENTS_FD 换成 npm 自己的 FIFO（写即 EBADF、事件全丢），
     即使 npx 在 PATH、版本纯净，也直接 miss 报安装指引（ADR 0037 决策 3「预演不过则降为报错 + 安装指引」）。"""
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: f"/bin/{n}" if n in ("uvx", "npx") else None)
-    nova = compose.resolve_worker_cmd("novaact", version="1.4.0")
-    assert nova.cmd == ["uvx", "gherkai-worker-novaact==1.4.0"]
-    with pytest.raises(compose.WorkerNotFoundError) as ei:
-        compose.resolve_worker_cmd("midscene", version="1.4.0")
-    assert "npm i -g @gherkai/worker-midscene" in str(ei.value)
+    assert (outcome(compose.resolve_worker_cmd, "novaact", version="1.4.0"),
+            outcome(compose.resolve_worker_cmd, "midscene", version="1.4.0")) == (
+        compose.WorkerCmd(cmd=["uvx", "gherkai-worker-novaact==1.4.0"], cwd=None, source="uvx 兜底拉起（版本 1.4.0）"),
+        Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))
 
 
 @pytest.mark.parametrize("dev_version", ["1.4.0.post10.dev0+abc123.dirty", "1.4.0.dev1", "1.4.0.post3",
@@ -206,12 +218,10 @@ def test_chain_level4_skipped_on_non_release_version(monkeypatch, dev_version):
 
     否则 contributor 在 dev 版下会拿到「uvx 解析不到这个版本」的难懂网络错误，而不是「worker 没装、这样装」。
     """
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     # 只有 uvx 在 PATH（worker bin 不在）→ 前三级全 miss，第四级是否成立全看版本
     monkeypatch.setattr(compose.shutil, "which", lambda n: f"/bin/{n}" if n == "uvx" else None)
-    with pytest.raises(compose.WorkerNotFoundError):
-        compose.resolve_worker_cmd("novaact", version=dev_version)
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=dev_version) == Raised(compose.WorkerNotFoundError, _NOVAACT_NOT_FOUND)
 
 
 def test_chain_level4_skipped_when_cli_version_unknown(monkeypatch):
@@ -227,50 +237,47 @@ def test_chain_level4_skipped_when_cli_version_unknown(monkeypatch):
 
     monkeypatch.setattr(importlib.metadata.Distribution, "from_name", classmethod(lambda cls, name: _PureRelease()))
     assert importlib.metadata.version("gherkai-runtime") == "1.5.0"  # 替换确实生效
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: f"/bin/{n}" if n == "uvx" else None)
-    with pytest.raises(compose.WorkerNotFoundError):
-        compose.resolve_worker_cmd("novaact", version=None)
+    assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == Raised(compose.WorkerNotFoundError, _NOVAACT_NOT_FOUND)
 
 
-def test_cli_version_reaches_level4_from_every_entry(monkeypatch, fresh_caps_cache):
+def test_cli_version_reaches_level4_from_every_entry(monkeypatch):
     """组合根的四个拉起入口都把调用点给的命令行工具发行版本交给定位链第四级：装配引擎（build_engines）、能力自述、停止宽限下限
     的查询（缓存没命中、要真去问时）与匹配查询。"""
     import subprocess
 
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: f"/bin/{n}" if n == "uvx" else None)
-    assert compose.build_engines(cli_version="1.5.2", run_id=_RUN_ID)["novaact"].cmd == ["uvx", "gherkai-worker-novaact==1.5.2"]
-    spawned: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: spawned.append(cmd) or _fake_caps_proc(
-        _caps_json() if "--capabilities" in cmd else b"[null]"))
-    compose.query_capabilities("novaact", cli_version="1.5.2")
+    uvx = ["uvx", "gherkai-worker-novaact==1.5.2"]
+    assert _assembled(compose.build_engines(cli_version="1.5.2", run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", uvx, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("_UnavailableEngine", Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))}
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json() if "--capabilities" in cmd else b"[null]"))
+    monkeypatch.setattr(subprocess, "run", runs)
+    asked = compose.query_capabilities("novaact", cli_version="1.5.2")
     compose._CAPABILITIES_CACHE.clear()  # 停止宽限下限的查询先找缓存：清掉之后它才真去问
-    assert compose.engine_min_grace("novaact", cli_version="1.5.2") == 150
-    compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version="1.5.2")
-    assert [c[:2] for c in spawned] == [["uvx", "gherkai-worker-novaact==1.5.2"]] * 3
+    assert (asked, compose.engine_min_grace("novaact", cli_version="1.5.2"),
+            compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version="1.5.2"), runs.calls) == (
+        _VALID_SELF_DESCRIPTION, 150, [None],
+        [(uvx + ["--capabilities"], _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, []))),
+         (uvx + ["--capabilities"], _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, []))),
+         (uvx + ["--match-steps"], _asked(({}, []), input=b'[{"keyword": null, "text": "x"}]', stdin=None))])
 
 
 def test_chain_level4_skipped_when_launcher_absent(monkeypatch):
     # 第二条件：uvx 不在 PATH → 跳过第四级、报安装指引
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    with pytest.raises(compose.WorkerNotFoundError):
-        compose.resolve_worker_cmd("novaact", version="1.4.0")
+    assert outcome(compose.resolve_worker_cmd, "novaact", version="1.4.0") == Raised(compose.WorkerNotFoundError, _NOVAACT_NOT_FOUND)
 
 
 def test_chain_all_miss_raises_with_install_hint(monkeypatch):
     """四级全 miss → WorkerNotFoundError 带引擎名 + 该引擎的安装指引 + env 覆写指引（退出码交调用点）。"""
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    with pytest.raises(compose.WorkerNotFoundError) as ei:
-        compose.resolve_worker_cmd("midscene", version=None)
-    e = ei.value
-    assert (type(e), str(e), e.engine) == (compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND, "midscene")
-    assert isinstance(e, RuntimeError)  # 既有「worker 起不来→RuntimeError」的调用点语义自动涵盖它
+    got = outcome(compose.resolve_worker_cmd, "midscene", version=None)
+    assert (got, got.error.engine) == (Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND), "midscene")
+    assert issubclass(compose.WorkerNotFoundError, RuntimeError)  # 既有「worker 起不来→RuntimeError」的调用点语义自动涵盖它
 
 
 def test_chain_novaact_miss_hint_is_python_side(monkeypatch):
@@ -282,17 +289,13 @@ def test_chain_novaact_miss_hint_is_python_side(monkeypatch):
 
 
 def test_resolve_worker_cmd_unknown_engine():
-    with pytest.raises(ValueError, match="未知引擎"):
-        compose.resolve_worker_cmd("nope", version=None)
+    assert outcome(compose.resolve_worker_cmd, "nope", version=None) == Raised(ValueError, "未知引擎：'nope'（可用：['midscene', 'novaact']）")
 
 
 def test_pure_release_predicate():
     # 第四级门槛的判据（PEP 440）：纯发行版才可能在 PyPI/npm 上
-    assert compose.is_pure_release("1.4.0") and compose.is_pure_release("1.4.0rc1")
-    assert not compose.is_pure_release("1.4.0.dev1")
-    assert not compose.is_pure_release("1.3.0.post10.dev0+f2efc49.dirty")
-    assert not compose.is_pure_release("1.4.0+dirty")
-    assert not compose.is_pure_release("not-a-version")
+    versions = ["1.4.0", "1.4.0rc1", "1.4.0.dev1", "1.3.0.post10.dev0+f2efc49.dirty", "1.4.0+dirty", "not-a-version"]
+    assert typed([compose.is_pure_release(v) for v in versions]) == [True, True, False, False, False, False]
 
 
 # ---- build_engines：cmd/cwd 走定位链 + env 注入 ----
@@ -301,42 +304,67 @@ def test_pure_release_predicate():
 _RUN_ID = "20261030T000000Z-abc123"
 
 
+def _env_change(env: dict[str, str] | None) -> tuple[dict[str, str], list[str]] | None:
+    """交给 worker 的一份环境相对本进程环境的整份差量：(新加或值不同的键与它的值, 去掉的键按名排序)；env 为 None（继承本进程环境）
+    时给 None。其余的键原样继承，所以期望只写这份差量：它不随宿主环境变，比对失败时也只显示差量，不把宿主的整份环境打进日志。"""
+    if env is None:
+        return None
+    return {k: v for k, v in env.items() if os.environ.get(k) != v}, sorted(set(os.environ) - set(env))
+
+
+def _assembled(engines: dict) -> dict:
+    """build_engines 给出的各引擎项的整份装配。拉起 worker 的引擎项是 (类型名, 拉起命令, 工作目录, 交给 worker 的环境相对本进程环境的
+    差量, worker 输出的落点)；包了事件记录的是 (类型名, 记到的事件库, 里面那一项)；一用即抛的占位项是 (类型名, 用它时抛出的异常)。"""
+    def leg(engine):
+        name = type(engine).__name__
+        if name == "_UnavailableEngine":
+            return (name, outcome(engine.run_scope, object()))
+        if name == "EventRecordingEngine":
+            return (name, engine._event_log, leg(engine._inner))
+        return (name, engine._cmd, engine._cwd, _env_change(engine._env), engine._log_sink)
+
+    return {name: leg(engine) for name, engine in engines.items()}
+
+
+# dev 环境里 novaact 命中定位链第二级（同 venv 模块）；midscene 取 midscene_env_cmd 给的覆写
+_NOVA_DEV_CMD = [sys.executable, "-m", "gherkai_worker_novaact"]
+_MIDSCENE_FAKE_CMD = ["node", "/fake/midscene-worker.mjs"]
+
+
 def test_build_engines_has_both_legs(midscene_env_cmd):
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    assert set(engines) == {"novaact", "midscene"}
     # cmd 来自定位链（不实际起进程，只查接线）：novaact 在 dev 命中第二级、midscene 命中 env 覆写
-    assert engines["novaact"].cmd == [sys.executable, "-m", "gherkai_worker_novaact"]
-    assert engines["midscene"].cmd == ["node", "/fake/midscene-worker.mjs"]
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_miss_leg_does_not_break_the_other(monkeypatch):
     """某引擎定位链 miss **不影响**另一个引擎项（ADR 0037 决策 3）：dev 下 midscene 未装是常态，
     novaact-only 的 run 必须照常运行；miss 的那个引擎项一用即抛 WorkerNotFoundError（带安装指引），
     **不是** resolver 的「未知引擎」（那会把「没装」误导成「拼错名」）。"""
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    assert set(engines) == {"novaact", "midscene"}  # 引擎名恒在册
-    assert engines["novaact"].cmd[-1] == "gherkai_worker_novaact"
-    with pytest.raises(compose.WorkerNotFoundError, match="npm i -g"):
-        engines["midscene"].run_scope(object())
+    # 引擎名恒在册
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("_UnavailableEngine", Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))}
 
 
 def test_build_engines_wraps_subprocess_legs_with_event_recorder_when_event_log_given(tmp_path: Path, monkeypatch, midscene_env_cmd):
     """event_log（ADR 0042 决策七）：两个真引擎项都包成 EventRecordingEngine（Engine port 形状不变、cmd 等成员转发）；定位 miss 的占位
     项不包，安装指引照常在 run_scope 时抛出；不传 event_log 时不包。"""
-    from gherkai_core.adapters.event_log import EventRecordingEngine, SqliteEventLog
+    from gherkai_core.adapters.event_log import SqliteEventLog
     log = SqliteEventLog(tmp_path / "events.db")
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, event_log=log)
-    assert all(isinstance(e, EventRecordingEngine) for e in engines.values())
-    assert engines["midscene"].cmd == ["node", "/fake/midscene-worker.mjs"]
-    assert not any(isinstance(e, EventRecordingEngine) for e in compose.build_engines(cli_version=None, run_id=_RUN_ID).values())
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
+    nova = ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None)
+    midscene = ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)
+    assert (_assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID, event_log=log)),
+            _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID))) == (
+        {"novaact": ("EventRecordingEngine", log, nova), "midscene": ("EventRecordingEngine", log, midscene)},
+        {"novaact": nova, "midscene": midscene})
+    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD")
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    engines2 = compose.build_engines(cli_version=None, run_id=_RUN_ID, event_log=log)
-    assert not isinstance(engines2["midscene"], EventRecordingEngine)
-    with pytest.raises(compose.WorkerNotFoundError, match="npm i -g"):
-        engines2["midscene"].run_scope(object())
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID, event_log=log)) == {
+        "novaact": ("EventRecordingEngine", log, nova),
+        "midscene": ("_UnavailableEngine", Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))}
 
 
 def test_events_db_path_and_local_event_log(tmp_path: Path):
@@ -373,8 +401,7 @@ def test_build_cloud_event_log_uses_the_injected_low_level_client(monkeypatch):
     monkeypatch.setattr(compose, "_make_ddb_client", _boom)
     client = _QueryRecorder()
     log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a", "b"], ddb_client=client)
-    assert isinstance(log, DdbEventLog) and log.records() == []
-    assert client.queried == [("t-events", "r1#a"), ("t-events", "r1#b")]
+    assert (type(log), log.records(), client.queried) == (DdbEventLog, [], [("t-events", "r1#a"), ("t-events", "r1#b")])
 
 
 def test_build_cloud_event_log_builds_a_low_level_client_for_the_given_region_and_profile(monkeypatch):
@@ -384,8 +411,7 @@ def test_build_cloud_event_log_builds_a_low_level_client_for_the_given_region_an
     monkeypatch.setattr(compose, "_make_ddb_client", lambda **kw: made.append(kw) or client)
     monkeypatch.setattr(compose, "_make_ddb_table", lambda *a, **kw: pytest.fail("events 表不用 Table 资源"))
     log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a"], region="eu-west-1", profile="p")
-    assert log.records() == [] and made == [{"region": "eu-west-1", "profile": "p"}]
-    assert client.queried == [("t-events", "r1#a")]
+    assert (log.records(), made, client.queried) == ([], [{"region": "eu-west-1", "profile": "p"}], [("t-events", "r1#a")])
 
 
 def test_build_cloud_event_log_reads_back_an_event_through_the_default_client(monkeypatch):
@@ -397,6 +423,8 @@ def test_build_cloud_event_log_reads_back_an_event_through_the_default_client(mo
 
     from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
     from gherkai_core.adapters.fargate_engine import events_pk
+    from gherkai_core.model import ScopeStarted
+    from gherkai_core.project import EventRecord
 
     for k, v in (("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing"), ("AWS_DEFAULT_REGION", "us-east-1")):
         monkeypatch.setenv(k, v)
@@ -411,44 +439,40 @@ def test_build_cloud_event_log_reads_back_an_event_through_the_default_client(mo
             "pk": {"S": events_pk("r1", "a")}, "seq": {"N": "1"}, "expires_at": {"N": str(1000 + EVENTS_TTL_S)},
             "body": {"S": '{"type":"scope_started","scopeId":"a","sessionId":"s"}'}})
         log = compose.build_cloud_event_log(events_table="t-events", run_id="r1", scope_ids=["a"], region="us-east-1")
-        assert [(r.scope_id, r.kind, r.seq, r.event.type, r.emit_ts) for r in log.records()] == [
-            ("a", "event", 1, "scope_started", 1000.0)]
+        assert typed(log.records()) == [EventRecord(
+            scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="s", type="scope_started"), emit_ts=1000.0,
+            exited=None, reason=None)]
 
 
 def test_build_engines_injects_extra_http_headers_env(monkeypatch, midscene_env_cmd):
     """extra_http_headers（ADR 0035 决策 4）→ 两 worker env 注 GHERKAI_EXTRA_HTTP_HEADERS（JSON）；
     不传则**不注入、且清掉宿主继承的同名值**（该键由组合根拥有，见 compose._COMPOSE_OWNED_WORKER_ENV）。"""
-    import json as _json
-
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, extra_http_headers={"ngrok-skip-browser-warning": "1"})
-    for name in ("novaact", "midscene"):
-        env = engines[name]._env
-        assert env is not None, name
-        assert _json.loads(env["GHERKAI_EXTRA_HTTP_HEADERS"]) == {"ngrok-skip-browser-warning": "1"}
-    # 宿主 shell 里有同名值时不传 headers：两个引擎项都必须建 env（非 None）且该键已被清掉。
-    # 断言不写成 `env2 is None or key not in env2`——env2 为 None 时那种写法空过，恰好照不出继承泄漏。
+    headers = '{"ngrok-skip-browser-warning": "1"}'
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID,
+                                            extra_http_headers={"ngrok-skip-browser-warning": "1"})) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None,
+                    ({"RUN_ID": _RUN_ID, "GHERKAI_EXTRA_HTTP_HEADERS": headers, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID, "GHERKAI_EXTRA_HTTP_HEADERS": headers}, []), None)}
+    # 宿主 shell 里有同名值时不传 headers：两个引擎项都建 env，该键已被清掉
     monkeypatch.setenv("GHERKAI_EXTRA_HTTP_HEADERS", '{"leaked": "1"}')
-    engines2 = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    for name in ("novaact", "midscene"):
-        env2 = engines2[name]._env
-        assert env2 is not None, name
-        assert "GHERKAI_EXTRA_HTTP_HEADERS" not in env2, name
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None,
+                    ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, ["GHERKAI_EXTRA_HTTP_HEADERS"]), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, ["GHERKAI_EXTRA_HTTP_HEADERS"]), None)}
 
 
 def test_build_engines_injects_steps_dir_env_both_legs(tmp_path: Path, monkeypatch, midscene_env_cmd):
     """steps_dir（ADR 0037 决策 4）→ **两个** worker 都注 GHERKAI_STEPS_DIR（两引擎扫同一目录、各取自己的
     扩展名）；不传则不注入、且清掉宿主继承的同名值（worker 只剩内建脚手架）。约定逻辑不进 worker。"""
-    steps = tmp_path / "steps"
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, steps_dir=steps)
-    for name in ("novaact", "midscene"):
-        assert engines[name]._env["GHERKAI_STEPS_DIR"] == str(steps), name
-    # 同上：宿主 env 有值时收紧成「env2 必非 None 且不含该键」，不用会空过的 or 写法
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID, steps_dir=tmp_path / "steps")) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None,
+                    ({"RUN_ID": _RUN_ID, "GHERKAI_STEPS_DIR": f"{tmp_path}/steps", "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID, "GHERKAI_STEPS_DIR": f"{tmp_path}/steps"}, []), None)}
+    # 同上：宿主 env 有值时两个引擎项都建 env，该键已被清掉
     monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")
-    engines2 = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    for name in ("novaact", "midscene"):
-        env2 = engines2[name]._env
-        assert env2 is not None, name
-        assert "GHERKAI_STEPS_DIR" not in env2, name
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, ["GHERKAI_STEPS_DIR"]), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, ["GHERKAI_STEPS_DIR"]), None)}
 
 
 def test_build_engines_scrubs_inherited_owned_env(monkeypatch, midscene_env_cmd):
@@ -458,30 +482,27 @@ def test_build_engines_scrubs_inherited_owned_env(monkeypatch, midscene_env_cmd)
     真实触发形态：提交时既无 `--steps-dir`、也无 `./steps`，于是 definition 里 steps_dir 为 None，而起 worker 的进程继承的环境里
     导出了 GHERKAI_STEPS_DIR——只做加法的注入会让 worker 加载那个目录，本 run 用到的确定性 step 集与 definition 不符、判定不可复现。
     """
-    import os
-
+    # 宿主值全部预置，下面的整份比对才覆盖整族
+    assert compose._COMPOSE_OWNED_WORKER_ENV == (
+        "GHERKAI_STEPS_DIR", "GHERKAI_NO_ARTIFACTS", "GHERKAI_EXTRA_HTTP_HEADERS", "GHERKAI_SESSION_WARMUP_URL", "RUN_ID")
     monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")
     monkeypatch.setenv("GHERKAI_NO_ARTIFACTS", "1")
     monkeypatch.setenv("GHERKAI_EXTRA_HTTP_HEADERS", '{"leaked": "1"}')
     monkeypatch.setenv("GHERKAI_SESSION_WARMUP_URL", "https://leaked/")
     monkeypatch.setenv("RUN_ID", "host-run")
-    assert {"GHERKAI_STEPS_DIR", "GHERKAI_NO_ARTIFACTS", "GHERKAI_EXTRA_HTTP_HEADERS", "GHERKAI_SESSION_WARMUP_URL",
-            "RUN_ID"} == set(compose._COMPOSE_OWNED_WORKER_ENV)  # 宿主值全部预置，下面的逐键断言才覆盖整族
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)  # 只给必给的 run id，其余都不传（即 definition 里都没有）
-    for name in ("novaact", "midscene"):
-        env = engines[name]._env
-        assert env["RUN_ID"] == _RUN_ID, name  # 宿主的 host-run 被入参覆盖
-        for key in set(compose._COMPOSE_OWNED_WORKER_ENV) - {"RUN_ID"}:
-            assert key not in env, (name, key)
-        assert env.get("PATH") == os.environ.get("PATH"), name  # 只清组合根拥有的键，其余（PATH/AWS 凭证等）照常继承
+    # 只清组合根拥有的键，其余（PATH、AWS 凭证等）照常继承；宿主的 host-run 被入参覆盖；Nova 另带一次 act 的超时（缺省 120 秒）
+    cleared = ["GHERKAI_EXTRA_HTTP_HEADERS", "GHERKAI_NO_ARTIFACTS", "GHERKAI_SESSION_WARMUP_URL", "GHERKAI_STEPS_DIR"]
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, cleared), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, cleared), None)}
 
 
 def test_resolver_known_and_unknown(midscene_env_cmd):
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
     resolver = compose.make_resolver(engines)
     assert resolver("novaact") is engines["novaact"]
-    with pytest.raises(ValueError, match="未知引擎"):
-        resolver("nope")
+    assert outcome(resolver, "nope") == Raised(ValueError, "未知引擎 'nope'（支持 midscene/novaact）")
 
 
 def test_load_feature_uri_is_given_path_normalized(tmp_path: Path, monkeypatch):
@@ -490,20 +511,17 @@ def test_load_feature_uri_is_given_path_normalized(tmp_path: Path, monkeypatch):
     feat.parent.mkdir(parents=True)
     feat.write_text("Feature: x\n  Scenario: y\n    When \"做点啥\"\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    fs = compose.load_feature(Path("./features/demo.feature"))
-    assert isinstance(fs, FeatureSource)
-    assert fs.uri == "features/demo.feature"
-    assert "Scenario: y" in fs.text
+    text = "Feature: x\n  Scenario: y\n    When \"做点啥\"\n"
+    assert typed(compose.load_feature(Path("./features/demo.feature"))) == FeatureSource(uri="features/demo.feature", text=text)
     monkeypatch.chdir(tmp_path / "features")
-    assert compose.load_feature(Path("../features/demo.feature")).uri == "../features/demo.feature"
+    assert typed(compose.load_feature(Path("../features/demo.feature"))) == FeatureSource(uri="../features/demo.feature", text=text)
 
 
 def test_load_feature_absolute_path_stays_absolute(tmp_path: Path):
     # 绝对路径给绝对路径（不做 relative_to 任何根、不 resolve 符号链接）
     outside = tmp_path / "other.feature"
     outside.write_text("Feature: z\n", encoding="utf-8")
-    fs = compose.load_feature(outside)
-    assert fs.uri == str(outside)
+    assert typed(compose.load_feature(outside)) == FeatureSource(uri=f"{tmp_path}/other.feature", text="Feature: z\n")
 
 
 def test_no_repo_root_consumer_remains():
@@ -522,34 +540,30 @@ def test_build_engines_injects_artifact_dirs_symmetrically(tmp_path: Path, midsc
     nova_dir = tmp_path / "r1" / "nova-trajectories"
     mid_dir = tmp_path / "r1" / "midscene-run"
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, nova_logs_dir=nova_dir, midscene_run_dir=mid_dir)
-    assert engines["novaact"]._env["NOVA_LOGS_DIR"] == str(nova_dir)
-    assert engines["midscene"]._env["MIDSCENE_RUN_DIR"] == str(mid_dir)
-    # 完整继承 os.environ（叠加而非替换）——否则 worker 丢 AWS 凭证等
-    import os
-    assert engines["midscene"]._env.get("PATH") == os.environ.get("PATH")
+    # 完整继承 os.environ（叠加而非替换，差量里没有去掉的键）——否则 worker 丢 AWS 凭证等
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, (
+            {"NOVA_LOGS_DIR": f"{tmp_path}/r1/nova-trajectories", "RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, (
+            {"MIDSCENE_RUN_DIR": f"{tmp_path}/r1/midscene-run", "RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_no_dirs_injects_no_artifact_dir_env(monkeypatch, midscene_env_cmd):
     # 不传落点：两个引擎都不注落点 env（回落 SDK 默认），但 env 照常新建——必给的 RUN_ID 恒要注入，
-    # 其余继承 os.environ（PATH/AWS 凭证等），不是整份替换。
-    import os
-
+    # 其余继承 os.environ（PATH/AWS 凭证等），不是整份替换
     monkeypatch.delenv("NOVA_LOGS_DIR", raising=False)
     monkeypatch.delenv("MIDSCENE_RUN_DIR", raising=False)
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    for name in ("novaact", "midscene"):
-        env = engines[name]._env
-        assert env["RUN_ID"] == _RUN_ID, name
-        assert "NOVA_LOGS_DIR" not in env and "MIDSCENE_RUN_DIR" not in env, name
-        assert env.get("PATH") == os.environ.get("PATH"), name
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_nova_always_has_act_timeout(midscene_env_cmd):
     # Nova env **恒非 None**：即便无产物落点，组合根也要注入 NOVA_ACT_TIMEOUT_S（双端同源，ADR 0024 grace 硬约束）——
     # worker 读它作 act timeout、自报的 grace 下限也按同一个注入值算，消除两处独立 120 的漂移。
-    engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    assert engines["novaact"]._env is not None
-    assert engines["novaact"]._env["NOVA_ACT_TIMEOUT_S"] == str(compose.nova_act_timeout_s())
+    # 没有设环境变量时取缺省值 120
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID))["novaact"] == (
+        "SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None)
 
 
 def test_build_engines_never_injects_artifact_s3_env(tmp_path: Path, midscene_env_cmd):
@@ -558,9 +572,12 @@ def test_build_engines_never_injects_artifact_s3_env(tmp_path: Path, midscene_en
     nova_dir = tmp_path / "rid" / "nova-trajectories"
     mid_dir = tmp_path / "rid" / "midscene-run"
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, nova_logs_dir=nova_dir, midscene_run_dir=mid_dir)
-    for eng in ("novaact", "midscene"):
-        assert "ARTIFACT_S3_BUCKET" not in engines[eng]._env
-        assert "ARTIFACT_S3_PREFIX" not in engines[eng]._env
+    # 差量里只有本机落点、RUN_ID 与 Nova 的超时，没有 ARTIFACT_S3_BUCKET / ARTIFACT_S3_PREFIX
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, (
+            {"NOVA_LOGS_DIR": f"{tmp_path}/rid/nova-trajectories", "RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, (
+            {"MIDSCENE_RUN_DIR": f"{tmp_path}/rid/midscene-run", "RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_region_profile_override_env(tmp_path: Path, monkeypatch, midscene_env_cmd):
@@ -574,9 +591,14 @@ def test_build_engines_region_profile_override_env(tmp_path: Path, monkeypatch, 
         cli_version=None, run_id=_RUN_ID, nova_logs_dir=nova_dir, midscene_run_dir=mid_dir,
         region="us-west-2", profile="cli-prof",  # --region west / --profile cli-prof
     )
-    for eng in ("novaact", "midscene"):
-        assert engines[eng]._env["AWS_REGION"] == "us-west-2"    # 参数覆盖 env，非继承的 east
-        assert engines[eng]._env["AWS_PROFILE"] == "cli-prof"    # profile 同理覆盖
+    # 参数覆盖 env，非继承的 east 与 shell-prof
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, (
+            {"NOVA_LOGS_DIR": f"{tmp_path}/rid/nova-trajectories", "RUN_ID": _RUN_ID, "AWS_REGION": "us-west-2",
+             "AWS_PROFILE": "cli-prof", "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, (
+            {"MIDSCENE_RUN_DIR": f"{tmp_path}/rid/midscene-run", "RUN_ID": _RUN_ID, "AWS_REGION": "us-west-2",
+             "AWS_PROFILE": "cli-prof"}, []), None)}
 
 
 def test_build_engines_region_profile_none_preserve_inherited(tmp_path: Path, monkeypatch, midscene_env_cmd):
@@ -586,8 +608,11 @@ def test_build_engines_region_profile_none_preserve_inherited(tmp_path: Path, mo
     monkeypatch.setenv("AWS_PROFILE", "inherited-prof")
     nova_dir = tmp_path / "rid" / "nova-trajectories"
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, nova_logs_dir=nova_dir, region=None, profile=None)
-    assert engines["novaact"]._env["AWS_REGION"] == "eu-central-1"      # 原样继承、未被抹掉
-    assert engines["novaact"]._env["AWS_PROFILE"] == "inherited-prof"
+    # 原样继承、未被抹掉：差量里没有 AWS_REGION 与 AWS_PROFILE
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, (
+            {"NOVA_LOGS_DIR": f"{tmp_path}/rid/nova-trajectories", "RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_region_profile_injected_without_artifact_dirs_both_legs(monkeypatch, midscene_env_cmd):
@@ -597,9 +622,12 @@ def test_build_engines_region_profile_injected_without_artifact_dirs_both_legs(m
     monkeypatch.setenv("AWS_REGION", "us-east-1")
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, region="ap-southeast-1", profile="cli-prof")  # 无 dirs
-    for eng in ("novaact", "midscene"):
-        assert engines[eng]._env["AWS_REGION"] == "ap-southeast-1"  # 参数覆盖继承的 east
-        assert engines[eng]._env["AWS_PROFILE"] == "cli-prof"
+    # 参数覆盖继承的 east
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, (
+            {"RUN_ID": _RUN_ID, "AWS_REGION": "ap-southeast-1", "AWS_PROFILE": "cli-prof", "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, (
+            {"RUN_ID": _RUN_ID, "AWS_REGION": "ap-southeast-1", "AWS_PROFILE": "cli-prof"}, []), None)}
 
 
 def test_build_engines_region_profile_none_writes_no_aws_keys_both_legs(monkeypatch, midscene_env_cmd):
@@ -608,11 +636,10 @@ def test_build_engines_region_profile_none_writes_no_aws_keys_both_legs(monkeypa
     for key in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
         monkeypatch.delenv(key, raising=False)
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, region=None, profile=None)
-    for eng in ("novaact", "midscene"):
-        env = engines[eng]._env
-        assert env["RUN_ID"] == _RUN_ID, eng
-        assert "AWS_REGION" not in env and "AWS_PROFILE" not in env, eng
-    assert "NOVA_ACT_TIMEOUT_S" in engines["novaact"]._env
+    # 宿主没有这几个键：差量里也没有，env 里就没有
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)}
 
 
 # ---- resolve_region：region 落实成具体字符串（ADR 0016 决策 C，修 AgentCore profile-only 崩）----
@@ -646,8 +673,8 @@ def test_resolve_region_falls_back_to_profile_config(monkeypatch):
 
     import boto3
     monkeypatch.setattr(boto3.session, "Session", _FakeSession)
-    assert compose.resolve_region(None, "myprofile") == "eu-west-2"
-    assert captured["profile"] == "myprofile"  # 确实按解析出的 profile 读 config
+    # 确实按解析出的 profile 读 config
+    assert (compose.resolve_region(None, "myprofile"), captured) == ("eu-west-2", {"profile": "myprofile"})
 
 
 def test_resolve_region_none_when_all_miss(monkeypatch):
@@ -685,6 +712,14 @@ def test_resolve_region_no_boto3_returns_none_not_crash(monkeypatch):
 
 
 # ---- resolve_aws_identity：profile + region 解析链的唯一实现（ADR 0016 决策 C）----
+
+def _cloud_target(prefix: str, region: str | None, profile: str | None) -> compose.CloudTarget:
+    """前缀为 prefix 时的整份 cloud 目标：各资源名是前缀接上基名。"""
+    return compose.CloudTarget(
+        prefix=prefix, region=region, profile=profile, runs_table=f"{prefix}runs", events_table=f"{prefix}events",
+        bucket=f"{prefix}artifacts", cluster=f"{prefix}cluster", kicker_lambda=f"{prefix}kicker",
+        reconciler_lambda=f"{prefix}reconciler", exit_observer_lambda=f"{prefix}exit-observer")
+
 def test_resolve_aws_identity_takes_profile_from_env(monkeypatch):
     """profile 入参为 None 时取 `AWS_PROFILE`，并把它喂给 region 解析（profile config 那一级要用它）。"""
     monkeypatch.setenv("AWS_PROFILE", "env-prof")
@@ -703,8 +738,7 @@ def test_resolve_cloud_target_goes_through_resolve_aws_identity(monkeypatch):
     """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定）。"""
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     monkeypatch.setattr(compose, "resolve_aws_identity", lambda r, p, **kw: ("region-x", "profile-x"))
-    t = compose.resolve_cloud_target(prefix="p-")
-    assert (t.region, t.profile) == ("region-x", "profile-x")
+    assert compose.resolve_cloud_target(prefix="p-") == _cloud_target("p-", "region-x", "profile-x")
 
 
 @pytest.mark.parametrize("flag, env, config, expected", [
@@ -724,18 +758,12 @@ def test_resolve_aws_identity_takes_the_profile_layers_in_order(monkeypatch, fla
     else:
         monkeypatch.setenv("AWS_PROFILE", env)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: f"region-of-{p}")
-    assert compose.resolve_aws_identity(None, flag, config_profile=config) == (f"region-of-{expected}", expected)
-    t = compose.resolve_cloud_target(prefix="p-", profile=flag, config_profile=config)
-    assert (t.region, t.profile) == (f"region-of-{expected}", expected)
+    assert (compose.resolve_aws_identity(None, flag, config_profile=config),
+            compose.resolve_cloud_target(prefix="p-", profile=flag, config_profile=config)) == (
+        (f"region-of-{expected}", expected), _cloud_target("p-", f"region-of-{expected}", expected))
 
 
 # ---- query_capabilities：整份自述对象 + 契约校验 + 按（引擎, steps 目录）缓存（ADR 0036「5.」）----
-
-@pytest.fixture
-def fresh_caps_cache(monkeypatch):
-    """每个用例一份空缓存：模块级缓存跨用例泄漏会让「问了几次」的断言与失败情形全部失真。"""
-    monkeypatch.setattr(compose, "_CAPABILITIES_CACHE", {})
-
 
 def _caps_json(engine: str = "novaact", min_grace_s=150, steps: str = "[]",
                model_id: str | None = None) -> bytes:
@@ -753,77 +781,92 @@ def _fake_caps_proc(payload: bytes, returncode: int = 0, stderr: bytes = b""):
     return _P
 
 
-def test_query_capabilities_returns_whole_object(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+class _WorkerRuns:
+    """subprocess.run 的替身：按先后记下每一次拉起的命令与其余参数（环境换成相对本进程环境的差量，见 `_env_change`），这一次的结果由
+    answer 按命令给出。"""
+
+    def __init__(self, answer):
+        self.calls: list[tuple[list[str], dict]] = []
+        self._answer = answer
+
+    def __call__(self, cmd, **kw):
+        self.calls.append((list(cmd), {**kw, "env": _env_change(kw["env"])}))
+        return self._answer(cmd)
+
+
+def _asked(env_change, *, input=None, stdin=subprocess.DEVNULL) -> dict:
+    """拉起 worker 的非 job 入口时交给 subprocess.run 的、命令之外的整份参数：不给工作目录（定位链没有给 cwd，继承本进程的）、取两条流、
+    时限 60 秒；env_change 是环境相对本进程环境的差量。能力自述不给输入、标准输入接 DEVNULL；匹配查询经 input 给输入、不另给标准输入。"""
+    return {"cwd": None, "env": env_change, "capture_output": True, "timeout": 60.0, "input": input, "stdin": stdin}
+
+
+# _caps_json 缺省参数下 midscene 的那一份自述（下限 31 秒）读出来的对象
+_MIDSCENE_SELF_DESCRIPTION = {"schema_version": 2, "engine": "midscene", "min_grace_s": 31,
+                              "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [],
+                              "model_id": "qwen.qwen3-vl-235b-a22b"}
+
+
+def test_query_capabilities_returns_whole_object(monkeypatch, novaact_env_cmd):
     """整份自述对象原样返回（六个键：schema_version / engine / min_grace_s / targets / deterministic_steps / model_id）——
     清单、grace 下限、steps 加载结果、当前模型 id 都出自**这一次** spawn（ADR 0036「5.」「加键不加入口」）。
 
     Nova 查询**必须注入 NOVA_ACT_TIMEOUT_S**：worker 自报的下限是这个注入值 + 它自己的 margin，不注入则它按
     自带缺省算，operator 调大单 act 上界后下限静默偏低（组合根持单一取值点的意义就在此）。
     """
-    import os
     import subprocess
 
-    captured = {}
-
-    def fake_run(cmd, **kw):
-        captured["cmd"], captured["env"] = cmd, kw.get("env")
-        return _fake_caps_proc(_caps_json(steps='[{"pattern": "p", "description": "d", "example": "e"}]'))
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")  # 先把宿主 shell 弄脏，否则下面「不含该键」的断言空过
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json(steps='[{"pattern": "p", "description": "d", "example": "e"}]')))
+    monkeypatch.setattr(subprocess, "run", runs)
+    monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")  # 先把宿主 shell 弄脏，否则下面「清掉该键」照不出来
     assert compose.query_capabilities("novaact", cli_version=_CLI) == {
         "schema_version": 2, "engine": "novaact", "min_grace_s": 150, "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
         "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e"}],
         "model_id": "nova-act-v1.0"}
-    assert captured["cmd"] == ["/fake/novaact-worker", "--capabilities"]  # 定位链 cmd + 唯一的自述 flag
-    assert captured["env"]["NOVA_ACT_TIMEOUT_S"] == str(compose.nova_act_timeout_s())
-    # 未给 steps 目录：env 仍自建一份——组合根拥有的键「有值注、无值清」，宿主 shell 的 GHERKAI_STEPS_DIR 不得
-    # 越过调用方解析出的结果（清单要与本次要运行的 step 集一致）；其余环境照常继承。
-    assert "GHERKAI_STEPS_DIR" not in captured["env"]
-    assert captured["env"].get("PATH") == os.environ.get("PATH")
+    # 定位链 cmd + 唯一的自述 flag；NOVA_ACT_TIMEOUT_S 取没有设环境变量时的缺省值。未给 steps 目录：env 仍自建一份——组合根拥有的键
+    # 「有值注、无值清」，宿主 shell 的 GHERKAI_STEPS_DIR 不得越过调用方解析出的结果（清单要与本次要运行的 step 集一致）；其余环境照常继承
+    assert runs.calls == [(["/fake/novaact-worker", "--capabilities"], _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, ["GHERKAI_STEPS_DIR"])))]
 
 
-def test_query_capabilities_injects_steps_dir_env(monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
+def test_query_capabilities_injects_steps_dir_env(monkeypatch, novaact_env_cmd, tmp_path):
     """该入口同样加载 steps 目录（ADR 0037 决策 4）→ steps_dir 经 env 注入：清单因此含使用方定制 step，
     使用方 steps 加载失败也在这一次 spawn 里 fail-loud。注入是叠加（保 os.environ，否则 worker 丢 PATH/凭证）。"""
-    import os
     import subprocess
 
-    captured = {}
-    monkeypatch.setattr(subprocess, "run",
-                        lambda cmd, **kw: captured.update(kw) or _fake_caps_proc(_caps_json()))
-    compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=tmp_path / "steps")
-    assert captured["env"]["GHERKAI_STEPS_DIR"] == str(tmp_path / "steps")
-    assert captured["env"].get("PATH") == os.environ.get("PATH")
-    assert captured["cwd"] is None  # 定位链未给 cwd → 继承本进程 CWD（worker 无专属 cwd，ADR 0037 决策 3）
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json()))
+    monkeypatch.setattr(subprocess, "run", runs)
+    # 定位链未给 cwd → 继承本进程 CWD（worker 无专属 cwd，ADR 0037 决策 3）
+    assert (compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=tmp_path / "steps"), runs.calls) == (
+        _VALID_SELF_DESCRIPTION,
+        [(["/fake/novaact-worker", "--capabilities"],
+          _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/steps", "NOVA_ACT_TIMEOUT_S": "120"}, [])))])
 
 
-def test_query_capabilities_caches_per_engine_and_steps_dir(monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
+def test_query_capabilities_caches_per_engine_and_steps_dir(monkeypatch, novaact_env_cmd, tmp_path):
     """缓存键是（引擎, steps 目录）二元组：同键第二次不 spawn；换引擎、换目录、无目录各自一份（清单随目录变，
     Nova 每次 spawn 都要 import SDK，多问一次不便宜）。"""
     import subprocess
 
-    calls: list[str] = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd[0])
-        engine = "novaact" if "novaact" in cmd[0] else "midscene"
-        return _fake_caps_proc(_caps_json(engine, 150 if engine == "novaact" else 31))
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json("novaact", 150) if "novaact" in cmd[0] else _caps_json("midscene", 31)))
+    monkeypatch.setattr(subprocess, "run", runs)
     a, b = tmp_path / "a", tmp_path / "b"
-    assert compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=a)["min_grace_s"] == 150
-    assert compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=a)["min_grace_s"] == 150  # 同键 → 走缓存
-    assert calls == ["/fake/novaact-worker"]
-    compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=b)   # 换 steps 目录 → 另一份（清单可能不同）
-    compose.query_capabilities("novaact", cli_version=_CLI)                # 无 steps 又一份
-    compose.query_capabilities("midscene", cli_version=_CLI, steps_dir=a)  # 换引擎 → 另一份
-    assert len(calls) == 4
-    assert set(compose._CAPABILITIES_CACHE) == {("novaact", str(a)), ("novaact", str(b)),
-                                                ("novaact", None), ("midscene", str(a))}
+    # 同键第二次走缓存；换 steps 目录另一份（清单可能不同）、无 steps 又一份、换引擎另一份
+    got = [compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=a),
+           compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=a),
+           compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=b),
+           compose.query_capabilities("novaact", cli_version=_CLI),
+           compose.query_capabilities("midscene", cli_version=_CLI, steps_dir=a)]
+    nova, midscene = ["/fake/novaact-worker", "--capabilities"], ["/fake/midscene-worker", "--capabilities"]
+    assert (got, runs.calls, compose._CAPABILITIES_CACHE) == (
+        [_VALID_SELF_DESCRIPTION] * 4 + [_MIDSCENE_SELF_DESCRIPTION],
+        [(nova, _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/a", "NOVA_ACT_TIMEOUT_S": "120"}, []))),
+         (nova, _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/b", "NOVA_ACT_TIMEOUT_S": "120"}, []))),
+         (nova, _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, []))),
+         (midscene, _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/a"}, [])))],
+        {("novaact", f"{tmp_path}/a"): _VALID_SELF_DESCRIPTION, ("novaact", f"{tmp_path}/b"): _VALID_SELF_DESCRIPTION,
+         ("novaact", None): _VALID_SELF_DESCRIPTION, ("midscene", f"{tmp_path}/a"): _MIDSCENE_SELF_DESCRIPTION})
 
 
-def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, novaact_env_cmd):
     """worker 非零退出 → WorkerSelfDescribeError **原样上抛**（转述 stderr）、不写缓存、不回落任何常量。
 
     **组合根不替使用方断定成因**：该入口会加载使用方 steps（ADR 0037 决策 4），非零退出既可能是使用方 steps 文件报错（更常见），
@@ -835,16 +878,13 @@ def test_query_capabilities_worker_failure_fails_loud_verbatim(monkeypatch, nova
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(
         b"", returncode=3, stderr="steps/demo.py：SyntaxError".encode()))
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI, steps_dir="/tmp/steps")
-    message = str(ei.value)  # 各命令原样转述这一句：带 worker 自己的退出码（与命令行工具的退出码 2 不同）与 worker 的 stderr
-    assert ei.value.returncode == 3
-    assert "（退出码 3）" in message and "steps/demo.py：SyntaxError" in message, message
-    assert "同版本安装" not in message
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI, steps_dir="/tmp/steps")
+    # 各命令原样转述这一句：带 worker 自己的退出码（与命令行工具的退出码 2 不同）与 worker 的 stderr
+    assert (got, got.error.returncode, compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerSelfDescribeError, "引擎 novaact 的能力自述失败（退出码 3）：steps/demo.py：SyntaxError"), 3, {})
 
 
-def test_query_capabilities_worker_answering_with_a_refusal_event_is_incompatible(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_worker_answering_with_a_refusal_event_is_incompatible(monkeypatch, novaact_env_cmd):
     """在 job 模式先自检 job 行的 worker 不认能力自述这个入口时：读到 DEVNULL 的空行，按 job 行不是 JSON 对象拒绝，stdout 是一条
     scope_done{precheck_failed}、以 0 退出（两个 worker 对认不出的旗标的这一行为由各自的真子进程用例守，见 engines/novaact/tests/
     test_capabilities.py 与 engines/midscene/src/worker/run-scope.test.mts 里 --list-deterministic 那一条）。这不是非零退出，组合根
@@ -857,12 +897,10 @@ def test_query_capabilities_worker_answering_with_a_refusal_event_is_incompatibl
     event = {"type": "scope_done", "scopeId": empty_line["scope_id"], "status": "error", "errorType": "precheck_failed",
              "message": empty_line["message"]}
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(event, ensure_ascii=False).encode() + b"\n"))
-    with pytest.raises(compose.WorkerIncompatibleError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
-    assert str(ei.value) == "引擎 novaact 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本。没有用它执行。"
-    assert ei.value.reported_protocol_version is None
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.reported_protocol_version, compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerIncompatibleError, "引擎 novaact 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本。没有用它执行。"),
+        None, {})
 
 
 # 身份位与必有的顶层 targets 合法，让每个用例只有一处缺陷（后面显式给的 targets 会覆盖这里的，JSON 重复键取后者）
@@ -872,86 +910,86 @@ _OK_MODEL = b', "model_id": "nova-act-v1.0"'
 _OK_TAIL = _OK_STEPS + _OK_MODEL  # 两个合法的尾键：拿它填「缺陷在下限/身份位」那批用例
 
 
-@pytest.mark.parametrize("payload", [
-    b'{' + _OK_HEAD + _OK_TAIL + b'}',                                   # 缺下限键
-    b'{' + _OK_HEAD + b', "min_grace_s": "150"' + _OK_TAIL + b'}',       # 字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": true' + _OK_TAIL + b'}',        # bool（是 int 子类，须单独挡）
-    b'{' + _OK_HEAD + b', "min_grace_s": -1' + _OK_TAIL + b'}',          # 负数
-    b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_MODEL + b'}',        # 缺清单键
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": {}' + _OK_MODEL + b'}',  # 清单不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b'}',                   # 缺模型 id 键
-    b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b', "model_id": ""}',   # 模型 id 空串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b', "model_id": 1}',    # 模型 id 不是字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": []}]' + _OK_MODEL + b'}',          # keywords 空
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["And"]}]' + _OK_MODEL + b'}',     # keywords 未知取值
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["Then", "Then"]}]' + _OK_MODEL + b'}',  # keywords 重复
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": null}]' + _OK_MODEL + b'}',  # keywords 显式 null（只有缺键算旧 worker）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": "Given"}]' + _OK_MODEL + b'}',  # keywords 不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": [["Given"]]}]' + _OK_MODEL + b'}',  # 元素不是字符串（进 set 会 TypeError，须先核类型）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": ["p"]' + _OK_MODEL + b'}',  # 清单项不是对象（消费者 e.get 会崩在无关处）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"description": "d", "example": "e"}]' + _OK_MODEL + b'}',  # 条目缺 pattern（读的一方拿它作映射的键）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": ["p"], "description": "d"}]' + _OK_MODEL + b'}',  # pattern 不是字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": null}]' + _OK_MODEL + b'}',                     # pattern 显式 null
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": 5}]' + _OK_MODEL + b'}',    # description 不是字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "example": null}]' + _OK_MODEL + b'}',     # example 有则须是字符串
+# 不合约定的一项在说明里的写法：下限、清单第 1 项的关键字、顶层 targets、清单第 1 项的 targets
+_GRACE_OFF_CONTRACT = "min_grace_s（最短停止宽限）不是非负的有限数"
+_KEYWORDS_OFF_CONTRACT = "deterministic_steps 第 1 项的 keywords（接受的关键字）不是 Given、When、Then 里不重复的非空子集"
+_TARGETS_OFF_CONTRACT = "targets（支持的测试目标）不合测试目标的约定"
+_STEP_TARGETS_OFF_CONTRACT = "deterministic_steps 第 1 项的 targets（有实现的测试目标）不合测试目标的约定"
+
+
+@pytest.mark.parametrize("payload, items", [
+    (b'{' + _OK_HEAD + _OK_TAIL + b'}', "缺 min_grace_s（最短停止宽限）"),                                   # 缺下限键
+    (b'{' + _OK_HEAD + b', "min_grace_s": "150"' + _OK_TAIL + b'}', _GRACE_OFF_CONTRACT),       # 字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": true' + _OK_TAIL + b'}', _GRACE_OFF_CONTRACT),        # bool（是 int 子类，须单独挡）
+    (b'{' + _OK_HEAD + b', "min_grace_s": -1' + _OK_TAIL + b'}', _GRACE_OFF_CONTRACT),          # 负数
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_MODEL + b'}', "缺 deterministic_steps（确定性 step 清单）"),        # 缺清单键
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": {}' + _OK_MODEL + b'}', "deterministic_steps（确定性 step 清单）不是数组"),  # 清单不是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b'}', "缺 model_id（所用的模型）"),                   # 缺模型 id 键
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b', "model_id": ""}', "model_id（所用的模型）不是非空字符串"),   # 模型 id 空串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_STEPS + b', "model_id": 1}', "model_id（所用的模型）不是非空字符串"),    # 模型 id 不是字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": []}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),          # keywords 空
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["And"]}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),     # keywords 未知取值
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["Then", "Then"]}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),  # keywords 重复
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": null}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),  # keywords 显式 null（只有缺键算旧 worker）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": "Given"}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),  # keywords 不是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": [["Given"]]}]' + _OK_MODEL + b'}', _KEYWORDS_OFF_CONTRACT),  # 元素不是字符串（进 set 会 TypeError，须先核类型）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": ["p"]' + _OK_MODEL + b'}', "deterministic_steps 第 1 项不是对象"),  # 清单项不是对象（消费者 e.get 会崩在无关处）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"description": "d", "example": "e"}]' + _OK_MODEL + b'}', "缺 deterministic_steps 第 1 项的 pattern（模式）"),  # 条目缺 pattern（读的一方拿它作映射的键）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": ["p"], "description": "d"}]' + _OK_MODEL + b'}', "deterministic_steps 第 1 项的 pattern（模式）不是字符串"),  # pattern 不是字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": null}]' + _OK_MODEL + b'}', "deterministic_steps 第 1 项的 pattern（模式）不是字符串"),                     # pattern 显式 null
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": 5}]' + _OK_MODEL + b'}', "deterministic_steps 第 1 项的 description（说明）不是字符串"),    # description 不是字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "example": null}]' + _OK_MODEL + b'}', "deterministic_steps 第 1 项的 example（示例）不是字符串"),     # example 有则须是字符串
     # ---- 测试目标相关键（ADR 0049 决策 1）：顶层 targets ----
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": {}' + _OK_TAIL + b'}',                                                  # targets 不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": ["android"], "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',       # device 是数组（查合法组合要取哈希，须先核类型）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]' + _OK_TAIL + b'}',          # device 是对象
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", "web"]}]' + _OK_TAIL + b'}',  # ui_kinds 重复
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["tv"]}]' + _OK_TAIL + b'}',          # 未知 ui_kind
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": -1}]' + _OK_TAIL + b'}',       # 负数
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": "8880"}]' + _OK_TAIL + b'}',   # 字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]' + _OK_TAIL + b'}',  # 顶层条目不带 requires
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": {}' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),                                                  # targets 不是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": ["android"], "ui_kinds": ["web"]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),       # device 是数组（查合法组合要取哈希，须先核类型）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),          # device 是对象
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", "web"]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),  # ui_kinds 重复
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["tv"]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),          # 未知 ui_kind
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": -1}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),       # 负数
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": "8880"}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),   # 字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),  # 顶层条目不带 requires
     # ---- step 级 targets ----
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": "desktop"}]' + _OK_MODEL + b'}',  # 不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": "web_context"}]}]' + _OK_MODEL + b'}',  # requires 不是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", "web_context"]}]}]' + _OK_MODEL + b'}',  # requires 重复
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}]}]' + _OK_MODEL + b'}',  # step 级条目不带 max_session_s
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # 完全重复的 step 级条目
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", 1]}]' + _OK_TAIL + b'}',  # ui_kinds 元素不是字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}, {"device": "android", "ui_kinds": ["app"], "max_session_s": 20}]' + _OK_TAIL + b'}',  # 同 device 两条都带 max_session_s
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1' + b"0" * 400 + b'}]' + _OK_TAIL + b'}',  # 超出 float 范围的整数
-    b'{' + _OK_HEAD + b', "min_grace_s": 1' + b"0" * 400 + _OK_TAIL + b'}',  # min_grace_s 同样的超大整数（同一判定）
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": null}]' + _OK_MODEL + b'}',  # step 级 targets 显式 null
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": null}]}]' + _OK_MODEL + b'}',  # requires 显式 null
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", 1]}]}]' + _OK_MODEL + b'}',  # requires 元素不是字符串
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web", "app"]}, {"device": "android", "ui_kinds": ["app", "web"]}]}]' + _OK_MODEL + b'}',  # 只是顺序不同的重复 step 级条目
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "tv", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级未知 device
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": ["android"], "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级 device 是数组
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}',  # step 级 device 是对象
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "desktop", "ui_kinds": ["web", "app"]}]}]' + _OK_MODEL + b'}',  # step 级 desktop 带 app
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": "desktop"}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # 不是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": "web_context"}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # requires 不是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", "web_context"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # requires 重复
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级条目不带 max_session_s
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # 完全重复的 step 级条目
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web", 1]}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),  # ui_kinds 元素不是字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}, {"device": "android", "ui_kinds": ["app"], "max_session_s": 20}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),  # 同 device 两条都带 max_session_s
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1' + b"0" * 400 + b'}]' + _OK_TAIL + b'}', _TARGETS_OFF_CONTRACT),  # 超出 float 范围的整数
+    (b'{' + _OK_HEAD + b', "min_grace_s": 1' + b"0" * 400 + _OK_TAIL + b'}', _GRACE_OFF_CONTRACT),  # min_grace_s 同样的超大整数（同一判定）
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": null}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级 targets 显式 null
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": null}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # requires 显式 null
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web"], "requires": ["web_context", 1]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # requires 元素不是字符串
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "android", "ui_kinds": ["web", "app"]}, {"device": "android", "ui_kinds": ["app", "web"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # 只是顺序不同的重复 step 级条目
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "tv", "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级未知 device
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": ["android"], "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级 device 是数组
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": {"a": 1}, "ui_kinds": ["web"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级 device 是对象
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "targets": [{"device": "desktop", "ui_kinds": ["web", "app"]}]}]' + _OK_MODEL + b'}', _STEP_TARGETS_OFF_CONTRACT),  # step 级 desktop 带 app
     # ---- 会话预热支持键 ----
-    b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": "yes"' + _OK_TAIL + b'}',  # 预热键不是 bool
+    (b'{' + _OK_HEAD + b', "min_grace_s": 150, "session_warmup": "yes"' + _OK_TAIL + b'}', "session_warmup（是否支持会话预热）不是布尔值"),  # 预热键不是 bool
 ])
-def test_query_capabilities_rejects_off_contract_answer(monkeypatch, novaact_env_cmd, fresh_caps_cache, payload):
+def test_query_capabilities_rejects_off_contract_answer(monkeypatch, novaact_env_cmd, payload, items):
     """协议版本相同、其余部分不合契约 → fail-loud，且不写缓存。校验放在这一处，**每个消费者
     （run 前置 / list-deterministic / doctor / engine_min_grace / plan）都受同一道**：下限当 0 处理会让 core 的 grace
     护栏形同废除；清单不是数组则消费者 len() 崩在无关处；模型 id 缺/空/非串则 doctor 的模型行显示成没信息的「模型 」，把「不知道用的
     哪个模型」伪装成「知道了」（模型选择本身是 ADR 0004「模型版本选择策略」的显式决策，展示不实等于让 env 覆盖不可见）。
     失败类是「取到了、不兼容」（WorkerIncompatibleError），不是取不到（plan 据类区分，只对取不到降级，ADR 0036 决策 4），也不是协议版本
-    不同：说明点名协议版本与不合的那一项、以「没有用它执行。」结尾，不加固定话、不提发行版本（ADR 0037 决策 7「说明的要点」表）。"""
+    不同：说明点名协议版本与不合的那一项、以「没有用它执行。」结尾，不加固定话、不提发行版本（ADR 0037 决策 7「说明的要点」表）；
+    异常记下的协议版本是比过、相同的那一个。"""
     import subprocess
 
-    from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
-
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerIncompatibleError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    e = ei.value
-    assert not isinstance(e, (compose.WorkerUnavailableError, compose.WorkerProtocolMismatchError))
-    assert e.reported_protocol_version == compose.WORKER_PROTOCOL_VERSION  # 协议版本比过、相同
-    msg = str(e)
-    assert msg.startswith(f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {compose.WORKER_PROTOCOL_VERSION} 的约定：")
-    assert msg.endswith("。没有用它执行。") and DATA_VERSIONS_MUST_MATCH not in msg and _CLI not in msg
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.reported_protocol_version, compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerIncompatibleError, f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：{items}。没有用它执行。"),
+        2, {})
 
 
 # 协议版本 2、其余各键都合约定的一份能力自述，与删去 targets 的同一份；用例在它们上面改掉或添上一项
 _VALID_SELF_DESCRIPTION = {"schema_version": 2, "engine": "novaact", "min_grace_s": 150,
                            "targets": [{"device": "desktop", "ui_kinds": ["web"]}], "deterministic_steps": [], "model_id": "nova-act-v1.0"}
 _SELF_DESCRIPTION_WITHOUT_TARGETS = {k: v for k, v in _VALID_SELF_DESCRIPTION.items() if k != "targets"}
-_TARGETS_OFF_CONTRACT = "targets（支持的测试目标）不合测试目标的约定"
 
 
 @pytest.mark.parametrize("answer, items", [
@@ -970,7 +1008,7 @@ _TARGETS_OFF_CONTRACT = "targets（支持的测试目标）不合测试目标的
     ({**_VALID_SELF_DESCRIPTION, "targets": None}, _TARGETS_OFF_CONTRACT),
 ], ids=["targets_missing", "targets_missing_and_session_warmup_not_bool", "desktop_with_app", "device_repeated",
         "device_repeated_with_session_limit", "max_session_s_zero", "max_session_s_true", "device_tv", "ui_kinds_empty", "targets_null"])
-def test_off_contract_self_description_is_refused_in_one_sentence_naming_each_item(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+def test_off_contract_self_description_is_refused_in_one_sentence_naming_each_item(monkeypatch, novaact_env_cmd,
                                                                                     answer, items):
     """协议版本 2 的能力自述缺 targets（同时 session_warmup 为 "yes" 时两项写在同一句里、以「；」相连），或顶层 targets 不合测试目标的
     约定（desktop 带 app、device 重复、max_session_s 为 0 或 true、device 为 tv、ui_kinds 为空、targets 为 null），本机发行版本 1.5.0：
@@ -987,7 +1025,7 @@ def test_off_contract_self_description_is_refused_in_one_sentence_naming_each_it
     {**_VALID_SELF_DESCRIPTION, "future_key": 1},
     {**_VALID_SELF_DESCRIPTION, "targets": [{"device": "desktop", "ui_kinds": ["web"], "note": "x"}]},
 ], ids=["top_level", "in_a_targets_entry"])
-def test_self_description_with_unknown_keys_is_returned_whole(monkeypatch, novaact_env_cmd, fresh_caps_cache, answer):
+def test_self_description_with_unknown_keys_is_returned_whole(monkeypatch, novaact_env_cmd, answer):
     """合约定的能力自述多出一个不认识的键，在顶层或在顶层 targets 的条目里：不算不合约定，query_capabilities 返回的对象与 worker 输出的
     那一份整份相等、含这个键（ADR 0049 决策 1「契约校验只核已知键」、ADR 0037 决策 7「读的一方」）。返回值连各层的类型一起比：
     schema_version 交回成 2.0、future_key 交回成 true 都不相等。"""
@@ -997,7 +1035,7 @@ def test_self_description_with_unknown_keys_is_returned_whole(monkeypatch, novaa
     assert typed(outcome(compose.query_capabilities, "novaact", cli_version=_CLI)) == typed(answer)
 
 
-def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
+def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypatch, novaact_env_cmd, tmp_path):
     """同一进程里对引擎 novaact、同一 steps 目录先后问四次，worker 依次回答缺 targets、协议版本 1、合约定：第一次抛
     WorkerIncompatibleError（缺 targets 那一句），第二次抛 WorkerProtocolMismatchError（协议版本不同那一句），第三次与第四次都返回与
     第三次回答整份相等的对象。worker 一共被拉起三次，每次的命令行都是拉起命令之后只接 --capabilities：不合约定的回答不进缓存，合约定的
@@ -1006,24 +1044,22 @@ def test_off_contract_answers_are_not_kept_and_the_next_valid_answer_is(monkeypa
     import subprocess
 
     answers = [_SELF_DESCRIPTION_WITHOUT_TARGETS, {**_VALID_SELF_DESCRIPTION, "schema_version": 1}, _VALID_SELF_DESCRIPTION]
-    spawned: list[list[str]] = []
-
-    def run(cmd, **kw):
-        spawned.append(list(cmd))
-        return _fake_caps_proc(json.dumps(answers[min(len(spawned), len(answers)) - 1]).encode())
-
-    monkeypatch.setattr(subprocess, "run", run)
+    # 第几次拉起就给第几份回答，第三次之后都给最后那一份
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(json.dumps(answers[min(len(runs.calls), len(answers)) - 1]).encode()))
+    monkeypatch.setattr(subprocess, "run", runs)
     got = [outcome(compose.query_capabilities, "novaact", cli_version=_CLI, steps_dir=tmp_path / "steps") for _ in range(4)]
-    assert (typed(got), spawned) == (typed([
+    asked = (["/fake/novaact-worker", "--capabilities"],
+             _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/steps", "NOVA_ACT_TIMEOUT_S": "120"}, [])))
+    assert (typed(got), runs.calls) == (typed([
         Raised(compose.WorkerIncompatibleError,
                "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）。没有用它执行。"),
         Raised(compose.WorkerProtocolMismatchError,
                "引擎 novaact 的 worker（/fake/novaact-worker）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2，没有用它执行。"
                "数据版本相同的两方才能一起使用。"),
-        _VALID_SELF_DESCRIPTION, _VALID_SELF_DESCRIPTION]), [["/fake/novaact-worker", "--capabilities"]] * 3)
+        _VALID_SELF_DESCRIPTION, _VALID_SELF_DESCRIPTION]), [asked] * 3)
 
 
-def test_self_description_names_every_violation_in_one_sentence(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_self_description_names_every_violation_in_one_sentence(monkeypatch, novaact_env_cmd):
     """几项同时不合时一句里逐项列出（按 engine、targets、会话预热支持键、下限、清单、模型的次序，以「；」分隔），每项是不合项的描述。"""
     import subprocess
 
@@ -1031,37 +1067,33 @@ def test_self_description_names_every_violation_in_one_sentence(monkeypatch, nov
                b'"deterministic_steps": [{"pattern": "p", "keywords": []}, "q", {"description": 1, "example": "e", "keywords": []}], '
                b'"model_id": ""}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerIncompatibleError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value) == (
-        f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {compose.WORKER_PROTOCOL_VERSION} 的约定："
+    assert outcome(compose.query_capabilities, "novaact", cli_version=_CLI) == Raised(compose.WorkerIncompatibleError, (
+        "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定："
         "缺 targets（支持的测试目标）；session_warmup（是否支持会话预热）不是布尔值；min_grace_s（最短停止宽限）不是非负的有限数；"
         "deterministic_steps 第 1 项的 keywords（接受的关键字）不是 Given、When、Then 里不重复的非空子集；"
         "deterministic_steps 第 2 项不是对象；缺 deterministic_steps 第 3 项的 pattern（模式）；"
         "deterministic_steps 第 3 项的 description（说明）不是字符串；"
         "deterministic_steps 第 3 项的 keywords（接受的关键字）不是 Given、When、Then 里不重复的非空子集；"
-        "model_id（所用的模型）不是非空字符串。没有用它执行。")
+        "model_id（所用的模型）不是非空字符串。没有用它执行。"))
 
 
 @pytest.mark.parametrize("payload", [
     b'{' + _OK_HEAD + b', "min_grace_s": 1e999' + _OK_TAIL + b'}',
     b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": [{"device": "android", "ui_kinds": ["web"], "max_session_s": 1e999}]' + _OK_TAIL + b'}',
 ], ids=["min-grace", "max-session"])
-def test_a_known_number_read_as_infinite_is_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache, payload):
+def test_a_known_number_read_as_infinite_is_unavailable(monkeypatch, novaact_env_cmd, payload):
     """已知数值键的取值按双精度读成无穷（ADR 0036「4.」「回答的读法」条）：读不成、归取不到（`WorkerUnavailableError`），不当作取到了的
     自述去核契约；说明照实写是哪一种、附上输出的开头，不写缓存。"""
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerUnavailableError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的能力自述输出里有超出双精度浮点数范围的数字：「{payload[:200].decode()}」"
-    assert compose._CAPABILITIES_CACHE == {}
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI), compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的能力自述输出里有超出双精度浮点数范围的数字：「{payload[:200].decode()}」"), {})
 
 
 @pytest.mark.parametrize("worker_value", [1, 3, 0])
 @pytest.mark.parametrize("cli_version, shown", [("1.5.0", "gherkai 1.5.0 是"), (None, "gherkai 未知是")])
-def test_query_capabilities_protocol_mismatch_states_both_sides(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+def test_query_capabilities_protocol_mismatch_states_both_sides(monkeypatch, novaact_env_cmd,
                                                                 worker_value, cli_version, shown):
     """协议版本不同（只比是否相等：比命令行工具旧的、新的与 0 一样不同，1.4 的 worker 报 1 落在这一种里）→ WorkerProtocolMismatchError：
     说明陈述引擎、worker 的拉起命令、两边的协议版本与命令行工具的发行版本（取不到写「未知」），末尾带固定话（ADR 0037 决策 7「说明的
@@ -1071,20 +1103,19 @@ def test_query_capabilities_protocol_mismatch_states_both_sides(monkeypatch, nov
 
     payload = b'{"schema_version": ' + str(worker_value).encode() + b', "engine": "midscene", "min_grace_s": 150' + _OK_TAIL + b'}'
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerProtocolMismatchError) as ei:
-        compose.query_capabilities("novaact", cli_version=cli_version)
-    e = ei.value
-    # 异常的确切类型与整句（pytest.raises 也接住子类，所以另比类型）；命令行工具一侧的协议版本与固定话照现文手写
-    assert (type(e), str(e)) == (compose.WorkerProtocolMismatchError,
-                                 f"引擎 novaact 的 worker（/fake/novaact-worker）报出的 worker 协议版本是 {worker_value}，"
-                                 f"本机 {shown} 2，没有用它执行。数据版本相同的两方才能一起使用。")
-    assert (e.engine, e.worker_cmd, e.reported_protocol_version, e.cli_protocol_version, e.cli_version) == (
-        "novaact", ["/fake/novaact-worker"], worker_value, 2, cli_version)
-    assert isinstance(e, compose.WorkerIncompatibleError) and not isinstance(e, compose.WorkerUnavailableError)
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=cli_version)
+    e = got.error
+    # 异常的确切类型与整句、各字段；命令行工具一侧的协议版本与固定话照现文手写
+    assert (got, e.engine, e.worker_cmd, e.reported_protocol_version, e.cli_protocol_version, e.cli_version,
+            compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerProtocolMismatchError, f"引擎 novaact 的 worker（/fake/novaact-worker）报出的 worker 协议版本是 {worker_value}，"
+                                                    f"本机 {shown} 2，没有用它执行。数据版本相同的两方才能一起使用。"),
+        "novaact", ["/fake/novaact-worker"], worker_value, 2, cli_version, {})
+    assert issubclass(compose.WorkerProtocolMismatchError, compose.WorkerIncompatibleError)
+    assert not issubclass(compose.WorkerProtocolMismatchError, compose.WorkerUnavailableError)
 
 
-def test_query_capabilities_checks_and_names_the_protocol_constant(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_checks_and_names_the_protocol_constant(monkeypatch, novaact_env_cmd):
     """核对与说明里命令行工具一侧的值都取 `WORKER_PROTOCOL_VERSION`：把它换成 7，报 2 的 worker 即不合、说明写出 7。上一条用例只在
     原值下比对，照不出核对或说明里写成了字面量。"""
     import subprocess
@@ -1092,27 +1123,25 @@ def test_query_capabilities_checks_and_names_the_protocol_constant(monkeypatch, 
     monkeypatch.setattr(compose, "WORKER_PROTOCOL_VERSION", 7)
     payload = b'{' + _OK_HEAD + b', "min_grace_s": 150' + _OK_TAIL + b'}'
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerProtocolMismatchError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert "报出的 worker 协议版本是 2，本机 gherkai 1.5.0 是 7，" in str(ei.value)
-    assert ei.value.cli_protocol_version == 7
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.cli_protocol_version) == (
+        Raised(compose.WorkerProtocolMismatchError, "引擎 novaact 的 worker（/fake/novaact-worker）报出的 worker 协议版本是 2，"
+                                                    "本机 gherkai 1.5.0 是 7，没有用它执行。数据版本相同的两方才能一起使用。"), 7)
 
 
-def test_self_description_violation_names_the_protocol_constant(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_self_description_violation_names_the_protocol_constant(monkeypatch, novaact_env_cmd):
     """自述不合约定那一句点名的协议版本取 `WORKER_PROTOCOL_VERSION`：把它换成 7，报 7 而下限不合的 worker，说明写的是「协议版本 7
-    的约定」。其余用例的期望值也取这个常量，只用原值照不出这一句里写成了字面量。"""
+    的约定」。其余用例在原值 2 下比对，照不出这一句里写成了字面量。"""
     import subprocess
 
     monkeypatch.setattr(compose, "WORKER_PROTOCOL_VERSION", 7)
     payload = (b'{"schema_version": 7, "engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}], '
                b'"min_grace_s": -1' + _OK_TAIL + b'}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerIncompatibleError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
-    assert str(ei.value) == ("引擎 novaact 的 worker 的能力自述不合 worker 协议版本 7 的约定："
-                             "min_grace_s（最短停止宽限）不是非负的有限数。没有用它执行。")
-    assert ei.value.reported_protocol_version == 7
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.reported_protocol_version) == (
+        Raised(compose.WorkerIncompatibleError, "引擎 novaact 的 worker 的能力自述不合 worker 协议版本 7 的约定："
+                                                "min_grace_s（最短停止宽限）不是非负的有限数。没有用它执行。"), 7)
 
 
 @pytest.mark.parametrize("payload, what", [
@@ -1125,23 +1154,17 @@ def test_self_description_violation_names_the_protocol_constant(monkeypatch, nov
     (b'{"schema_version": 2.0, "engine": "novaact"}', "里的 schema_version 不是整数"),    # 带小数点的数字字面量不是整数
     (b'{"schema_version": 2e0, "engine": "novaact"}', "里的 schema_version 不是整数"),    # 带指数的同样不是
 ])
-def test_query_capabilities_unreadable_protocol_version(monkeypatch, novaact_env_cmd, fresh_caps_cache, payload, what):
+def test_query_capabilities_unreadable_protocol_version(monkeypatch, novaact_env_cmd, payload, what):
     """读不出协议版本的两种情形同一种处置（ADR 0037 决策 7 总则 1、「说明的要点」表「本机 worker 的自述不合约定」一行）：输出不是 JSON
     对象，或其中的 schema_version 缺席、不是整数（整数口径同 worker 核 job 行：布尔值、浮点数、字符串都不算）。不读作 0、不按协议版本
     不同陈述，所以不是 WorkerProtocolMismatchError、不加固定话；是自述不合约定、不是取不到（plan 不降级）。排在其余各键之前。"""
     import subprocess
 
-    from gherkai_core.data_versions import DATA_VERSIONS_MUST_MATCH
-
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerIncompatibleError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    e = ei.value
-    assert not isinstance(e, (compose.WorkerProtocolMismatchError, compose.WorkerUnavailableError))
-    assert e.reported_protocol_version is None
-    assert str(e) == f"引擎 novaact 的 worker 的能力自述{what}，读不出它的 worker 协议版本。没有用它执行。"
-    assert DATA_VERSIONS_MUST_MATCH not in str(e)
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.reported_protocol_version, compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerIncompatibleError, f"引擎 novaact 的 worker 的能力自述{what}，读不出它的 worker 协议版本。没有用它执行。"),
+        None, {})
 
 
 def test_capability_violations_checks_only_the_keys_every_form_shares():
@@ -1188,7 +1211,7 @@ def test_record_capability_labels_renders_targets_and_session_warmup(warmup, sho
     assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") == compose.RecordCapabilityLabels(
         targets="桌面网页、Android 网页、Android 应用（会话上限 60 分钟）", session_warmup=shown)
     assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, {"engine": "midscene", "targets": []},
-                                            engine="midscene") == compose.RecordCapabilityLabels("无", "不支持")
+                                            engine="midscene") == compose.RecordCapabilityLabels(targets="无", session_warmup="不支持")
 
 
 @pytest.mark.parametrize("delta", [1, -1])
@@ -1196,8 +1219,10 @@ def test_record_capability_labels_does_not_interpret_another_protocol_version(de
     """记录里的协议版本与本命令行工具的不同：能力对象的格式归那个协议版本，不按本方的契约解读，合不合本方的约定都给 None
     （ADR 0038「镜像标注」段「读出」）。"""
     caps = {"engine": "novaact", "targets": _DESKTOP_AND_ANDROID, "session_warmup": True}
-    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") is not None  # 对照：本方的版本下解读
-    assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION + delta, caps, engine="novaact") is None
+    # 对照：本方的版本下解读
+    assert (compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact"),
+            compose.record_capability_labels(WORKER_PROTOCOL_VERSION + delta, caps, engine="novaact")) == (
+        compose.RecordCapabilityLabels(targets="桌面网页、Android 网页、Android 应用（会话上限 60 分钟）", session_warmup="支持"), None)
 
 
 @pytest.mark.parametrize("caps", [
@@ -1213,7 +1238,7 @@ def test_record_capability_labels_does_not_interpret_an_object_outside_the_contr
     assert compose.record_capability_labels(WORKER_PROTOCOL_VERSION, caps, engine="novaact") is None
 
 
-def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_env_cmd):
     """超时与 stdout 不是合法 JSON 归入「取不到」（WorkerUnavailableError）：plan 只对这一类降级，与「取到了、不兼容」分开
     （ADR 0036「5.」末段的三类）；两个非 job 入口同一机制，说明点名是哪个入口、超时写出时限（缺省 60 秒），输出不是 JSON 时附输出的
     开头。异常的确切类型与整句都比对。"""
@@ -1237,7 +1262,7 @@ def test_ask_worker_timeout_and_non_json_are_unavailable(monkeypatch, novaact_en
 
 
 @pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
-def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatch, novaact_env_cmd, fresh_caps_cache, constant):
+def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatch, novaact_env_cmd, constant):
     """worker 的输出按标准 JSON 解析：NaN、Infinity、-Infinity 不属 JSON，出现在能力自述里（含不认识的键）或匹配查询的回答里，都按
     输出不是合法 JSON 归取不到（ADR 0036「5.」末段），不当作取到了的自述去核契约，也不写缓存。说明点名读到的是哪一个字面量：它落在
     截取的输出开头之后时，那一段看上去是合法的 JSON，只有这一项告诉读者哪里不是 JSON。"""
@@ -1248,29 +1273,27 @@ def test_non_standard_json_constants_in_worker_output_are_unavailable(monkeypatc
     caps = (b'{' + _OK_HEAD + b', "min_grace_s": 150, "notes": "' + b"x" * 300 + b'", "future_key": ' + constant + _OK_TAIL + b'}')
     assert constant not in caps[:200]  # 前提：字面量在截取的开头之后
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(caps))
-    with pytest.raises(compose.WorkerUnavailableError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert str(ei.value).startswith("引擎 novaact 的能力自述输出非 JSON"), str(ei.value)
-    assert named in str(ei.value)
-    assert str(ei.value).endswith(f"：「{caps[:200].decode()}」"), str(ei.value)
-    assert compose._CAPABILITIES_CACHE == {}
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI), compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的能力自述输出非 JSON{named}：「{caps[:200].decode()}」"), {})
+    matched = []
     for answer in (constant, b"[" + constant + b"]"):
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
-        with pytest.raises(compose.WorkerUnavailableError) as ei:
-            compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
-        assert str(ei.value).startswith("引擎 novaact 的确定性 step 查询输出非 JSON"), str(ei.value)
-        assert named in str(ei.value), answer
+        matched.append(outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI))
+    assert matched == [Raised(compose.WorkerUnavailableError, f"引擎 novaact 的确定性 step 查询输出非 JSON{named}：「{literal}」"),
+                       Raised(compose.WorkerUnavailableError, f"引擎 novaact 的确定性 step 查询输出非 JSON{named}：「[{literal}]」")]
 
 
-def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_output_that_is_not_json_for_other_reasons_does_not_name_a_literal(monkeypatch, novaact_env_cmd):
     """不是因为这三个字面量而读不成 JSON 时，说明只有输出的开头，不点名字面量：写成 nan、Infinite 的文本同样只是读不成 JSON。"""
     import subprocess
 
+    got = []
     for out in (b"hello", b'{"a": nan}', b'{"a": Infinite}'):
         monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(out))
-        with pytest.raises(compose.WorkerUnavailableError) as ei:
-            compose.query_capabilities("novaact", cli_version=_CLI)
-        assert str(ei.value) == f"引擎 novaact 的能力自述输出非 JSON：「{out.decode()}」"
+        got.append(outcome(compose.query_capabilities, "novaact", cli_version=_CLI))
+    assert got == [Raised(compose.WorkerUnavailableError, "引擎 novaact 的能力自述输出非 JSON：「hello」"),
+                   Raised(compose.WorkerUnavailableError, '引擎 novaact 的能力自述输出非 JSON：「{"a": nan}」'),
+                   Raised(compose.WorkerUnavailableError, '引擎 novaact 的能力自述输出非 JSON：「{"a": Infinite}」')]
 
 
 # 输出读不成时的两种说法（ADR 0037 决策 7「标准 JSON」条：说明照实写是哪一种）：解码不成的说不是 UTF-8 编码的文本，解码之后文法不对的说非 JSON
@@ -1298,7 +1321,7 @@ _NOT_JSON_SAID = "输出非 JSON"
     ("first\u2028second\u2029third\x85fourth".encode("utf-8"), _NOT_JSON_SAID, "first\\u2028second\\u2029third\\x85fourth"),
 ], ids=["not-utf-8", "cut-inside-a-character", "undecodable-byte-at-the-cut", "ends-inside-a-character", "several-lines",
         "surrounding-spaces", "carriage-return-and-escape-sequence", "byte-order-mark", "unicode-line-separators"])
-def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, fresh_caps_cache, out, said, shown):
+def test_output_head_is_shown_as_decoded_text_in_corner_brackets(monkeypatch, novaact_env_cmd, out, said, shown):
     """输出读不成时说明里附带的开头是解码之后的文字，前后用「」括起，不是解释器的字节串写法（这一句会到使用方终端）：截取前 200 个字节、
     截在字符边界上，按 UTF-8 解码，worker 输出里解不了的字节换成替换符；括号里始终是一行，换行、制表符、别的控制字符与不显示的格式字符
     写成看得见的转义。输出不是 UTF-8 时说的是这一点、不说成非 JSON，是 UTF-8 而文法不对时说非 JSON；两种都归取不到。两个非 job 入口
@@ -1327,10 +1350,9 @@ def test_match_answer_not_one_object_or_null_per_step_is_out_of_contract(monkeyp
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
-    with pytest.raises(compose.WorkerAnswerError) as ei:
-        compose.match_deterministic("novaact", [{"keyword": None, "text": f"s{i}"} for i in range(items)], cli_version=_CLI)
-    assert type(ei.value) is compose.WorkerAnswerError and not isinstance(ei.value, compose.WorkerUnavailableError)
-    assert str(ei.value) == message
+    assert outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": f"s{i}"} for i in range(items)],
+                   cli_version=_CLI) == Raised(compose.WorkerAnswerError, message)
+    assert not issubclass(compose.WorkerAnswerError, compose.WorkerUnavailableError)
 
 
 @pytest.mark.parametrize("entry, problem", [
@@ -1359,9 +1381,8 @@ def test_match_answer_entry_that_is_none_of_the_three_results_is_out_of_contract
 
     answer = json.dumps([None, entry]).encode("utf-8")
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(answer))
-    with pytest.raises(compose.WorkerAnswerError) as ei:
-        compose.match_deterministic("novaact", [{"keyword": None, "text": "a"}, {"keyword": None, "text": "b"}], cli_version=_CLI)
-    assert str(ei.value) == f"引擎 novaact 的确定性 step 查询的第 2 条回答{problem}"
+    assert outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": "a"}, {"keyword": None, "text": "b"}],
+                   cli_version=_CLI) == Raised(compose.WorkerAnswerError, f"引擎 novaact 的确定性 step 查询的第 2 条回答{problem}")
 
 
 def test_match_answer_of_one_object_or_null_per_step_is_returned(monkeypatch, novaact_env_cmd):
@@ -1388,35 +1409,32 @@ def test_match_answer_of_one_object_or_null_per_step_is_returned(monkeypatch, no
     (b"first line\nsecond line\n", "first line\nsecond line"),
     (b"boom", "boom"),
 ])
-def test_self_describe_failure_quotes_the_worker_error_without_its_trailing_newline(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+def test_self_describe_failure_quotes_the_worker_error_without_its_trailing_newline(monkeypatch, novaact_env_cmd,
                                                                                     stderr, tail):
     """worker 以非零退出时转述它报错的尾部，去掉末尾的换行：能力自述与匹配查询两个入口相同。转述它的各处或在它之后另起一行写成因、
     或以它结束那一行，末尾的换行留着就多出一个空行。报错有好几行时中间的换行原样保留。"""
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"", returncode=3, stderr=stderr))
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert ei.value.stderr_tail == tail
-    assert str(ei.value) == f"引擎 novaact 的能力自述失败（退出码 3）：{tail}"
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
-    assert ei.value.stderr_tail == tail
-    assert str(ei.value) == f"引擎 novaact 的确定性 step 查询失败（退出码 3）：{tail}"
+    asked = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    matched = outcome(compose.match_deterministic, "novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
+    assert (asked, asked.error.stderr_tail, matched, matched.error.stderr_tail) == (
+        Raised(compose.WorkerSelfDescribeError, f"引擎 novaact 的能力自述失败（退出码 3）：{tail}"), tail,
+        Raised(compose.WorkerSelfDescribeError, f"引擎 novaact 的确定性 step 查询失败（退出码 3）：{tail}"), tail)
 
 
-def test_self_describe_failure_tail_keeps_the_last_characters_of_the_error_itself(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_self_describe_failure_tail_keeps_the_last_characters_of_the_error_itself(monkeypatch, novaact_env_cmd):
     """尾部取报错本身的最后 400 个字符：报错之后跟着一串空行时，取到的仍是报错的文字，不是只剩空行。"""
     import subprocess
 
     stderr = ("x" * 1000 + "boom").encode("utf-8") + b"\n" * 500
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(b"", returncode=3, stderr=stderr))
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert ei.value.stderr_tail == "x" * 396 + "boom"
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    assert (got, got.error.stderr_tail) == (
+        Raised(compose.WorkerSelfDescribeError, "引擎 novaact 的能力自述失败（退出码 3）：" + "x" * 396 + "boom"), "x" * 396 + "boom")
 
 
-def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeypatch, novaact_env_cmd):
     """keywords 合契约的形态都放行：声明子集、声明全部、缺键（旧 worker，视为接受全部）——反例见上一条。"""
     import subprocess
 
@@ -1425,11 +1443,14 @@ def test_query_capabilities_accepts_keywords_declaration_and_missing_key(monkeyp
                b'{"pattern": "b", "description": "d", "example": "e", "keywords": ["Given", "When", "Then"]}, '
                b'{"pattern": "c", "description": "d", "example": "e"}]' + _OK_MODEL + b'}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    caps = compose.query_capabilities("novaact", cli_version=_CLI)
-    assert [e.get("keywords") for e in caps["deterministic_steps"]] == [["Given", "When"], ["Given", "When", "Then"], None]
+    assert typed(compose.query_capabilities("novaact", cli_version=_CLI)) == {
+        **_VALID_SELF_DESCRIPTION, "deterministic_steps": [
+            {"pattern": "a", "description": "d", "example": "e", "keywords": ["Given", "When"]},
+            {"pattern": "b", "description": "d", "example": "e", "keywords": ["Given", "When", "Then"]},
+            {"pattern": "c", "description": "d", "example": "e"}]}
 
 
-def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monkeypatch, novaact_env_cmd):
     """测试目标相关键合契约的形态都放行（ADR 0049 决策 1）：顶层多 device、设备条目带 max_session_s、step 级条目带 requires
     （取值不核：未知字符串如 "foo" 原样保留，取值集合归 worker 注册期校验）、预热键为 bool；同一 device 与 ui_kind 只是
     requires 不同的两个 step 级条目不算重复（不认识的键怎样处置见 test_self_description_with_unknown_keys_is_returned_whole）。"""
@@ -1441,17 +1462,22 @@ def test_query_capabilities_accepts_target_keys_and_keeps_unknown_requires(monke
                b'{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}, '
                b'{"device": "android", "ui_kinds": ["web"], "requires": ["foo"]}]}]' + _OK_MODEL + b'}')
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    caps = compose.query_capabilities("novaact", cli_version=_CLI)
-    assert caps["targets"][1]["max_session_s"] == 8880
-    assert caps["deterministic_steps"][0]["targets"][2]["requires"] == ["foo"]  # 原样保留
-    assert compose._CAPABILITIES_CACHE != {}
+    expected = {
+        **_VALID_SELF_DESCRIPTION, "session_warmup": True,
+        "targets": [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}],
+        "deterministic_steps": [{"pattern": "a", "description": "d", "example": "e", "targets": [
+            {"device": "desktop", "ui_kinds": ["web"]}, {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]},
+            {"device": "android", "ui_kinds": ["web"], "requires": ["foo"]}]}]}  # 未知的 requires 原样保留
+    # 合契约的回答写进缓存
+    assert typed((compose.query_capabilities("novaact", cli_version=_CLI), compose._CAPABILITIES_CACHE)) == (
+        expected, {("novaact", None): expected})
 
 
 def _targets_payload(targets: list[dict]) -> bytes:
     return (b'{' + _OK_HEAD + b', "min_grace_s": 150, "targets": ' + json.dumps(targets).encode() + _OK_TAIL + b'}')
 
 
-def test_capability_targets_accept_every_valid_target_combination(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_capability_targets_accept_every_valid_target_combination(monkeypatch, novaact_env_cmd):
     """能力自述的 targets 按 core 的 VALID_TARGETS 判组合（ADR 0049 决策 1、0048 决策 1）：每个合法组合都接受，同一 device 的
     合法 ui_kind 写在一个条目里。"""
     import subprocess
@@ -1460,7 +1486,7 @@ def test_capability_targets_accept_every_valid_target_combination(monkeypatch, n
 
     targets = [{"device": d, "ui_kinds": [k for dd, k in sorted(VALID_TARGETS) if dd == d]} for d in TARGET_DEVICES]
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(_targets_payload(targets)))
-    assert compose.query_capabilities("novaact", cli_version=_CLI)["targets"] == targets
+    assert typed(compose.query_capabilities("novaact", cli_version=_CLI)) == {**_VALID_SELF_DESCRIPTION, "targets": targets}
 
 
 def _off_contract_targets() -> list[tuple[str, str]]:
@@ -1470,7 +1496,7 @@ def _off_contract_targets() -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize("device, ui_kind", _off_contract_targets())
-def test_capability_targets_reject_every_combination_outside_valid_targets(monkeypatch, novaact_env_cmd, fresh_caps_cache,
+def test_capability_targets_reject_every_combination_outside_valid_targets(monkeypatch, novaact_env_cmd,
                                                                           device, ui_kind):
     """不在 VALID_TARGETS 里的组合（含两个维度之外的取值）不论出现在顶层还是 step 级条目里都不合契约：query_capabilities 抛
     WorkerIncompatibleError，整句点名不合的那一层 targets；不写缓存。"""
@@ -1490,13 +1516,17 @@ def test_capability_targets_reject_every_combination_outside_valid_targets(monke
 def test_target_defaults_follow_missing_key_semantics():
     """ADR 0049 决策 2：顶层缺 targets 不兜缺省（契约校验按不合约定拒绝，见上）；step 级缺 targets 归一为桌面网页——不是「全部目标」、
     不是「未知放行」；缺 max_session_s 即无上限（键不出现）；有键时原样取、返回的是副本。"""
-    assert compose.step_targets({"pattern": "p"}) == [{"device": "desktop", "ui_kinds": ["web"]}]
+    assert typed(compose.step_targets({"pattern": "p"})) == [{"device": "desktop", "ui_kinds": ["web"]}]
     caps = {"targets": [{"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}]}
     got = compose.worker_targets(caps)
-    assert got == caps["targets"] and got is not caps["targets"] and got[0] is not caps["targets"][0]
-    assert "max_session_s" not in compose.worker_targets({"targets": [{"device": "desktop", "ui_kinds": ["web"]}]})[0]
+    assert typed(got) == [{"device": "android", "ui_kinds": ["web", "app"], "max_session_s": 8880}]
+    assert got is not caps["targets"] and got[0] is not caps["targets"][0]  # 返回的是副本
+    assert typed(compose.worker_targets({"targets": [{"device": "desktop", "ui_kinds": ["web"]}]})) == [
+        {"device": "desktop", "ui_kinds": ["web"]}]
     entry = {"targets": [{"device": "ios", "ui_kinds": ["web"], "requires": ["web_context"]}]}
-    assert compose.step_targets(entry) == entry["targets"] and compose.step_targets(entry)[0] is not entry["targets"][0]
+    got = compose.step_targets(entry)
+    assert typed(got) == [{"device": "ios", "ui_kinds": ["web"], "requires": ["web_context"]}]
+    assert got[0] is not entry["targets"][0]  # 返回的是副本
 
 
 def test_available_and_unsupported_targets_are_pure_set_operations():
@@ -1527,30 +1557,27 @@ def test_available_and_unsupported_targets_are_pure_set_operations():
     assert compose.unsupported_targets([{"device": "android", "ui_kinds": ["web"]}], only_app) == [{"device": "android", "ui_kinds": ["web"]}]
     reversed_decl = [{"device": "ios", "ui_kinds": ["web"]}, {"device": "desktop", "ui_kinds": ["web"]}]
     both = [{"device": "desktop", "ui_kinds": ["web"]}, {"device": "ios", "ui_kinds": ["web"]}]
-    assert [t["device"] for t in compose.available_targets(reversed_decl, both)] == ["ios", "desktop"]
+    assert compose.available_targets(reversed_decl, both) == [{"device": "ios", "ui_kinds": ["web"]}, {"device": "desktop", "ui_kinds": ["web"]}]
 
 
-def test_query_capabilities_wrong_engine_names_the_misconfiguration(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_wrong_engine_names_the_misconfiguration(monkeypatch, novaact_env_cmd):
     """自称的引擎对不上 → 诊断点名「路径指错」并给出要查的配置项，排在协议版本核对之后（协议版本相同才看它）。它的改法是改正 worker
     路径，所以单独一句，同一份自述里别的不合项不再列出；不是协议版本不同、不加固定话。"""
     import subprocess
 
     payload = b'{"schema_version": 2, "engine": "midscene", "min_grace_s": -1, "deterministic_steps": [], "model_id": "m"}'
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(payload))
-    with pytest.raises(compose.WorkerIncompatibleError, match="自称 'midscene'.*GHERKAI_WORKER_") as ei:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert not isinstance(ei.value, compose.WorkerProtocolMismatchError)
-    assert ei.value.reported_protocol_version == compose.WORKER_PROTOCOL_VERSION
-    assert "targets" not in str(ei.value) and "min_grace_s" not in str(ei.value)  # 只这一句，同一份自述里别的不合项不列出
-    # 原因本身已是整句：停下的入口原样输出的整句就是它，不接「没有用它执行。」；doctor 与 list-engines 写的原因是同一句
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    # 只这一句，同一份自述里别的不合项（缺 targets、下限为负）不列出。原因本身已是整句：停下的入口原样输出的整句就是它，不接「没有用它
+    # 执行。」；doctor 与 list-engines 写的原因是同一句
     sentence = ("要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？"
                 "（检查 GHERKAI_WORKER_*_CMD）")
-    assert (str(ei.value), ei.value.reason) == (sentence, sentence)
-    assert compose._CAPABILITIES_CACHE == {}
+    assert (got, got.error.reason, got.error.reported_protocol_version, compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerIncompatibleError, sentence), sentence, 2, {})
 
 
 def test_query_capabilities_wrong_engine_in_an_otherwise_conforming_answer_raises_the_one_sentence(monkeypatch, tmp_path,
-                                                                                                    novaact_env_cmd, fresh_caps_cache):
+                                                                                                    novaact_env_cmd):
     """要问的是 novaact，GHERKAI_WORKER_NOVAACT_CMD 拉起的假 worker 对 --capabilities 答的自述协议版本 2、engine 写 midscene，其余各键
     合约定：query_capabilities 抛出的确切类型是 WorkerIncompatibleError（不是它的子类 WorkerProtocolMismatchError），整句是路径指错的
     那一句，不接「没有用它执行。」与固定话。"""
@@ -1565,57 +1592,56 @@ def test_query_capabilities_wrong_engine_in_an_otherwise_conforming_answer_raise
         "要问的是引擎 novaact 的 worker，回答的却自称 'midscene'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）")
 
 
-def test_ask_worker_no_payload_entry_does_not_inherit_stdin(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_ask_worker_no_payload_entry_does_not_inherit_stdin(monkeypatch, novaact_env_cmd):
     """无 stdin 载荷的入口（`--capabilities`）显式 stdin=DEVNULL、不继承调用者 stdin：不认该 flag 的 worker 会掉进 job 模式
     读 stdin，继承来的 TTY 让它挂到超时才被判「自述超时」（诊断指错方向、还吞使用方键入）；DEVNULL 让它立刻读到空行、当场结束
     （非零退出，或以 0 退出并输出一条拒绝事件，两种结束方式见 `compose._ask_worker`），都不降级。
     `--match-steps` 有 stdin 载荷（input=…），subprocess 不许同时给 stdin，故那条不设。"""
     import subprocess
 
-    captured: list[dict] = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: captured.append(kw) or _fake_caps_proc(
-        _caps_json() if "--capabilities" in cmd else b"[null]"))
-    compose.query_capabilities("novaact", cli_version=_CLI)
-    compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI)
-    assert [kw.get("stdin") for kw in captured] == [subprocess.DEVNULL, None]
-    assert captured[1]["input"] == b'[{"keyword": null, "text": "x"}]'
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json() if "--capabilities" in cmd else b"[null]"))
+    monkeypatch.setattr(subprocess, "run", runs)
+    assert (compose.query_capabilities("novaact", cli_version=_CLI),
+            compose.match_deterministic("novaact", [{"keyword": None, "text": "x"}], cli_version=_CLI), runs.calls) == (
+        _VALID_SELF_DESCRIPTION, [None],
+        [(["/fake/novaact-worker", "--capabilities"], _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, []), stdin=subprocess.DEVNULL)),
+         (["/fake/novaact-worker", "--match-steps"], _asked(({}, []), input=b'[{"keyword": null, "text": "x"}]', stdin=None))])
 
 
-def test_query_capabilities_unknown_engine_raises(fresh_caps_cache):
-    with pytest.raises(ValueError, match="未知引擎"):
-        compose.query_capabilities("nope", cli_version=_CLI)
+def test_query_capabilities_unknown_engine_raises():
+    assert outcome(compose.query_capabilities, "nope", cli_version=_CLI) == Raised(
+        ValueError, "未知引擎：'nope'（可用：['midscene', 'novaact']）")
 
 
-def test_query_capabilities_midscene_gets_no_nova_env(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_query_capabilities_midscene_gets_no_nova_env(monkeypatch, novaact_env_cmd):
     """NOVA_ACT_TIMEOUT_S 只注给 Nova（它是 Nova 的配置项）——Midscene 的下限由它自己的收尾预算算出。"""
     import subprocess
 
-    captured = {}
-    monkeypatch.setattr(subprocess, "run",
-                        lambda cmd, **kw: captured.update(kw) or _fake_caps_proc(_caps_json("midscene", 31)))
-    monkeypatch.delenv("NOVA_ACT_TIMEOUT_S", raising=False)
-    assert compose.query_capabilities("midscene", cli_version=_CLI)["min_grace_s"] == 31
-    assert "NOVA_ACT_TIMEOUT_S" not in captured["env"]
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json("midscene", 31)))
+    monkeypatch.setattr(subprocess, "run", runs)
+    assert (compose.query_capabilities("midscene", cli_version=_CLI), runs.calls) == (
+        _MIDSCENE_SELF_DESCRIPTION, [(["/fake/midscene-worker", "--capabilities"], _asked(({}, [])))])
 
 
 # ---- _ask_worker：起不来的各种 OSError 都收成取不到（WorkerUnavailableError，调用点据类分叉、不冒 traceback）----
 # 真起子进程（不 mock subprocess）：要验的正是 subprocess.run 在这几种情形下实际抛什么，mock 掉就验不到。
 
-def test_ask_worker_non_executable_override_is_unavailable(monkeypatch, fresh_caps_cache, tmp_path):
+def test_ask_worker_non_executable_override_is_unavailable(monkeypatch, tmp_path):
     """env 覆写指向一个没有执行权限的文件 → subprocess 抛 PermissionError（不是 FileNotFoundError），也要收成取不到。"""
     script = tmp_path / "worker.sh"
     script.write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
     script.chmod(0o644)
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", str(script))
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CWD", raising=False)
-    with pytest.raises(compose.WorkerUnavailableError, match="起不来") as e:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert isinstance(e.value.__cause__, PermissionError)
-    assert "GHERKAI_WORKER_NOVAACT_CMD" in str(e.value)  # 点名用的是哪一级的命令
-    assert compose._CAPABILITIES_CACHE == {}
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    # 系统给的那一句按本平台的错误码与说明拼出；点名用的是哪一级的命令
+    denied = f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: {str(script)!r}"
+    assert (got, Raised.of(got.error.__cause__), compose._CAPABILITIES_CACHE) == (
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 worker 起不来（{denied}）——用的是「env GHERKAI_WORKER_NOVAACT_CMD」，"
+                                               "该命令不可执行或工作目录不可用？"),
+        Raised(PermissionError, denied), {})
 
 
-def test_ask_worker_cwd_not_a_directory_is_unavailable(monkeypatch, fresh_caps_cache, tmp_path):
+def test_ask_worker_cwd_not_a_directory_is_unavailable(monkeypatch, tmp_path):
     """配套的 _CWD 指向普通文件 → subprocess 抛 NotADirectoryError，同样收成取不到。"""
     import shlex
 
@@ -1623,28 +1649,31 @@ def test_ask_worker_cwd_not_a_directory_is_unavailable(monkeypatch, fresh_caps_c
     not_a_dir.write_text("x", encoding="utf-8")
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", shlex.quote(sys.executable))
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CWD", str(not_a_dir))
-    with pytest.raises(compose.WorkerUnavailableError, match="起不来") as e:
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert isinstance(e.value.__cause__, NotADirectoryError)
+    got = outcome(compose.query_capabilities, "novaact", cli_version=_CLI)
+    # 系统给的那一句按本平台的错误码与说明拼出
+    not_dir = f"[Errno {errno.ENOTDIR}] {os.strerror(errno.ENOTDIR)}: {str(not_a_dir)!r}"
+    assert (got, Raised.of(got.error.__cause__)) == (
+        Raised(compose.WorkerUnavailableError, f"引擎 novaact 的 worker 起不来（{not_dir}）——用的是「env GHERKAI_WORKER_NOVAACT_CMD」，"
+                                               "该命令不可执行或工作目录不可用？"),
+        Raised(NotADirectoryError, not_dir))
 
 
 # ---- nova_act_timeout_s：惰性取值、坏值给产品语言的 ValueError（不在 import 时求值）----
 
-@pytest.fixture
-def fresh_nova_timeout(monkeypatch):
-    """清空取值缓存（monkeypatch 在用例结束时还原原值）：缓存跨用例泄漏会让「环境变量怎么设就取到什么」的断言失真。"""
-    monkeypatch.setattr(compose, "_nova_act_timeout_cached", None)
+def _bad_nova_timeout(raw: str) -> str:
+    """环境变量 NOVA_ACT_TIMEOUT_S 写成 raw 时给使用者的整句（值按 Python 的 repr 引出）。"""
+    return (f"环境变量 NOVA_ACT_TIMEOUT_S 须是正整数秒（单个 AI 操作的时间上界），当前值：{raw!r}。"
+            "改成整数秒（如 120），或删掉它使用默认值 120。")
 
 
-def test_nova_act_timeout_default_and_override(monkeypatch, fresh_nova_timeout):
-    monkeypatch.delenv("NOVA_ACT_TIMEOUT_S", raising=False)
+def test_nova_act_timeout_default_and_override(monkeypatch):
     assert compose.nova_act_timeout_s() == 120
     monkeypatch.setattr(compose, "_nova_act_timeout_cached", None)
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "300")
     assert compose.nova_act_timeout_s() == 300
 
 
-def test_nova_act_timeout_is_cached_after_first_read(monkeypatch, fresh_nova_timeout):
+def test_nova_act_timeout_is_cached_after_first_read(monkeypatch):
     """一个进程内只解析一次：注给 worker 的值与自述查询用的值是同一个（自述缓存不设失效的前提）。"""
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "200")
     assert compose.nova_act_timeout_s() == 200
@@ -1653,11 +1682,9 @@ def test_nova_act_timeout_is_cached_after_first_read(monkeypatch, fresh_nova_tim
 
 
 @pytest.mark.parametrize("bad", ["120s", "150.5", "", "0", "-5", "abc"])
-def test_nova_act_timeout_bad_value_raises_product_message(monkeypatch, fresh_nova_timeout, bad):
+def test_nova_act_timeout_bad_value_raises_product_message(monkeypatch, bad):
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", bad)
-    with pytest.raises(ValueError, match="NOVA_ACT_TIMEOUT_S") as e:
-        compose.nova_act_timeout_s()
-    assert repr(bad) in str(e.value)
+    assert outcome(compose.nova_act_timeout_s) == Raised(ValueError, _bad_nova_timeout(bad))
     # 坏值不进缓存：改对之后立刻生效
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "90")
     assert compose.nova_act_timeout_s() == 90
@@ -1665,97 +1692,88 @@ def test_nova_act_timeout_bad_value_raises_product_message(monkeypatch, fresh_no
 
 def test_bad_nova_act_timeout_does_not_break_import(tmp_path):
     """坏值不在 import 时抛异常：CLI 顶层 import 本模块，import 期抛异常会让 --version、plan 这些与 Nova 无关的命令也以 traceback 结束。"""
-    import os
-    import subprocess
-
     env = {**os.environ, "NOVA_ACT_TIMEOUT_S": "120s"}
-    proc = subprocess.run([sys.executable, "-c", "import gherkai_runtime.compose"], env=env,
-                          capture_output=True, cwd=tmp_path, timeout=60)
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert process_exit([sys.executable, "-c", "import gherkai_runtime.compose"], env=env, cwd=tmp_path, timeout=60) == WorkerExit(
+        0, "", "")
 
 
-def test_bad_nova_act_timeout_only_disables_nova_leg(monkeypatch, fresh_nova_timeout, midscene_env_cmd):
+def test_bad_nova_act_timeout_only_disables_nova_leg(monkeypatch, midscene_env_cmd):
     """本机后端：坏值只让 Nova 引擎项变成一用即抛的占位项，Midscene 照常装配（不受影响）。"""
-    from gherkai_core.adapters.subprocess_engine import SubprocessEngine
-
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "120s")
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    assert isinstance(engines["midscene"], SubprocessEngine)
-    for call in (lambda: engines["novaact"].run_scope(object()), lambda: engines["novaact"].start_scope(object())):
-        with pytest.raises(ValueError, match="NOVA_ACT_TIMEOUT_S"):
-            call()
+    assert (_assembled(engines), outcome(engines["novaact"].start_scope, object())) == ({
+        "novaact": ("_UnavailableEngine", Raised(ValueError, _bad_nova_timeout("120s"))),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)},
+        Raised(ValueError, _bad_nova_timeout("120s")))
 
 
-def test_bad_nova_act_timeout_fails_nova_capabilities_query(monkeypatch, fresh_nova_timeout, novaact_env_cmd,
-                                                            fresh_caps_cache):
+def test_bad_nova_act_timeout_fails_nova_capabilities_query(monkeypatch, novaact_env_cmd):
     """能力自述查询同样取这个值：用到 Nova 的本机 run 在运行前检查就以退出码 2 结束（调用点收 ValueError），不 spawn。"""
     import subprocess
 
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("坏值不应 spawn worker"))
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "150.5")
-    with pytest.raises(ValueError, match="NOVA_ACT_TIMEOUT_S"):
-        compose.query_capabilities("novaact", cli_version=_CLI)
-    assert compose._CAPABILITIES_CACHE == {}
+    assert (outcome(compose.query_capabilities, "novaact", cli_version=_CLI), compose._CAPABILITIES_CACHE) == (
+        Raised(ValueError, _bad_nova_timeout("150.5")), {})
 
 
-def test_bad_nova_act_timeout_only_disables_nova_fargate_leg(monkeypatch, fresh_nova_timeout):
+def test_bad_nova_act_timeout_only_disables_nova_fargate_leg(monkeypatch):
     """云端后端同理：装配本身不抛，Nova 引擎项一用即抛，Midscene 照常构造。"""
     from gherkai_core.adapters import fargate_engine as fe
 
     captured: list = []
     monkeypatch.setattr(fe, "FargateEngine", lambda **kw: captured.append(kw) or "fake")
     monkeypatch.setenv("NOVA_ACT_TIMEOUT_S", "0")
+    ecs, s3 = object(), object()
     engines = compose.build_fargate_engines(
         run_id="rid-1", cluster="c", events_table="e", bucket="b", report_dir="runs",
         network_config={"subnets": ["subnet-x"]}, worker_task_defs={"novaact": "arn:rev:1", "midscene": "arn:rev:2"},
-        region="us-west-2", ecs=object(), s3=object())
-    assert engines["midscene"] == "fake" and len(captured) == 1
-    assert "NOVA_ACT_TIMEOUT_S" not in captured[0]["extra_env"]
-    with pytest.raises(ValueError, match="NOVA_ACT_TIMEOUT_S"):
-        engines["novaact"].start_scope(object())
+        region="us-west-2", ecs=ecs, s3=s3)
+    # 只构造了 Midscene 的一个，它的附加环境里没有 NOVA_ACT_TIMEOUT_S
+    assert (engines["midscene"], captured, outcome(engines["novaact"].start_scope, object())) == ("fake", [{
+        "ecs_client": ecs, "s3_client": s3, "run_id": "rid-1", "cluster": "c", "task_definition": "arn:rev:2",
+        "network_config": {"subnets": ["subnet-x"]}, "job_s3": ("b", "runs/rid-1/jobs-in/"), "events_table_name": "e",
+        "container_name": "midscene-worker", "artifact_s3": ("b", "runs/rid-1/"),
+        "sdk_artifact_dir_env": {"MIDSCENE_RUN_DIR": "/tmp/gherkai-run/rid-1/midscene-run"}, "extra_env": {}, "region": "us-west-2"}],
+        Raised(ValueError, _bad_nova_timeout("0")))
 
 
 # ---- engine_min_grace：下限取自自述对象、复用该引擎任一份缓存（ADR 0024「引擎自报下限」）----
 
-def test_engine_min_grace_takes_worker_self_reported_value(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_engine_min_grace_takes_worker_self_reported_value(monkeypatch, novaact_env_cmd):
     """下限取 worker 自报值（组合根不再持任何引擎特定常量）；一份缓存都没有时**不带 steps 目录**问一次
     （下限是引擎自己的收尾预算、与使用方 step 无关）。"""
     import subprocess
 
-    captured, calls = {}, []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: (
-        calls.append(cmd), captured.update(kw, cmd=cmd))[0] or _fake_caps_proc(_caps_json()))
-    monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")  # 弄脏宿主 env，否则下面的断言空过
-    assert compose.engine_min_grace("novaact", cli_version=_CLI) == 150.0
-    assert captured["cmd"] == ["/fake/novaact-worker", "--capabilities"]
-    assert "GHERKAI_STEPS_DIR" not in captured["env"]
-    assert compose.engine_min_grace("novaact", cli_version=_CLI) == 150.0  # 第二次走 query_capabilities 写下的缓存
-    assert len(calls) == 1
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json()))
+    monkeypatch.setattr(subprocess, "run", runs)
+    monkeypatch.setenv("GHERKAI_STEPS_DIR", "/host/steps")  # 弄脏宿主 env，否则下面「清掉该键」照不出来
+    # 第二次走 query_capabilities 写下的缓存，只拉起一次
+    assert typed((compose.engine_min_grace("novaact", cli_version=_CLI), compose.engine_min_grace("novaact", cli_version=_CLI),
+                  runs.calls)) == (
+        150.0, 150.0, [(["/fake/novaact-worker", "--capabilities"], _asked(({"NOVA_ACT_TIMEOUT_S": "120"}, ["GHERKAI_STEPS_DIR"])))])
 
 
 def test_engine_min_grace_reuses_capabilities_asked_with_steps_dir(
-        monkeypatch, novaact_env_cmd, fresh_caps_cache, tmp_path):
+        monkeypatch, novaact_env_cmd, tmp_path):
     """运行前检查带着 steps 目录问过 → 下限直接取那份缓存对象、**不再 spawn**（下限与 step 无关，故不挑目录）：
     这就是「本机 run 每引擎只 spawn 一次自述」的落点。另一引擎不共用缓存项。"""
     import subprocess
 
-    calls: list[str] = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd[0])
-        engine = "novaact" if "novaact" in cmd[0] else "midscene"
-        return _fake_caps_proc(_caps_json(engine, 150 if engine == "novaact" else 31))
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=tmp_path / "steps")  # run 的运行前检查那一次
-    assert calls == ["/fake/novaact-worker"]
-    assert compose.engine_min_grace("novaact", cli_version=_CLI) == 150.0
-    assert calls == ["/fake/novaact-worker"]  # 没有第二次 spawn
-    assert compose.engine_min_grace("midscene", cli_version=_CLI) == 31.0
-    assert calls == ["/fake/novaact-worker", "/fake/midscene-worker"]
+    runs = _WorkerRuns(lambda cmd: _fake_caps_proc(_caps_json("novaact", 150) if "novaact" in cmd[0] else _caps_json("midscene", 31)))
+    monkeypatch.setattr(subprocess, "run", runs)
+    nova = (["/fake/novaact-worker", "--capabilities"], _asked(({"GHERKAI_STEPS_DIR": f"{tmp_path}/steps", "NOVA_ACT_TIMEOUT_S": "120"}, [])))
+    # run 的运行前检查那一次
+    assert (compose.query_capabilities("novaact", cli_version=_CLI, steps_dir=tmp_path / "steps"), runs.calls) == (
+        _VALID_SELF_DESCRIPTION, [nova])
+    # 没有第二次 spawn
+    assert typed((compose.engine_min_grace("novaact", cli_version=_CLI), runs.calls)) == (150.0, [nova])
+    # 另一引擎不共用缓存项：不带 steps 目录问一次
+    assert typed((compose.engine_min_grace("midscene", cli_version=_CLI), runs.calls)) == (
+        31.0, [nova, (["/fake/midscene-worker", "--capabilities"], _asked(({}, [])))])
 
 
-def test_engine_min_grace_worker_failure_fails_loud(monkeypatch, novaact_env_cmd, fresh_caps_cache):
+def test_engine_min_grace_worker_failure_fails_loud(monkeypatch, novaact_env_cmd):
     """取不到就抛（异常原样冒上去、调用点以退出码 2 结束）——**绝不回落猜的常量**：那等于 grace 默默不够、收尾被强杀。"""
     import subprocess
 
@@ -1765,18 +1783,16 @@ def test_engine_min_grace_worker_failure_fails_loud(monkeypatch, novaact_env_cmd
     assert compose._CAPABILITIES_CACHE == {}
 
 
-def test_engine_min_grace_unknown_engine_raises(fresh_caps_cache):
+def test_engine_min_grace_unknown_engine_raises():
     # 未知引擎在定位链的单点校验处抛（不再静默给 0.0——那会让 core 的 grace 护栏对拼错的引擎名形同废除）
-    with pytest.raises(ValueError, match="未知引擎"):
-        compose.engine_min_grace("unknown", cli_version=_CLI)
+    assert outcome(compose.engine_min_grace, "unknown", cli_version=_CLI) == Raised(
+        ValueError, "未知引擎：'unknown'（可用：['midscene', 'novaact']）")
 
 
-def test_engine_min_grace_miss_raises_worker_not_found(monkeypatch, fresh_caps_cache):
+def test_engine_min_grace_miss_raises_worker_not_found(monkeypatch):
     """本机没定位到该引擎 worker → WorkerNotFoundError（doctor 据此跳过比对、run 据此以退出码 2 结束并带安装指引）。"""
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    with pytest.raises(compose.WorkerNotFoundError):
-        compose.engine_min_grace("midscene", cli_version=_CLI)
+    assert outcome(compose.engine_min_grace, "midscene", cli_version=_CLI) == Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND)
 
 
 # ---- 命名（ADR 0033「命名：资源名由一个前缀推出」一节）：prefix + 基名推导 / task-def / container / SSM 路径 ----
@@ -1810,11 +1826,11 @@ def _clear_aws_env(monkeypatch):
 def test_resolve_cloud_target_derives_all_names_from_prefix(monkeypatch):
     _clear_aws_env(monkeypatch)
     t = compose.resolve_cloud_target(prefix="prod-", region="us-west-2")
-    assert (t.prefix, t.region, t.profile) == ("prod-", "us-west-2", None)
-    assert (t.runs_table, t.events_table, t.bucket, t.cluster) == (
-        "prod-runs", "prod-events", "prod-artifacts", "prod-cluster")
     # 三 Lambda 名同源推导；detached_chain_lambdas 顺序即链上顺序（kicker→reconciler→exit-observer）
-    assert t.detached_chain_lambdas == ["prod-kicker", "prod-reconciler", "prod-exit-observer"]
+    assert (t, t.detached_chain_lambdas) == (compose.CloudTarget(
+        prefix="prod-", region="us-west-2", profile=None, runs_table="prod-runs", events_table="prod-events", bucket="prod-artifacts",
+        cluster="prod-cluster", kicker_lambda="prod-kicker", reconciler_lambda="prod-reconciler", exit_observer_lambda="prod-exit-observer"),
+        ["prod-kicker", "prod-reconciler", "prod-exit-observer"])
 
 
 def test_resolve_cloud_target_ignores_the_retired_per_resource_env_vars(monkeypatch):
@@ -1826,10 +1842,7 @@ def test_resolve_cloud_target_ignores_the_retired_per_resource_env_vars(monkeypa
     monkeypatch.setenv("AWS_S3_BUCKET", "env-bucket")
     monkeypatch.setenv("AWS_PROFILE", "env-prof")
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
-    t = compose.resolve_cloud_target()
-    assert (t.prefix, t.profile, t.region) == ("stage-", "env-prof", "eu-west-1")
-    assert (t.runs_table, t.events_table, t.bucket, t.cluster) == (
-        "stage-runs", "stage-events", "stage-artifacts", "stage-cluster")
+    assert compose.resolve_cloud_target() == _cloud_target("stage-", "eu-west-1", "env-prof")
 
 
 def test_resolve_cloud_target_flags_win_over_env(monkeypatch):
@@ -1837,10 +1850,8 @@ def test_resolve_cloud_target_flags_win_over_env(monkeypatch):
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "stage-")
     monkeypatch.setenv("AWS_PROFILE", "env-prof")
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
-    t = compose.resolve_cloud_target(prefix="prod-", profile="flag-prof", region="ap-south-1")
-    assert (t.prefix, t.profile, t.region) == ("prod-", "flag-prof", "ap-south-1")
-    assert (t.runs_table, t.bucket, t.events_table, t.cluster, t.kicker_lambda) == (
-        "prod-runs", "prod-artifacts", "prod-events", "prod-cluster", "prod-kicker")
+    assert compose.resolve_cloud_target(prefix="prod-", profile="flag-prof", region="ap-south-1") == _cloud_target(
+        "prod-", "ap-south-1", "flag-prof")
 
 
 @pytest.mark.parametrize("override", ["runs_table", "bucket", "events_table", "cluster",
@@ -1848,23 +1859,25 @@ def test_resolve_cloud_target_flags_win_over_env(monkeypatch):
 def test_resolve_cloud_target_takes_no_per_resource_override(override):
     # 没有给单个资源另起名字的入口（ADR 0033「命名」一节，被拒方案「给表与桶单独起名的覆盖层」）：形参不存在，传了即 TypeError、
     # 不被静默忽略
-    with pytest.raises(TypeError):
-        compose.resolve_cloud_target(prefix="prod-", region="us-west-2", **{override: "x"})
+    assert outcome(compose.resolve_cloud_target, prefix="prod-", region="us-west-2", **{override: "x"}) == Raised(
+        TypeError, f"resolve_cloud_target() got an unexpected keyword argument '{override}'")
 
 
 def test_resolve_cloud_target_default_prefix_when_nothing_given(monkeypatch):
     _clear_aws_env(monkeypatch)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: None)  # 不摸真 ~/.aws
-    t = compose.resolve_cloud_target()
-    assert t.prefix == names.DEFAULT_PREFIX and t.runs_table == f"{names.DEFAULT_PREFIX}runs"
-    assert t.region is None and t.profile is None  # 真无 → fail-loud，不硬编码 east
+    # region 与 profile 真无 → None（fail-loud，不硬编码 east）
+    assert compose.resolve_cloud_target() == compose.CloudTarget(
+        prefix="gherkai-", region=None, profile=None, runs_table="gherkai-runs", events_table="gherkai-events",
+        bucket="gherkai-artifacts", cluster="gherkai-cluster", kicker_lambda="gherkai-kicker", reconciler_lambda="gherkai-reconciler",
+        exit_observer_lambda="gherkai-exit-observer")
 
 
 def test_is_botocore_error_classifies():
     from botocore.exceptions import ClientError
 
-    assert compose.is_botocore_error(ClientError({"Error": {"Code": "X"}}, "Op"))
-    assert not compose.is_botocore_error(ValueError("不是云端故障"))
+    assert typed((compose.is_botocore_error(ClientError({"Error": {"Code": "X"}}, "Op")),
+                  compose.is_botocore_error(ValueError("不是云端故障")))) == (True, False)
 
 
 # ---- build_fargate_engines（ADR 0033/0016 决策 A/C + 0038 显式 revision）----
@@ -1875,11 +1888,10 @@ _REV = {"novaact": "arn:aws:ecs:us-west-2:1:task-definition/prod-novaact-worker:
 def test_build_fargate_engines_per_engine_taskdef_and_region_no_profile(monkeypatch):
     # 注入 fake FargateEngine 捕获构造参数（不连 AWS、不 require boto3）
     import gherkai_core.adapters.fargate_engine as fe
-    captured = []
 
     class _FakeFargate:
         def __init__(self, **kwargs):
-            captured.append(kwargs)
+            self.kwargs = kwargs
 
     monkeypatch.setattr(fe, "FargateEngine", _FakeFargate)
     ecs, s3 = object(), object()
@@ -1889,32 +1901,32 @@ def test_build_fargate_engines_per_engine_taskdef_and_region_no_profile(monkeypa
         bucket="prod-artifacts", report_dir="runs", network_config=network,
         worker_task_defs=_REV, region="us-west-2", ecs=ecs, s3=s3,
     )
-    assert set(engines) == {"novaact", "midscene"}
-    by_engine = {k["task_definition"]: k for k in captured}
-    # **显式 revision ARN**（ADR 0038 不变量：永不传 family 名——family 取最新 ACTIVE 会被任何一次 push 劫持）
-    assert set(by_engine) == set(_REV.values())
-    nova = by_engine[_REV["novaact"]]
-    assert nova["container_name"] == "novaact-worker"
-    assert nova["run_id"] == "rid-1" and nova["cluster"] == "prod-cluster"
-    assert nova["events_table_name"] == "prod-events"
-    assert nova["network_config"] is network       # 推进器从 env 读出的网络配置原样转交
-    # 调用方注入的句柄原样转交、本函数不另建（推进器把同一批句柄分给 store 与 engine）
-    assert nova["ecs_client"] is ecs and nova["s3_client"] is s3
-    assert nova["region"] == "us-west-2"          # region 注入（决策 C）
-    assert "profile" not in nova                    # **profile 不传 FargateEngine**（正确非对称，决策 C）
-    # job_s3 是 (bucket, "{report_dir}/{run_id}/jobs-in/")——**jobs-in/ 非 jobs/**（与判定明细的键分开，理由见 build_fargate_engines
-    # 里 job_s3 上方的注释）
-    assert nova["job_s3"] == ("prod-artifacts", "runs/rid-1/jobs-in/")
-    # artifact_s3 = (bucket, "{report_dir}/{run_id}/")——**cloud 必注入**（否则容器盘销毁产物必丢，ADR 0029）
-    assert nova["artifact_s3"] == ("prod-artifacts", "runs/rid-1/")
-    # SDK 产物落点 env（按引擎、容器内路径）——**uploader 靠它算 run_dir，缺它 no-op 报 file://、产物丢**（实际运行暴露）。
-    assert nova["sdk_artifact_dir_env"] == {"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid-1/nova-trajectories"}
-    # Nova act timeout **双端同源**（ADR 0024 grace 硬约束）：云端后端也须显式注入——容器不继承本地 env，
-    # 缺它则 worker 落回自带字面量、调 NOVA_ACT_TIMEOUT_S 只抬高 grace 下限、改不动容器内单 act 上界。
-    assert nova["extra_env"]["NOVA_ACT_TIMEOUT_S"] == str(compose.nova_act_timeout_s())
-    mid = by_engine[_REV["midscene"]]
-    assert mid["sdk_artifact_dir_env"] == {"MIDSCENE_RUN_DIR": "/tmp/gherkai-run/rid-1/midscene-run"}
-    assert "NOVA_ACT_TIMEOUT_S" not in mid["extra_env"]  # 引擎特定值只给该引擎（Midscene 无可控 act timeout）
+    # 每个引擎项的整份构造参数：
+    # - **显式 revision ARN**（ADR 0038 不变量：永不传 family 名——family 取最新 ACTIVE 会被任何一次 push 劫持）；
+    # - 调用方注入的句柄原样转交、本函数不另建（推进器把同一批句柄分给 store 与 engine）；region 注入、**profile 不传
+    #   FargateEngine**（正确非对称，ADR 0016 决策 C）；
+    # - job_s3 是 (bucket, "{report_dir}/{run_id}/jobs-in/")——**jobs-in/ 非 jobs/**（与判定明细的键分开，理由见
+    #   build_fargate_engines 里 job_s3 上方的注释）；artifact_s3 = (bucket, "{report_dir}/{run_id}/")——**cloud 必注入**（否则容器盘
+    #   销毁产物必丢，ADR 0029）；
+    # - SDK 产物落点 env（按引擎、容器内路径）——**uploader 靠它算 run_dir，缺它 no-op 报 file://、产物丢**（实际运行暴露）；
+    # - Nova act timeout **双端同源**（ADR 0024 grace 硬约束）：云端后端也须显式注入——容器不继承本地 env，缺它则 worker 落回自带
+    #   字面量、调 NOVA_ACT_TIMEOUT_S 只抬高 grace 下限、改不动容器内单 act 上界；没有设环境变量时取缺省值 120。引擎特定值只给该引擎
+    #   （Midscene 无可控 act timeout）。
+    common = {"ecs_client": ecs, "s3_client": s3, "run_id": "rid-1", "cluster": "prod-cluster",
+              "network_config": {"subnets": ["subnet-x"], "securityGroups": ["sg-1"], "assignPublicIp": "ENABLED"},
+              "job_s3": ("prod-artifacts", "runs/rid-1/jobs-in/"), "events_table_name": "prod-events",
+              "artifact_s3": ("prod-artifacts", "runs/rid-1/"), "region": "us-west-2"}
+    assert {name: e.kwargs for name, e in engines.items()} == {
+        "novaact": {**common, "task_definition": "arn:aws:ecs:us-west-2:1:task-definition/prod-novaact-worker:7",
+                    "container_name": "novaact-worker",
+                    "sdk_artifact_dir_env": {"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid-1/nova-trajectories"},
+                    "extra_env": {"NOVA_ACT_TIMEOUT_S": "120"}},
+        "midscene": {**common, "task_definition": "arn:aws:ecs:us-west-2:1:task-definition/prod-midscene-worker:3",
+                     "container_name": "midscene-worker",
+                     "sdk_artifact_dir_env": {"MIDSCENE_RUN_DIR": "/tmp/gherkai-run/rid-1/midscene-run"}, "extra_env": {}}}
+    # 推进器从 env 读出的网络配置原样转交（同一个对象）
+    assert (engines["novaact"].kwargs["network_config"] is network, engines["midscene"].kwargs["network_config"] is network) == (
+        True, True)
 
 
 # ---- build_cloud_stores（ADR 0016 组合根注入 / 0030 决定六「云端提交记录」条的「装配」一项）----
@@ -1955,17 +1967,16 @@ def test_build_cloud_stores_uses_injected_handles_without_building_clients(monke
         table="prod-runs", bucket="prod-artifacts", prefix="reports", region="us-west-2",
         ddb_table=ddb_table, s3=s3)
 
-    # 只返回三层 store：前台 run 只有本机后端（ADR 0016 决策 A），云端没有 artifacts 落点工厂的使用方
-    assert stores == ("<run_store>", "<result_store>", "<report_store>")
-    assert seen["run_store"][0] == (ddb_table,)     # DDB 吃注入的 resource.Table，不另建
-    # 三个 S3 件套共享注入的那**一个** client（喂错句柄类型运行时才 AttributeError，ADR 0016）。判定明细与报告用规范化之后的报告
-    # 前缀（"reports" → "reports/"，避粘连 key）；jobs 对象用同一个产物桶、键在命名真源的定义前缀下，不用报告前缀
-    for name in ("result_store", "report_store"):
-        assert seen[name][0] == (s3, "prod-artifacts", "reports/")
-    assert seen["jobs_objects"][0] == (s3, "prod-artifacts", names.DEFINITIONS_PREFIX)
-    # RunStore 带 jobs 对象的存取：本函数的调用方都要建 run 或读整份运行定义。不带 listing 时不注入列举用的索引名、不做索引就绪检查：
-    # 列举只经先过检查的装配路径（ADR 0041 决策七「索引就绪判据」）
-    assert seen["run_store"][1] == {"jobs_objects": "<jobs_objects>", "detached": False, "list_index_name": None}
+    # 只返回三层 store：前台 run 只有本机后端（ADR 0016 决策 A），云端没有 artifacts 落点工厂的使用方。DDB 吃注入的 resource.Table，
+    # 不另建；三个 S3 件套共享注入的那**一个** client（喂错句柄类型运行时才 AttributeError，ADR 0016）。判定明细与报告用规范化之后的
+    # 报告前缀（"reports" → "reports/"，避粘连 key）；jobs 对象用同一个产物桶、键在命名真源的定义前缀下，不用报告前缀。RunStore 带
+    # jobs 对象的存取：本函数的调用方都要建 run 或读整份运行定义。不带 listing 时不注入列举用的索引名、不做索引就绪检查：列举只经
+    # 先过检查的装配路径（ADR 0041 决策七「索引就绪判据」）
+    assert (stores, seen) == (("<run_store>", "<result_store>", "<report_store>"), {
+        "jobs_objects": ((s3, "prod-artifacts", "definitions/"), {}),
+        "run_store": ((ddb_table,), {"jobs_objects": "<jobs_objects>", "detached": False, "list_index_name": None}),
+        "result_store": ((s3, "prod-artifacts", "reports/"), {}),
+        "report_store": ((s3, "prod-artifacts", "reports/"), {})})
 
 
 def test_build_cloud_stores_with_listing_checks_the_index_before_injecting_its_name(monkeypatch):
@@ -1973,19 +1984,27 @@ def test_build_cloud_stores_with_listing_checks_the_index_before_injecting_its_n
     seen = _fake_store_ctors(monkeypatch)
     checked: list = []
     monkeypatch.setattr(compose, "check_run_list_index", lambda table: checked.append(table))
-    ddb_table = object()
-    compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=object(), listing=True)
-    assert checked == [ddb_table]
-    assert seen["run_store"][1]["list_index_name"] == names.RUNS_STATUS_GROUP_GSI
+    ddb_table, s3 = object(), object()
+    # 能列举的 store 与不列举的一样带 jobs 对象的存取（不给 run 标识的 settle-runs 处置时读整份运行定义），另带列举索引名；报告前缀
+    # 不给时规范化成空串
+    assert (compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=s3, listing=True),
+            checked, seen) == (("<run_store>", "<result_store>", "<report_store>"), [ddb_table], {
+        "jobs_objects": ((s3, "prod-artifacts", "definitions/"), {}),
+        "run_store": ((ddb_table,), {"jobs_objects": "<jobs_objects>", "detached": False,
+                                     "list_index_name": "status_group-run_id-index"}),
+        "result_store": ((s3, "prod-artifacts", ""), {}),
+        "report_store": ((s3, "prod-artifacts", ""), {})})
 
     def not_ready(table):
         raise compose.RunListIndexUnavailable(status="CREATING", table="prod-runs", index=names.RUNS_STATUS_GROUP_GSI)
 
     monkeypatch.setattr(compose, "check_run_list_index", not_ready)
     seen.clear()
-    with pytest.raises(compose.RunListIndexUnavailable):
-        compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=object(), listing=True)
-    assert "run_store" not in seen
+    # 三个 store 都没有装配：检查之前只建了 jobs 对象的存取
+    assert (outcome(compose.build_cloud_stores, table="prod-runs", bucket="prod-artifacts", ddb_table=ddb_table, s3=s3,
+                    listing=True), seen) == (
+        Raised(compose.RunListIndexUnavailable, "runs 表 prod-runs 的索引 status_group-run_id-index 不能查询（状态 CREATING）"),
+        {"jobs_objects": ((s3, "prod-artifacts", "definitions/"), {})})
 
 
 def test_definitions_prefix_is_the_fixed_name_at_the_bucket_root():
@@ -2002,14 +2021,16 @@ def test_build_cloud_stores_builds_handles_when_not_injected(monkeypatch):
                         lambda table, *, region, profile: made.setdefault("ddb", (table, region, profile)))
     monkeypatch.setattr(compose, "_make_s3_client",
                         lambda *, region, profile: made.setdefault("s3", (region, profile)))
-    compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", prefix="reports",
-                               region="us-west-2", profile="myprof", detached=True)
+    stores = compose.build_cloud_stores(table="prod-runs", bucket="prod-artifacts", prefix="reports",
+                                        region="us-west-2", profile="myprof", detached=True)
 
-    assert made["ddb"] == ("prod-runs", "us-west-2", "myprof")
-    assert made["s3"] == ("us-west-2", "myprof")
-    assert seen["run_store"][0] == (made["ddb"],)               # 建出来的句柄就是喂进去的那个
-    assert seen["result_store"][0] == (made["s3"], "prod-artifacts", "reports/")
-    assert seen["run_store"][1]["detached"] is True             # submit 方式标记透传（ADR 0034）
+    # 建出来的句柄就是喂进去的那个（替身建出的句柄是它收到的参数）；submit 方式标记透传（ADR 0034）
+    ddb, s3 = ("prod-runs", "us-west-2", "myprof"), ("us-west-2", "myprof")
+    assert typed((stores, made, seen)) == (("<run_store>", "<result_store>", "<report_store>"), {"ddb": ddb, "s3": s3}, {
+        "jobs_objects": ((s3, "prod-artifacts", "definitions/"), {}),
+        "run_store": ((ddb,), {"jobs_objects": "<jobs_objects>", "detached": True, "list_index_name": None}),
+        "result_store": ((s3, "prod-artifacts", "reports/"), {}),
+        "report_store": ((s3, "prod-artifacts", "reports/"), {})})
 
 
 # ---- 判定存储的装配（ADR 0030 决定三「保存明细失败」条）：本机推进器套保存重试，云端不套 ----
@@ -2028,21 +2049,20 @@ def test_local_result_store_is_the_file_store_wrapped_with_save_retries(tmp_path
     from gherkai_core.adapters.result_store.retrying import RetryingResultStore
 
     store = compose.local_result_store(tmp_path)
-    assert isinstance(store, RetryingResultStore)
     jr = _job_result("features/a.feature:3")
     store.save_job_result("run-1", "0123456789abcdef", jr)
-    assert [p.name for p in (tmp_path / "run-1" / "jobs").iterdir()] == ["0123456789abcdef.json"]
-    assert LocalResultStore(tmp_path).load_job_result("run-1", "0123456789abcdef") == jr
-    assert store.load_job_result("run-1", "0123456789abcdef") == jr  # 读原样转交
+    # 报告目录下只多出这一份、文件名只由标识构成；另起的本机文件存储读得回，经它读也原样转交
+    assert (type(store), list(tree(tmp_path)), LocalResultStore(tmp_path).load_job_result("run-1", "0123456789abcdef"),
+            store.load_job_result("run-1", "0123456789abcdef")) == (
+        RetryingResultStore, [".", "run-1", "run-1/jobs", "run-1/jobs/0123456789abcdef.json"], jr, jr)
 
 
 def test_build_local_stores_takes_the_result_store_from_the_single_local_entry(tmp_path: Path, monkeypatch):
     """前台 run 与本机查询命令的装配（`build_local_stores`）经 `local_result_store` 取判定存储、不另造一份：换掉那个入口，这里
     拿到的就是换上的那一个，入参是 report_dir。后台推进进程那一侧（`detached.assemble_local_run`）同样经它，
     见 runtime 的推进进程用例；两侧都经同一入口，保存重试才对两种推进器一致。不换时拿到的是带重试的那一种。"""
-    from gherkai_core.adapters.result_store.retrying import RetryingResultStore
-
-    assert isinstance(compose.build_local_stores(report_dir=tmp_path)[1], RetryingResultStore)
+    assert [type(part).__name__ for part in compose.build_local_stores(report_dir=tmp_path)] == [
+        "LocalRunStore", "RetryingResultStore", "LocalReportStore", "function"]
     seen: list = []
     sentinel = object()
     monkeypatch.setattr(compose, "local_result_store", lambda root: seen.append(root) or sentinel)
@@ -2086,8 +2106,10 @@ def test_build_local_stores_hands_the_lock_holder_to_the_run_store(tmp_path: Pat
     held, named = os.fstat(fd), os.stat(root / "r1")
     assert (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
     assert _try_lock_by_name(root / "r1") is run_dir.LockState.HELD
-    marker = json.loads((root / "r1" / "run_state.json").read_text(encoding="utf-8")).get("detached")
-    assert marker is (True if detached else None)
+    # 被测代码写下的运行态整份读回：后台执行时另带 detached 标记
+    assert json_doc((root / "r1" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        **({"detached": True} if detached else {}), "run_id": "r1", "status": "pending", "started_at": "t0", "claim_count": 0,
+        "jobs": [{"scope_id": "a", "status": "pending", "session_id": None}]}
     lock_holder.close_all()
     assert _try_lock_by_name(root / "r1") is run_dir.LockState.ACQUIRED
 
@@ -2096,9 +2118,8 @@ def test_build_local_stores_without_a_lock_holder_gives_a_run_store_that_cannot_
     """查询命令的装配不传持有者：拿到的 RunStore 调 create_run 即 RuntimeError，什么都不建（报告目录也不建）；读面照常。"""
     root = tmp_path / "reports"
     run_store = compose.build_local_stores(report_dir=root)[0]
-    with pytest.raises(RuntimeError):
-        run_store.create_run(*_local_run("r1"))
-    assert os.listdir(tmp_path) == []
+    assert (outcome(run_store.create_run, *_local_run("r1")), os.listdir(tmp_path)) == (
+        Raised(RuntimeError, "这个 LocalRunStore 没有注入锁的持有者，不能建 run：只有推进 run 的进程构造带持有者的 store"), [])
     assert run_store.load_run_state("r1") is None
 
 
@@ -2192,6 +2213,11 @@ def _moto_runs_table(*, with_list_index: bool):
         **index_args)
 
 
+# 没有 jobs 对象存取的 RunStore 建 run 或读整份运行定义时的那一句（装配缺失）
+_NO_JOBS_OBJECTS = ("本进程的 RunStore 没有配置提交记录里 job 列表的存取，建不了 run、也读不了整份提交记录"
+                    "（配置缺失：起 RunStore 的地方须注入 jobs_objects）")
+
+
 @pytest.mark.parametrize("with_list_index", [True, False])
 def test_build_cloud_run_list_store_checks_the_index_before_assembling(with_list_index, monkeypatch):
     """索引就绪（moto 建出的 GSI 为 ACTIVE）才装配出能列举的 store；索引缺失抛产品语言的整句、点名表与索引，不装配。
@@ -2204,8 +2230,8 @@ def test_build_cloud_run_list_store_checks_the_index_before_assembling(with_list
     with mock_aws():
         table = _moto_runs_table(with_list_index=with_list_index)
         if not with_list_index:
-            with pytest.raises(compose.RunListIndexUnavailable, match=f"vfy-runs.*{names.RUNS_STATUS_GROUP_GSI}"):
-                compose.build_cloud_run_list_store(table="vfy-runs", ddb_table=table)
+            assert outcome(compose.build_cloud_run_list_store, table="vfy-runs", ddb_table=table) == Raised(
+                compose.RunListIndexUnavailable, "runs 表 vfy-runs 的索引 status_group-run_id-index 不能查询（不存在）")
             return
         from gherkai_core.model import Status
 
@@ -2227,12 +2253,18 @@ def test_build_cloud_run_list_store_checks_the_index_before_assembling(with_list
                        worker_protocol_version=WORKER_PROTOCOL_VERSION)
         initial = RunState(run_id="r1", status=Status.RUNNING, jobs={"a": JobState("a", Status.RUNNING)})
         writer.create_run(meta, initial)
-        assert [r.run_id for r in store.list_runs([Status.RUNNING], limit=None)] == ["r1"]
+        from datetime import datetime, timezone
+
+        from gherkai_core.model import RunListing
+        assert typed(store.list_runs([Status.RUNNING], limit=None)) == [RunListing(
+            run_id="r1", status=Status.RUNNING,
+            state=RunState(run_id="r1", status=Status.RUNNING, jobs={"a": JobState(
+                scope_id="a", status=Status.RUNNING, session_id=None, claimed_at=None, result_id=None, message=None)},
+                started_at=None, ended_at=None, high_water_mark=None, message=None, claim_count=0),
+            detached=False, header=(2, None), deadline_at=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))]
         # 清单用的 store 只读头：没有 jobs 对象的存取，建 run 与读整份运行定义都报装配缺失
-        with pytest.raises(RuntimeError, match="jobs_objects"):
-            store.create_run(dataclasses.replace(meta, run_id="r2"), dataclasses.replace(initial, run_id="r2"))
-        with pytest.raises(RuntimeError, match="jobs_objects"):
-            store.load_run_meta("r1")
+        assert (outcome(store.create_run, dataclasses.replace(meta, run_id="r2"), dataclasses.replace(initial, run_id="r2")),
+                outcome(store.load_run_meta, "r1")) == (Raised(RuntimeError, _NO_JOBS_OBJECTS), Raised(RuntimeError, _NO_JOBS_OBJECTS))
 
 
 def _describe_only_table(table_desc):
@@ -2254,11 +2286,8 @@ def test_check_run_list_index_lets_active_and_updating_through(status, ok):
     table = _describe_only_table({"GlobalSecondaryIndexes": [
         {"IndexName": "other-index", "IndexStatus": other},
         {"IndexName": names.RUNS_STATUS_GROUP_GSI, "IndexStatus": status}]})
-    if ok:
-        compose.check_run_list_index(table)
-    else:
-        with pytest.raises(compose.RunListIndexUnavailable, match=names.RUNS_STATUS_GROUP_GSI):
-            compose.check_run_list_index(table)
+    assert outcome(compose.check_run_list_index, table) == (
+        None if ok else Raised(compose.RunListIndexUnavailable, f"runs 表 t 的索引 status_group-run_id-index 不能查询（状态 {status}）"))
 
 
 @pytest.mark.parametrize("table_desc, state", [
@@ -2287,10 +2316,10 @@ def test_describe_run_list_index_tells_a_missing_index_from_one_without_a_status
 ], ids=["no-index-list", "only-other-index-active"])
 def test_check_run_list_index_reports_missing_index_even_when_another_index_is_active(table_desc):
     """状态分组索引不在表上时一律按缺失报告，表上另有 ACTIVE 的索引也不能顶替它放行。"""
-    with pytest.raises(compose.RunListIndexUnavailable) as exc:
-        compose.check_run_list_index(_describe_only_table(table_desc))
-    assert (exc.value.status, exc.value.index) == (None, names.RUNS_STATUS_GROUP_GSI)
-    assert names.RUNS_STATUS_GROUP_GSI in str(exc.value)
+    got = outcome(compose.check_run_list_index, _describe_only_table(table_desc))
+    assert (got, got.error.status, got.error.index) == (
+        Raised(compose.RunListIndexUnavailable, "runs 表 t 的索引 status_group-run_id-index 不能查询（不存在）"), None,
+        "status_group-run_id-index")
 
 
 # 请部署方重新部署的那一句：命令带与这套云端后端对应的部署 provider 名，与给出说明的那条命令解析出的前缀、region 与 profile，值里有空格时
@@ -2302,21 +2331,23 @@ _REDEPLOY_COMMANDS = {
 
 
 @pytest.mark.parametrize("profile_case", list(_REDEPLOY_COMMANDS))
-@pytest.mark.parametrize("status, expected", [
-    (None, "云端后端还没有 run 清单索引，不能列出 run。请部署方重新执行 {deploy}。"),
-    ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"),
-    ("DELETING", "云端后端的 run 清单索引正在被删除，不能列出 run。请部署方重新执行 {deploy}。"),
-    ("BACKFILLING", "云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。请稍后重试；若重试后仍无法查询，请部署方重新执行 {deploy}。"),
+@pytest.mark.parametrize("status, expected, fact", [
+    (None, "云端后端还没有 run 清单索引，不能列出 run。请部署方重新执行 {deploy}。", "不存在"),
+    ("CREATING", "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。",
+     "状态 CREATING"),
+    ("DELETING", "云端后端的 run 清单索引正在被删除，不能列出 run。请部署方重新执行 {deploy}。", "状态 DELETING"),
+    ("BACKFILLING", "云端后端的 run 清单索引当前不能查询（状态 BACKFILLING）。请稍后重试；若重试后仍无法查询，请部署方重新执行 {deploy}。",
+     "状态 BACKFILLING"),
 ], ids=["missing", "creating", "deleting", "other"])
-def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, expected, profile_case):
+def test_run_list_index_message_names_the_table_and_the_deploy_command_for_this_backend(status, expected, fact, profile_case):
     """索引缺失或不能查询时给使用方的整句：说明发生了什么，点名表与索引；请部署方重新部署的三种状态里，给出的部署命令带部署 provider
     名与给出说明的那条命令解析出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」），没有解析出 profile 时不带；索引还在
     建立的不请人重新部署。整句逐字比：只比开头、结尾与关键词，照不出插在中间、换了说法的重新部署。异常自身的文本只陈述事实，不带出路。"""
     profile, deploy = _REDEPLOY_COMMANDS[profile_case]
     error = compose.RunListIndexUnavailable(status=status, table="my stage-runs", index=names.RUNS_STATUS_GROUP_GSI)
     said = error.message(prefix="my stage-", region="eu-west-1", profile=profile)
-    assert said == f"{expected.format(deploy=deploy)}（表 my stage-runs，索引 {names.RUNS_STATUS_GROUP_GSI}）"
-    assert "gherkai deploy" not in str(error)
+    assert (said, str(error)) == (f"{expected.format(deploy=deploy)}（表 my stage-runs，索引 status_group-run_id-index）",
+                                  f"runs 表 my stage-runs 的索引 status_group-run_id-index 不能查询（{fact}）")
 
 
 @pytest.mark.parametrize("report_dir, reserved", [
@@ -2419,18 +2450,18 @@ def test_preflight_missing_events_table_names_prefix():
 
 def test_preflight_runs_table_is_required_and_always_probed():
     # 云端后端只有 submit，它建 run，runs 表恒探（ADR 0033「preflight fail-fast」节）：形参必给，缺表即点名
-    with pytest.raises(TypeError):
-        compose.preflight_cloud_resources(
-            prefix="prod-", events_table="prod-events", cluster="prod-cluster",
-            ddb=_FakeDdbClient({"prod-events"}),
-            ecs=_FakeEcsClient({"prod-cluster"}))
+    assert outcome(compose.preflight_cloud_resources,
+                   prefix="prod-", events_table="prod-events", cluster="prod-cluster",
+                   ddb=_FakeDdbClient({"prod-events"}),
+                   ecs=_FakeEcsClient({"prod-cluster"})) == Raised(
+        TypeError, "preflight_cloud_resources() missing 1 required keyword-only argument: 'runs_table'")
     err = compose.preflight_cloud_resources(
         prefix="prod-", runs_table="prod-runs", events_table="prod-events",
         cluster="prod-cluster",
         ddb=_FakeDdbClient({"prod-events"}),  # runs 表缺
         ecs=_FakeEcsClient({"prod-cluster"}),
     )
-    assert err is not None and "prod-runs" in err and "--prefix='prod-'" in err
+    assert err == "--backend cloud 的后端缺少一项资源：用 --prefix='prod-' 拼出的运行状态表 prod-runs 不存在。"
 
 
 def test_preflight_missing_task_def_names_prefix():
@@ -2441,8 +2472,7 @@ def test_preflight_missing_task_def_names_prefix():
         ddb=_FakeDdbClient({"prod-runs", "prod-events"}),
         ecs=_FakeEcsClient({"prod-cluster"}),  # task-def 集为空 → 缺
     )
-    assert err is not None
-    assert "prod-novaact-worker" in err and "--prefix='prod-'" in err
+    assert err == "--backend cloud 的后端缺少一项资源：用 --prefix='prod-' 拼出的 ECS task definition prod-novaact-worker 不存在。"
 
 
 def test_preflight_missing_chain_lambda_names_prefix():
@@ -2454,8 +2484,8 @@ def test_preflight_missing_chain_lambda_names_prefix():
         ecs=_FakeEcsClient({"g-cluster"}),
         lam=_FakeLambdaClient({"g-kicker", "g-exit-observer"}),  # reconciler 缺
     )
-    assert err is not None and "g-reconciler" in err
-    assert "后台运行" in err  # 说使用者能指认的用途，不说内部机制名
+    # 说使用者能指认的用途（后台运行），不说内部机制名
+    assert err == "--backend cloud 的后端缺少一项资源：用 --prefix='g-' 拼出的 Lambda 函数 g-reconciler（云端后台运行依赖它）不存在。"
 
 
 def test_preflight_task_defs_and_lambdas_all_present():
@@ -2474,6 +2504,12 @@ def test_preflight_task_defs_and_lambdas_all_present():
 _CHAIN = ["g-kicker", "g-reconciler", "g-exit-observer"]
 
 
+def _report_dir_mismatch(function: str) -> str:
+    """--report-dir 是 'mine'、推进器 function 的 REPORT_DIR 是 'reports' 时给使用者的整句：修法只有改 --report-dir。"""
+    return (f"--report-dir 与云端后端所用的报告前缀不一致：--report-dir 是 'mine'，后端 {function} 的 REPORT_DIR 是 'reports'。"
+            "云端的判定明细与报告都放在后端的 REPORT_DIR 之下，用这个 --report-dir 找不到它们。请改用 --report-dir='reports' 后重新执行。")
+
+
 def _preflight_report_dir(report_dir, env_by_fn=None):
     return compose.preflight_cloud_resources(
         prefix="g-", runs_table="g-runs", events_table="g-events", 
@@ -2489,14 +2525,12 @@ def test_preflight_report_dir_mismatch_fails_fast_naming_both_sides():
     # kicker 对上、reconciler 没对上 → 两个推进器都比（不是只看第一个）
     err = _preflight_report_dir("mine", env_by_fn={"g-kicker": {"REPORT_DIR": "mine"},
                                                   "g-reconciler": {"REPORT_DIR": "reports"}})
-    assert err is not None
-    assert "'mine'" in err and "'reports'" in err and "g-reconciler" in err
+    assert err == _report_dir_mismatch("g-reconciler")
 
 
 def test_preflight_report_dir_mismatch_detected_when_lambda_env_absent():
     # 推进器没配 REPORT_DIR（IaC 有意不注入、Lambda 内缺省 reports）→ 缺键视作 reports，非默认 --report-dir 仍要拦
-    err = _preflight_report_dir("mine")
-    assert err is not None and "'reports'" in err
+    assert _preflight_report_dir("mine") == _report_dir_mismatch("g-kicker")
 
 
 def test_preflight_report_dir_match_returns_none():
@@ -2520,8 +2554,7 @@ def test_preflight_report_dir_not_checked_when_not_passed():
 
 def test_preflight_report_dir_mismatch_gives_only_the_report_dir_fix():
     # 给使用者的修法只有改 --report-dir（ADR 0033「产物前缀一致性」条）：不建议部署方改后端的 REPORT_DIR
-    err = _preflight_report_dir("mine")
-    assert "--report-dir='reports'" in err and "部署" not in err and "REPORT_DIR 改成" not in err
+    assert _preflight_report_dir("mine") == _report_dir_mismatch("g-kicker")
 
 
 def test_preflight_lambda_that_cannot_be_read_is_not_said_to_be_missing():
@@ -2535,7 +2568,8 @@ def test_preflight_lambda_that_cannot_be_read_is_not_said_to_be_missing():
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
         lambda_fns=_CHAIN, ddb=_FakeDdbClient({"g-runs", "g-events"}),
         ecs=_FakeEcsClient({"g-cluster"}), lam=_DeniedLambda(_CHAIN))
-    assert "读不到" in err and "AccessDeniedException" in err and "g-kicker" in err and "不存在" not in err
+    assert err == ("--backend cloud 读不到 Lambda 函数 g-kicker（用 --prefix='g-' 拼出，云端后台运行依赖它）："
+                   "An error occurred (AccessDeniedException) when calling the GetFunction operation: nope。请检查凭证、权限与 region 后重新执行。")
 
 
 # ---- 云端处置方的报告前缀比对（ADR 0054 决策八「云端处置方的报告前缀」，与 submit 共用 report_prefix_mismatch）----
@@ -2559,31 +2593,34 @@ def test_settler_report_prefix_check_reads_both_advancers_and_passes_when_they_m
         {"g-kicker", "g-reconciler"}, env_by_fn={fn: {"REPORT_DIR": "mine/"} for fn in ("g-kicker", "g-reconciler")})) is None
     # reconciler 缺 REPORT_DIR 即 Lambda 内的缺省 reports：与 mine 不一致，点名它与两侧的值，修法只有改 --report-dir
     err = compose.check_advancer_report_prefix(prefix="g-", report_dir="mine", lam=lam)
-    assert lam.calls == ["g-kicker", "g-reconciler"]
-    assert "'mine'" in err and "'reports'" in err and "g-reconciler" in err and "--report-dir='reports'" in err
-    assert "部署" not in err
-    # 与 submit 的提交前检查是同一句
-    assert err == compose.report_prefix_mismatch(report_dir="mine", function="g-reconciler", configuration={})
+    # 与 submit 的提交前检查是同一句，不提部署
+    sentence = ("--report-dir 与云端后端所用的报告前缀不一致：--report-dir 是 'mine'，后端 g-reconciler 的 REPORT_DIR 是 'reports'。"
+                "云端的判定明细与报告都放在后端的 REPORT_DIR 之下，用这个 --report-dir 找不到它们。请改用 --report-dir='reports' 后重新执行。")
+    assert (err, lam.calls, compose.report_prefix_mismatch(report_dir="mine", function="g-reconciler", configuration={})) == (
+        sentence, ["g-kicker", "g-reconciler"], sentence)
 
 
 def test_settler_report_prefix_check_says_a_missing_function_is_missing_and_another_error_is_unreadable():
     from botocore.exceptions import ClientError, EndpointConnectionError
 
     missing = compose.check_advancer_report_prefix(prefix="g-", report_dir="reports", lam=_CountingLambda({"g-kicker"}))
-    assert "g-reconciler" in missing and "不存在" in missing and "--prefix='g-'" in missing
-    for error in (ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetFunction"),
-                  ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "slow"}}, "GetFunction"),
-                  EndpointConnectionError(endpoint_url="https://lambda")):
+    assert missing == "--backend cloud 的后端缺少一项资源：用 --prefix='g-' 拼出的 Lambda 函数 g-reconciler（云端后台运行依赖它）不存在。"
+    for error, cause in ((ClientError({"Error": {"Code": "AccessDeniedException", "Message": "nope"}}, "GetFunction"),
+                          "An error occurred (AccessDeniedException) when calling the GetFunction operation: nope"),
+                         (ClientError({"Error": {"Code": "TooManyRequestsException", "Message": "slow"}}, "GetFunction"),
+                          "An error occurred (TooManyRequestsException) when calling the GetFunction operation: slow"),
+                         (EndpointConnectionError(endpoint_url="https://lambda"), 'Could not connect to the endpoint URL: "https://lambda"')):
         lam = _CountingLambda({"g-kicker", "g-reconciler"}, error=error)
         err = compose.check_advancer_report_prefix(prefix="g-", report_dir="reports", lam=lam)
-        assert lam.calls == ["g-kicker"]  # 读不到第一个即结束，不再读第二个
-        assert "读不到" in err and "不存在" not in err and str(error) in err
+        # 读不到第一个即结束，不再读第二个
+        assert (err, lam.calls) == (
+            f"--backend cloud 读不到 Lambda 函数 g-kicker（用 --prefix='g-' 拼出，云端后台运行依赖它）：{cause}。请检查凭证、权限与 region 后重新执行。",
+            ["g-kicker"])
 
 
 def test_settler_report_prefix_check_lets_non_aws_errors_through():
-    with pytest.raises(TypeError):
-        compose.check_advancer_report_prefix(prefix="g-", report_dir="reports",
-                                             lam=_CountingLambda({"g-kicker"}, error=TypeError("句柄不对")))
+    assert outcome(compose.check_advancer_report_prefix, prefix="g-", report_dir="reports",
+                   lam=_CountingLambda({"g-kicker"}, error=TypeError("句柄不对"))) == Raised(TypeError, "句柄不对")
 
 
 def test_runs_table_probe_failure_tells_missing_from_unreadable_and_always_names_the_prefix():
@@ -2594,9 +2631,9 @@ def test_runs_table_probe_failure_tells_missing_from_unreadable_and_always_names
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "x"}}, "DescribeTable")
     assert compose.runs_table_probe_failure("p-runs", "p-", gone) == (
         "--backend cloud 的后端缺少一项资源：用 --prefix='p-' 拼出的运行状态表 p-runs 不存在。")
-    err = compose.runs_table_probe_failure("p-runs", "p-", denied)
-    assert err.startswith("--backend cloud 读不到运行状态表 p-runs（用 --prefix='p-' 拼出）：")
-    assert "AccessDeniedException" in err and "不存在" not in err
+    assert compose.runs_table_probe_failure("p-runs", "p-", denied) == (
+        "--backend cloud 读不到运行状态表 p-runs（用 --prefix='p-' 拼出）："
+        "An error occurred (AccessDeniedException) when calling the DescribeTable operation: x。请检查凭证、权限与 region 后重新执行。")
 
 
 def _aws_client_error(code: str, op: str):
@@ -2615,16 +2652,15 @@ class _ErrDdb(_FakeDdbClient):
         return super().describe_table(TableName)
 
 
-@pytest.mark.parametrize("table", ["g-runs", "g-events"])
-@pytest.mark.parametrize("error", [_aws_client_error("AccessDeniedException", "DescribeTable"),
-                                   _aws_client_error("ThrottlingException", "DescribeTable")], ids=["denied", "throttled"])
-def test_preflight_table_that_cannot_be_read_is_not_said_to_be_missing(table, error):
+@pytest.mark.parametrize("table, unreadable", [("g-runs", "读不到运行状态表 g-runs"), ("g-events", "读不到 events 表 g-events")])
+@pytest.mark.parametrize("code", ["AccessDeniedException", "ThrottlingException"], ids=["denied", "throttled"])
+def test_preflight_table_that_cannot_be_read_is_not_said_to_be_missing(table, unreadable, code):
     # 两张表的探测：不存在之外的错误带上原错误、说读不到，不说成不存在（ADR 0033 preflight 节「探测得到别的错误」）
     err = compose.preflight_cloud_resources(
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
-        ddb=_ErrDdb({"g-runs", "g-events"}, {table: error}), ecs=_FakeEcsClient({"g-cluster"}))
-    assert err.startswith(f"--backend cloud 读不到") and table in err and "--prefix='g-'" in err
-    assert str(error) in err and "不存在" not in err
+        ddb=_ErrDdb({"g-runs", "g-events"}, {table: _aws_client_error(code, "DescribeTable")}), ecs=_FakeEcsClient({"g-cluster"}))
+    assert err == (f"--backend cloud {unreadable}（用 --prefix='g-' 拼出）："
+                   f"An error occurred ({code}) when calling the DescribeTable operation: nope。请检查凭证、权限与 region 后重新执行。")
 
 
 def test_preflight_cluster_missing_inactive_and_unreadable_are_told_apart():
@@ -2638,8 +2674,9 @@ def test_preflight_cluster_missing_inactive_and_unreadable_are_told_apart():
         def describe_clusters(self, clusters):
             raise _aws_client_error("AccessDeniedException", "DescribeClusters")
 
-    err = compose.preflight_cloud_resources(**common, ecs=_Denied({"g-cluster"}))
-    assert "读不到 ECS cluster g-cluster" in err and "AccessDeniedException" in err and "不存在" not in err
+    assert compose.preflight_cloud_resources(**common, ecs=_Denied({"g-cluster"})) == (
+        "--backend cloud 读不到 ECS cluster g-cluster（用 --prefix='g-' 拼出）："
+        "An error occurred (AccessDeniedException) when calling the DescribeClusters operation: nope。请检查凭证、权限与 region 后重新执行。")
 
 
 def test_preflight_task_def_client_exception_is_missing_only_when_no_active_revision_is_listed():
@@ -2656,8 +2693,11 @@ def test_preflight_task_def_client_exception_is_missing_only_when_no_active_revi
         def describe_task_definition(self, taskDefinition):
             raise _aws_client_error("ClientException", "DescribeTaskDefinition")
 
-    err = compose.preflight_cloud_resources(**common, ecs=_ListedButUndescribable({"g-cluster"}, task_defs={"g-novaact-worker"}))
-    assert "读不到 ECS task definition g-novaact-worker" in err and "ClientException" in err and "不存在" not in err
+    listed = _ListedButUndescribable({"g-cluster"}, task_defs={"g-novaact-worker"})
+    assert (compose.preflight_cloud_resources(**common, ecs=listed), listed.listed) == (
+        "--backend cloud 读不到 ECS task definition g-novaact-worker（用 --prefix='g-' 拼出）："
+        "An error occurred (ClientException) when calling the DescribeTaskDefinition operation: nope。请检查凭证、权限与 region 后重新执行。",
+        ["g-novaact-worker"])
 
 
 def test_preflight_task_def_other_errors_are_unreadable_without_listing():
@@ -2671,7 +2711,9 @@ def test_preflight_task_def_other_errors_are_unreadable_without_listing():
     err = compose.preflight_cloud_resources(
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", task_defs=["g-novaact-worker"],
         ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_Denied({"g-cluster"}))
-    assert "读不到 ECS task definition g-novaact-worker" in err and "AccessDeniedException" in err and "不存在" not in err
+    assert err == ("--backend cloud 读不到 ECS task definition g-novaact-worker（用 --prefix='g-' 拼出）："
+                   "An error occurred (AccessDeniedException) when calling the DescribeTaskDefinition operation: nope。"
+                   "请检查凭证、权限与 region 后重新执行。")
 
 
 def test_preflight_task_def_listing_failure_is_unreadable_with_the_listing_error():
@@ -2682,17 +2724,18 @@ def test_preflight_task_def_listing_failure_is_unreadable_with_the_listing_error
     err = compose.preflight_cloud_resources(
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", task_defs=["g-novaact-worker"],
         ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_ListDenied({"g-cluster"}))
-    assert "读不到 ECS task definition g-novaact-worker" in err and "ListTaskDefinitions" in err and "不存在" not in err
+    assert err == ("--backend cloud 读不到 ECS task definition g-novaact-worker（用 --prefix='g-' 拼出）："
+                   "An error occurred (AccessDeniedException) when calling the ListTaskDefinitions operation: nope。"
+                   "请检查凭证、权限与 region 后重新执行。")
 
 
 def test_preflight_does_not_probe_the_bucket(monkeypatch):
     # 用户一侧的资源检查不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条）：没有桶的形参，也不建 S3 客户端
     import boto3
 
-    with pytest.raises(TypeError):
-        compose.preflight_cloud_resources(prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
-                                          bucket="g-artifacts", ddb=_FakeDdbClient({"g-runs", "g-events"}),
-                                          ecs=_FakeEcsClient({"g-cluster"}))
+    assert outcome(compose.preflight_cloud_resources, prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
+                   bucket="g-artifacts", ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_FakeEcsClient({"g-cluster"})) == Raised(
+        TypeError, "preflight_cloud_resources() got an unexpected keyword argument 'bucket'")
     clients: list[str] = []
     real = boto3.session.Session.client
 
@@ -2705,7 +2748,7 @@ def test_preflight_does_not_probe_the_bucket(monkeypatch):
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster", lambda_fns=_CHAIN,
         region="us-east-1", ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_FakeEcsClient({"g-cluster"}),
         lam=_FakeLambdaClient(_CHAIN)) is None
-    assert "s3" not in clients
+    assert clients == []  # 句柄都已注入：不另建任何客户端，S3 的也不建
 
 
 # ---- preflight 的「声明超部署侧 cap」提示（ADR 0034 机制四）：警但不失败 ----
@@ -2726,17 +2769,16 @@ def test_preflight_warns_once_when_declared_max_concurrency_exceeds_cap():
     # 声明 8 > cap 4 → 提交时就告知「本 run 只会按 4 并行」（否则提交者以为按 8 运行、只看到莫名慢）。
     # 但**不构成 preflight 失败**：钳制不改产物落点、run 照常运行（对照 REPORT_DIR 分岔的退出码为 2——判据是分岔后果）。
     warns = []
-    err = _preflight_cap(8, "4", warns)
-    assert err is None                       # 只警不拦
-    assert len(warns) == 1                   # 两推进器同值 → 只警一条，不重复噪声
-    assert "8" in warns[0] and "4" in warns[0] and "MAX_CONCURRENCY" in warns[0]
+    # 只警不拦；两推进器同值 → 只警一条，不重复噪声
+    assert (_preflight_cap(8, "4", warns), warns) == (None, [
+        "提示：--max-concurrency=8 超过后端为单个 run 设的并发上限 4，本 run 将按 4 并行——要更高并发由部署方调高后端 stack"
+        "（gherkai-deploy-aws）的 MAX_CONCURRENCY 后重新部署。"])
 
 
 def test_preflight_no_cap_warn_when_declared_within_cap():
     # 对偶（防「恒警」）：声明 2 ≤ cap 4 → 一句不警（提交侧在 cap 以内说了算，没有钳制发生）。
     warns = []
-    assert _preflight_cap(2, "4", warns) is None
-    assert warns == []
+    assert (_preflight_cap(2, "4", warns), warns) == (None, [])
 
 
 def test_preflight_cluster_in_another_non_active_state_says_its_status():
@@ -2747,7 +2789,8 @@ def test_preflight_cluster_in_another_non_active_state_says_its_status():
     err = compose.preflight_cloud_resources(
         prefix="g-", runs_table="g-runs", events_table="g-events", cluster="g-cluster",
         ddb=_FakeDdbClient({"g-runs", "g-events"}), ecs=_Provisioning(set()))
-    assert "ECS cluster g-cluster 的状态是 PROVISIONING" in err and "不存在" not in err
+    assert err == ("--backend cloud 的后端有一项资源不能使用：用 --prefix='g-' 拼出的 ECS cluster g-cluster 的状态是 PROVISIONING，不是 ACTIVE。"
+                   "请部署方核对这个 cluster。")
 
 
 # ---- 自述入口（ADR 0036）：spawn worker 收 JSON、fake subprocess ----
@@ -2761,17 +2804,16 @@ def novaact_env_cmd(monkeypatch):
     monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CWD", raising=False)
 
 
-def test_self_describe_miss_raises_worker_not_found(monkeypatch, fresh_caps_cache):
+def test_self_describe_miss_raises_worker_not_found(monkeypatch):
     """定位链 miss 时**两个非 job 入口**都抛 WorkerNotFoundError（取不到里专带安装指引的一种）——
     调用点据此分叉：list-deterministic / run 以退出码 2 结束并打安装指引、plan 标注降级（它是 WorkerUnavailableError 的子类，
     plan 按取不到处置，ADR 0036「5.」末段）。"""
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    with pytest.raises(compose.WorkerNotFoundError) as ei:
-        compose.query_capabilities("midscene", cli_version=_CLI)
-    assert isinstance(ei.value, compose.WorkerUnavailableError) and ei.value.engine == "midscene"
-    with pytest.raises(compose.WorkerNotFoundError):
-        compose.match_deterministic("midscene", [{"keyword": None, "text": "a"}], cli_version=_CLI)
+    asked = outcome(compose.query_capabilities, "midscene", cli_version=_CLI)
+    assert (asked, asked.error.engine, outcome(compose.match_deterministic, "midscene", [{"keyword": None, "text": "a"}],
+                                               cli_version=_CLI)) == (
+        Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND), "midscene", Raised(compose.WorkerNotFoundError, _MIDSCENE_NOT_FOUND))
+    assert issubclass(compose.WorkerNotFoundError, compose.WorkerUnavailableError)
 
 
 def test_match_deterministic_feeds_stdin_and_parses(monkeypatch, novaact_env_cmd):
@@ -2782,35 +2824,30 @@ def test_match_deterministic_feeds_stdin_and_parses(monkeypatch, novaact_env_cmd
         stdout = b'[{"pattern": "p", "description": "d"}, null]'
         stderr = b""
 
-    captured = {}
-
-    def fake_run(cmd, **kw):
-        captured["cmd"], captured["input"] = cmd, kw.get("input")
-        return _P()
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    runs = _WorkerRuns(lambda cmd: _P())
+    monkeypatch.setattr(subprocess, "run", runs)
     plain = [{"keyword": None, "text": "a"}, {"keyword": None, "text": "b"}]
     got = compose.match_deterministic("midscene", plain, cli_version=_CLI)
-    assert got == [{"pattern": "p", "description": "d"}, None]
-    assert captured["cmd"][-1] == "--match-steps"
-    import json as _json
-    assert _json.loads(captured["input"].decode()) == plain  # keyword 为 null 照样写出这个键（条目缺键时 worker 整批拒绝，ADR 0036 决策 4）
+    # keyword 为 null 照样写出这个键（条目缺键时 worker 整批拒绝，ADR 0036 决策 4）
+    match = ["/fake/midscene-worker", "--match-steps"]
+    first = (match, _asked(({}, []), input=b'[{"keyword": null, "text": "a"}, {"keyword": null, "text": "b"}]', stdin=None))
+    assert (got, runs.calls) == ([{"pattern": "p", "description": "d"}, None], [first])
     # 每项 {keyword, text} 原样送进 stdin（ADR 0036 决策 4、0050 决策 1），四态里的 keyword_mismatch 原样回传
     _P.stdout = b'[{"keyword_mismatch": "nav", "keywords": ["Given", "When"]}, null]'
     items = [{"keyword": "Then", "text": '"https://x.example/"'}, {"keyword": "When", "text": "没有这条"}]
-    assert compose.match_deterministic("midscene", items, cli_version=_CLI) == [{"keyword_mismatch": "nav", "keywords": ["Given", "When"]}, None]
-    assert _json.loads(captured["input"].decode()) == items
+    assert (compose.match_deterministic("midscene", items, cli_version=_CLI), runs.calls) == (
+        [{"keyword_mismatch": "nav", "keywords": ["Given", "When"]}, None],
+        [first, (match, _asked(({}, []), stdin=None, input=(
+            '[{"keyword": "Then", "text": "\\"https://x.example/\\""}, {"keyword": "When", "text": "没有这条"}]'.encode())))])
     # 失败文案是用户可见文本（plan 以它收尾、退出码 2）：说「确定性 step 查询失败」，不带 --match-steps 这类协议名（ADR 0039）
     _P.returncode, _P.stderr = 2, b"demo.py: SyntaxError"
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.match_deterministic("midscene", items, cli_version=_CLI)
-    assert "确定性 step 查询失败" in str(ei.value) and "match" not in str(ei.value).lower()
+    assert outcome(compose.match_deterministic, "midscene", items, cli_version=_CLI) == Raised(
+        compose.WorkerSelfDescribeError, "引擎 midscene 的确定性 step 查询失败（退出码 2）：demo.py: SyntaxError")
     # worker 拒绝输入形状时写的那一句原样进异常文本（plan 以退出码 2 结束时转述它，ADR 0036 决策 4）
     sentence = "匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
     _P.returncode, _P.stderr = 2, f"worker: {sentence}\n".encode()
-    with pytest.raises(compose.WorkerSelfDescribeError) as ei:
-        compose.match_deterministic("midscene", items, cli_version=_CLI)
-    assert sentence in str(ei.value)
+    assert outcome(compose.match_deterministic, "midscene", items, cli_version=_CLI) == Raised(
+        compose.WorkerSelfDescribeError, f"引擎 midscene 的确定性 step 查询失败（退出码 2）：worker: {sentence}")
 
 
 def test_match_deterministic_writes_exactly_the_cli_written_inputs_of_the_cross_language_fixture(monkeypatch, novaact_env_cmd):
@@ -2832,15 +2869,18 @@ def test_match_deterministic_writes_exactly_the_cli_written_inputs_of_the_cross_
             self.stdout = json.dumps([None] * n).encode()
 
     def fake_run(cmd, **kw):
-        sent.append(kw["input"])
+        sent.append((list(cmd), {**kw, "env": _env_change(kw["env"])}))
         return _P(len(json.loads(kw["input"])))
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     for engine in ("novaact", "midscene"):
         sent.clear()
-        for c in cases:
-            compose.match_deterministic(engine, json.loads(c["input"]), cli_version=_CLI)
-        assert sent == [c["input"].encode("utf-8") for c in cases], engine
+        answers = [compose.match_deterministic(engine, json.loads(c["input"]), cli_version=_CLI) for c in cases]
+        # 每一份查询的条目各答一个 null；交给 worker 的输入就是夹具里的那份字节
+        assert (answers, sent) == (
+            [[None] * len(json.loads(c["input"])) for c in cases],
+            [([f"/fake/{engine}-worker", "--match-steps"], _asked(({}, []), input=c["input"].encode("utf-8"), stdin=None))
+             for c in cases]), engine
 
 
 # ---- read_task_def_stop_timeout（doctor 的 cloud 侧对照值，ADR 0032 真容器校准结论 4）----
@@ -2899,62 +2939,64 @@ def test_resolve_aws_identity_config_profile_after_env(monkeypatch):
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: (r, p, kw.get("config_region")))
     assert compose.resolve_aws_identity(None, None, config_region="cfg-r", config_profile="cfg-p") == ((None, "cfg-p", "cfg-r"), "cfg-p")
     monkeypatch.setenv("AWS_PROFILE", "env-p")
-    assert compose.resolve_aws_identity(None, None, config_profile="cfg-p")[1] == "env-p"
-    assert compose.resolve_aws_identity(None, "flag-p", config_profile="cfg-p")[1] == "flag-p"
+    assert (compose.resolve_aws_identity(None, None, config_profile="cfg-p"),
+            compose.resolve_aws_identity(None, "flag-p", config_profile="cfg-p")) == (
+        ((None, "env-p", None), "env-p"), ((None, "flag-p", None), "flag-p"))
 
 
 def test_resolve_cloud_target_config_layer_after_env_before_default(monkeypatch):
     _clear_aws_env(monkeypatch)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: None)
-    t = compose.resolve_cloud_target(config_prefix="cfg-")
-    assert (t.prefix, t.runs_table, t.bucket, t.events_table) == ("cfg-", "cfg-runs", "cfg-artifacts", "cfg-events")
+    assert compose.resolve_cloud_target(config_prefix="cfg-") == _cloud_target("cfg-", None, None)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "env-")
-    t = compose.resolve_cloud_target(config_prefix="cfg-")
-    assert (t.prefix, t.runs_table, t.bucket) == ("env-", "env-runs", "env-artifacts")   # 配置文件不越过环境变量
-    t = compose.resolve_cloud_target(prefix="flag-", config_prefix="cfg-")
-    assert (t.prefix, t.runs_table, t.bucket) == ("flag-", "flag-runs", "flag-artifacts")
+    # 配置文件不越过环境变量
+    assert compose.resolve_cloud_target(config_prefix="cfg-") == _cloud_target("env-", None, None)
+    assert compose.resolve_cloud_target(prefix="flag-", config_prefix="cfg-") == _cloud_target("flag-", None, None)
 
 
 def test_new_run_id_takes_its_time_prefix_from_the_given_instant(monkeypatch):
     """run_id 的时间前缀取传入的创建时刻（换算到 UTC、截到整秒），不另读钟（ADR 0027「run_id：归集索引的主键」）；没有传时读一次
     `compose.now`；不带时区的时刻即 ValueError。前缀之后是随机尾，两次生成不同。"""
-    import re
     from datetime import datetime, timedelta, timezone
 
     at = datetime(2026, 11, 20, 13, 4, 5, 987000, tzinfo=timezone(timedelta(hours=8)))
-    first, second = compose.new_run_id(at), compose.new_run_id(at)
-    assert re.fullmatch(r"20261120T050405Z-[0-9a-f]{6}", first), first
-    assert first.split("-")[0] == second.split("-")[0] and first != second
+    # 用真实的随机数生成两次：随机尾每次都换
+    assert compose.new_run_id(at) != compose.new_run_id(at)
+    # 随机尾定下之后整串比：替身换在 `secrets.token_hex` 这一层，按请求的字节数给出每字节两位的十六进制串，生产取的长度一变，
+    # 期望里的 6 位就对不上
+    tails = iter("ab")
+    monkeypatch.setattr(compose.secrets, "token_hex", lambda nbytes: next(tails) * (2 * nbytes))
     monkeypatch.setattr(compose, "now", lambda: datetime(2031, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
-    assert compose.new_run_id().startswith("20310102T030405Z-")
-    with pytest.raises(ValueError):
-        compose.new_run_id(datetime(2026, 11, 20, 13, 4, 5))
+    assert (compose.new_run_id(at), compose.new_run_id()) == ("20261120T050405Z-aaaaaa", "20310102T030405Z-bbbbbb")
+    assert outcome(compose.new_run_id, datetime(2026, 11, 20, 13, 4, 5)) == Raised(
+        ValueError, "new_run_id 的创建时刻须带时区，收到 datetime.datetime(2026, 11, 20, 13, 4, 5)")
 
 
-def test_step_targets_from_registry_fixture_pass_the_cli_contract_check():
+def test_step_targets_from_registry_fixture_pass_the_cli_contract_check(monkeypatch, novaact_env_cmd):
     """worker 由句柄推出的 step 级 targets（跨语言 fixture 的全部合法用例）都能通过 CLI 唯一的自述契约校验（ADR 0049 决策 1、0050 决策 1）：
-    两侧 worker 的输出形态与 CLI 的接受形态由同一份 fixture 串起来，推出规则改了而契约没跟上时这条测试失败。"""
-    import json
-    from pathlib import Path
-
+    两侧 worker 的输出形态与 CLI 的接受形态由同一份 fixture 串起来，推出规则改了而契约没跟上时这条测试失败。每个用例的 targets 作为
+    清单里的一项交给 query_capabilities，返回的对象与 worker 输出的那一份整份相等。"""
     fx = json.loads((Path(__file__).resolve().parents[2] / "engines" / "fixtures" / "deterministic-handles.json").read_text(encoding="utf-8"))
-    for case in fx["valid"]:
-        assert compose._targets_conform(case["targets"], top_level=False), case["name"]
+    answer = {**_VALID_SELF_DESCRIPTION, "deterministic_steps": [
+        {"pattern": case["name"], "description": "d", "example": "e", "targets": case["targets"]} for case in fx["valid"]]}
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: _fake_caps_proc(json.dumps(answer).encode()))
+    assert typed(outcome(compose.query_capabilities, "novaact", cli_version=_CLI)) == typed(answer)
 
 
 def test_session_warmup_url_is_owned_env_injected_to_both_engines_and_scrubbed_otherwise(monkeypatch, midscene_env_cmd):
     """会话预热地址（ADR 0051 决策 13）是组合根拥有的 worker env：有值注给两个引擎、无值时宿主继承的同名值被清掉（随 definition 走，
     三个宿主下同一个 run 用同一个值）。"""
-    assert "GHERKAI_SESSION_WARMUP_URL" in compose._COMPOSE_OWNED_WORKER_ENV
     url = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "a" * 32
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, extra_http_headers={"ngrok-skip-browser-warning": "1"}, session_warmup_url=url)
-    for name in ("novaact", "midscene"):
-        assert engines[name]._env["GHERKAI_SESSION_WARMUP_URL"] == url, name
+    common = {"RUN_ID": _RUN_ID, "GHERKAI_EXTRA_HTTP_HEADERS": '{"ngrok-skip-browser-warning": "1"}', "GHERKAI_SESSION_WARMUP_URL": url}
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({**common, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, (common, []), None)}
     monkeypatch.setenv("GHERKAI_SESSION_WARMUP_URL", "https://leaked/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=x")
-    engines2 = compose.build_engines(cli_version=None, run_id=_RUN_ID)
-    for name in ("novaact", "midscene"):
-        env2 = engines2[name]._env
-        assert env2 is not None and "GHERKAI_SESSION_WARMUP_URL" not in env2, name
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None,
+                    ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, ["GHERKAI_SESSION_WARMUP_URL"]), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, ["GHERKAI_SESSION_WARMUP_URL"]), None)}
 
 
 def test_run_id_is_required_owned_env_injected_to_both_engines(monkeypatch, midscene_env_cmd):
@@ -2962,18 +3004,16 @@ def test_run_id_is_required_owned_env_injected_to_both_engines(monkeypatch, mids
     以 RUN_ID 注给两个引擎，与云端 RunTask overrides 同名（worker 用它编码会话名的 run 段）；宿主 shell 里继承的同名值被入参覆盖——
     会话名里的 run 段只认组合根给的值。漏传在装配点报 TypeError、空值报 ValueError，不留到 worker 建会话前才退出。
     本机不注 SCOPE_ID，也不注 EVENTS_DDB_TABLE：worker 的事件出口仍是 fd 态。"""
-    assert "RUN_ID" in compose._COMPOSE_OWNED_WORKER_ENV
     monkeypatch.setenv("RUN_ID", "host-run")
     engines = compose.build_engines(cli_version=None, run_id="20261030T000000Z-def456")
-    for name in ("novaact", "midscene"):
-        env = engines[name]._env
-        assert env["RUN_ID"] == "20261030T000000Z-def456", name
-        assert "SCOPE_ID" not in env and "EVENTS_DDB_TABLE" not in env, name
-    with pytest.raises(TypeError, match="run_id"):
-        compose.build_engines()
-    for bad in ("", None):
-        with pytest.raises(ValueError, match="run_id"):
-            compose.build_engines(cli_version=None, run_id=bad)
+    # 只多出入参的 RUN_ID（Nova 另带一次 act 的超时），没有 SCOPE_ID 与 EVENTS_DDB_TABLE
+    assert _assembled(engines) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": "20261030T000000Z-def456", "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": "20261030T000000Z-def456"}, []), None)}
+    assert (outcome(compose.build_engines), [outcome(compose.build_engines, cli_version=None, run_id=bad) for bad in ("", None)]) == (
+        Raised(TypeError, "build_engines() missing 2 required keyword-only arguments: 'run_id' and 'cli_version'"),
+        [Raised(ValueError, "build_engines 的 run_id 须为非空字符串（与 RunMeta.run_id 同一个值），收到 ''"),
+         Raised(ValueError, "build_engines 的 run_id 须为非空字符串（与 RunMeta.run_id 同一个值），收到 None")])
 
 
 def test_fargate_engines_leave_run_id_to_the_engine_adapter(monkeypatch):
@@ -2988,12 +3028,19 @@ def test_fargate_engines_leave_run_id_to_the_engine_adapter(monkeypatch):
             captured.append(kwargs)
 
     monkeypatch.setattr(fe, "FargateEngine", _FakeFargate)
+    ecs, s3 = object(), object()
     compose.build_fargate_engines(run_id="rid-1", cluster="c", events_table="e", bucket="b", report_dir="runs",
                                   network_config={"subnets": ["subnet-x"]},
                                   worker_task_defs={"novaact": "arn:rev:1", "midscene": "arn:rev:2"},
-                                  region="us-west-2", ecs=object(), s3=object())
-    assert len(captured) == 2
-    assert all(k["run_id"] == "rid-1" and "RUN_ID" not in k["extra_env"] for k in captured)
+                                  region="us-west-2", ecs=ecs, s3=s3)
+    # run_id 只作参数；附加 env 里没有 RUN_ID
+    common = {"ecs_client": ecs, "s3_client": s3, "run_id": "rid-1", "cluster": "c", "network_config": {"subnets": ["subnet-x"]},
+              "job_s3": ("b", "runs/rid-1/jobs-in/"), "events_table_name": "e", "artifact_s3": ("b", "runs/rid-1/"), "region": "us-west-2"}
+    assert captured == [
+        {**common, "task_definition": "arn:rev:1", "container_name": "novaact-worker",
+         "sdk_artifact_dir_env": {"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid-1/nova-trajectories"}, "extra_env": {"NOVA_ACT_TIMEOUT_S": "120"}},
+        {**common, "task_definition": "arn:rev:2", "container_name": "midscene-worker",
+         "sdk_artifact_dir_env": {"MIDSCENE_RUN_DIR": "/tmp/gherkai-run/rid-1/midscene-run"}, "extra_env": {}}]
 
 
 def test_fargate_engines_carry_session_warmup_url_in_extra_env_only_when_given(monkeypatch):
@@ -3007,15 +3054,23 @@ def test_fargate_engines_carry_session_warmup_url_in_extra_env_only_when_given(m
             captured.append(kwargs)
 
     monkeypatch.setattr(fe, "FargateEngine", _FakeFargate)
+    ecs, s3 = object(), object()
     common = dict(run_id="rid-1", cluster="c", events_table="e", bucket="b", report_dir="runs",
                   network_config={"subnets": ["subnet-x"]}, worker_task_defs={"novaact": "arn:rev:1", "midscene": "arn:rev:2"},
-                  region="us-west-2", ecs=object(), s3=object())
+                  region="us-west-2", ecs=ecs, s3=s3)
     url = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "a" * 32
+    built = {"ecs_client": ecs, "s3_client": s3, "run_id": "rid-1", "cluster": "c", "network_config": {"subnets": ["subnet-x"]},
+             "job_s3": ("b", "runs/rid-1/jobs-in/"), "events_table_name": "e", "artifact_s3": ("b", "runs/rid-1/"), "region": "us-west-2"}
+    nova = {**built, "task_definition": "arn:rev:1", "container_name": "novaact-worker",
+            "sdk_artifact_dir_env": {"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid-1/nova-trajectories"}}
+    midscene = {**built, "task_definition": "arn:rev:2", "container_name": "midscene-worker",
+                "sdk_artifact_dir_env": {"MIDSCENE_RUN_DIR": "/tmp/gherkai-run/rid-1/midscene-run"}}
+    tunnel_env = {"GHERKAI_EXTRA_HTTP_HEADERS": '{"ngrok-skip-browser-warning": "1"}', "GHERKAI_SESSION_WARMUP_URL": url}
     compose.build_fargate_engines(extra_http_headers={"ngrok-skip-browser-warning": "1"}, session_warmup_url=url, **common)
-    assert all(k["extra_env"]["GHERKAI_SESSION_WARMUP_URL"] == url for k in captured)
+    assert captured == [{**nova, "extra_env": {**tunnel_env, "NOVA_ACT_TIMEOUT_S": "120"}}, {**midscene, "extra_env": tunnel_env}]
     captured.clear()
     compose.build_fargate_engines(**common)
-    assert all("GHERKAI_SESSION_WARMUP_URL" not in k["extra_env"] for k in captured)
+    assert captured == [{**nova, "extra_env": {"NOVA_ACT_TIMEOUT_S": "120"}}, {**midscene, "extra_env": {}}]
 
 
 @pytest.fixture

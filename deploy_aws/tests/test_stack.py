@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import aws_cdk as cdk
@@ -20,6 +21,10 @@ from gherkai_deploy_aws import names
 from gherkai_deploy_aws.stack import BackendStack
 from advancer_grants import ENGINES, RESERVED_PREFIXES, advancer_denials, advancer_grants, condition_text
 from synth_fixture import ACCOUNT, REGION, STAMP_VERSION, make_stack as _make_stack, make_template as _template
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
 
 # Device Farm 夹具（ADR 0051 决策 10、ADR 0033 task role 权限表）：期望值一律写字面量、不经 names 推导——推导函数本身也在被测之列。
 # 区域段是 us-west-2，而夹具的后端区域 REGION 是 us-east-1：二者不同，才能反证 stack 没有拿 self.region 拼 Device Farm ARN。
@@ -36,9 +41,20 @@ NO_DF_CONTEXTS = [
 ]
 
 
+def _unique_by(items, key) -> dict:
+    """按 `key` 取出的名字收成 名字 → 项；两项同名时抛出 ValueError，不让后一项盖掉前一项（同名的两个资源部署时才被拒）。"""
+    collected: dict = {}
+    for item in items:
+        name = key(item)
+        if name in collected:
+            raise ValueError(f"模板里有两项同名：{name!r}")
+        collected[name] = item
+    return collected
+
+
 def _ssm_params(t: Template) -> dict[str, dict]:
-    """模板里全部 SSM 参数：Name → Properties。Name 恒是字面量（路径由 prefix 纯推导、无 token）。"""
-    return {p["Properties"]["Name"]: p["Properties"] for p in t.find_resources("AWS::SSM::Parameter").values()}
+    """模板里全部 SSM 参数：Name → Properties（两个参数同名时抛出，见 `_unique_by`）。Name 恒是字面量（路径由 prefix 纯推导、无 token）。"""
+    return _unique_by((p["Properties"] for p in t.find_resources("AWS::SSM::Parameter").values()), lambda props: props["Name"])
 
 
 def _as_list(value) -> list:
@@ -140,10 +156,11 @@ def test_artifacts_bucket_job_in_lifecycle():
                 assert "Prefix" not in rule, f"job-in 过期规则不应用 Prefix（会误删 jobs/reports）：{rule}"
 
 
-def _bucket_lifecycle_rules(t: Template) -> dict[str, dict]:
+def _bucket_lifecycle_rules(t: Template) -> list[dict]:
+    """模板里唯一那个桶的生命周期规则，原样按模板里的先后（不按 Id 收拢：同一个 Id 出现两次时照样是两项）。"""
     buckets = list(t.find_resources("AWS::S3::Bucket").values())
     assert len(buckets) == 1
-    return {r["Id"]: r for r in buckets[0]["Properties"]["LifecycleConfiguration"]["Rules"]}
+    return buckets[0]["Properties"]["LifecycleConfiguration"]["Rules"]
 
 
 @pytest.mark.parametrize("context", [None, DF_CONTEXT], ids=["no-device-farm", "device-farm"])
@@ -154,17 +171,14 @@ def test_artifacts_bucket_lifecycle_rules_are_exactly_job_in_and_apps(context):
     规则的标签与天数必须和上传侧引用的是同一组常量，否则上传侧以为还能复用的对象可能已被过期删除。
     按标签而非 `apps/` 前缀：`--report-dir` 取 `apps` 时 run 的判定真值与报告也会落在 `apps/` 下，前缀规则会把它们一起删掉。
     """
-    rules = _bucket_lifecycle_rules(_template(context=context))
-    assert set(rules) == {"expire-job-in", "expire-apps"}, sorted(rules)
+    # 两条规则都不用 Prefix（前缀会误删同一目录下的判定真值与报告）
+    assert typed(_bucket_lifecycle_rules(_template(context=context))) == [
+        {"Id": "expire-job-in", "Status": "Enabled", "ExpirationInDays": 7, "TagFilters": [{"Key": "gherkai", "Value": "job-in"}]},
+        {"Id": "expire-apps", "Status": "Enabled", "ExpirationInDays": 14, "TagFilters": [{"Key": "gherkai", "Value": "app"}]},
+    ]
     assert (BackendStack.LIFECYCLE_EXPIRE_JOB_IN, BackendStack.LIFECYCLE_EXPIRE_APPS) == ("expire-job-in", "expire-apps")
-    apps = rules["expire-apps"]
-    assert apps["Status"] == "Enabled"
-    assert apps["ExpirationInDays"] == 14
-    assert apps["TagFilters"] == [{"Key": "gherkai", "Value": "app"}]
-    assert "Prefix" not in apps, f"安装包过期规则不应用 Prefix：{apps}"
-    # 与上传侧同源：上传与刷新打的标签、保留承诺的 E 都取 names 的同一组常量
-    assert f"{apps['TagFilters'][0]['Key']}={apps['TagFilters'][0]['Value']}" == names.APP_OBJECT_TAG
-    assert apps["ExpirationInDays"] == names.APP_OBJECT_EXPIRE_DAYS
+    # 与上传侧同源：上传与刷新打的标签、保留承诺的 E 取的 names 常量就是上面 expire-apps 规则里的标签与天数
+    assert (typed(names.APP_OBJECT_TAG), typed(names.APP_OBJECT_EXPIRE_DAYS)) == ("gherkai=app", 14)
 
 
 def test_two_task_defs_container_name_without_prefix():
@@ -322,35 +336,34 @@ def test_version_context_unknown_is_written_as_is():
 
 def test_version_context_is_required():
     # **无隐式默认**：缺 -c version= 即 synth 期 fail-fast（命令总会传入一个值，缺它只会是绕过命令直接执行 app）。
-    # 匹配缺 context 那一句：形态不合那一句也提到 version context，只匹配共有片段分不出走的是哪一支
-    with pytest.raises(ValueError, match="缺 version context"):
-        BackendStack(cdk.App(), "T", prefix="gherkai-",
-                     env=cdk.Environment(account=ACCOUNT, region=REGION))
+    assert outcome(BackendStack, cdk.App(), "T", prefix="gherkai-", env=cdk.Environment(account=ACCOUNT, region=REGION)) == Raised(
+        ValueError,
+        "缺 version context：版本戳没有隐式默认。正式路径是 `gherkai deploy`（它传自己的发行版本，取不到时传 unknown）；"
+        "手工合成请显式给 -c version=<PEP 440 版本或 unknown>")
 
 
 @pytest.mark.parametrize("raw", ["not a version", "Unknown", "unknown-1", "none"])
 def test_version_context_must_be_pep440_or_unknown(raw):
     # 命令只传 PEP 440 版本或字面量 unknown；别的串 synth 期就拒，大小写不同的 unknown 也不放行。说明点出这两种取值，
     # 并指向只传这两种值的 gherkai deploy
-    with pytest.raises(ValueError, match="既不是合法的 PEP 440 版本，也不是 unknown") as exc_info:
-        _template(context={"version": raw})
-    assert "`gherkai deploy` 只传这两种值" in str(exc_info.value)
+    # 句末的原因是 packaging 解析版本时的原话
+    assert outcome(_template, context={"version": raw}) == Raised(
+        ValueError,
+        f"version context 既不是合法的 PEP 440 版本，也不是 unknown：{raw!r}。`gherkai deploy` 只传这两种值；手工合成请改用其中一种。"
+        f"原因：Invalid version: {raw!r}")
 
 
 # ---- 部署戳：数据版本参数（ADR 0037 决策 6「数据版本参数」、决策 7「跨版本不变的约定」约定一）----
 def test_data_versions_parameter_holds_the_three_installed_constants():
-    """值是键恰为三个的 JSON 对象，值取自已安装的三个常量；期望的常量直接取自各自所在的层（core 两个、runtime 一个），
-    不经合成它的那一个函数。"""
+    """值是键恰为三个的 JSON 对象，三个值是已安装的三个常量。常量直接取自各自所在的层（core 两个、runtime 一个），不经合成它的那一个
+    函数；先核它们现在的取值，参数的期望写成由这几个取值组成的字面量。"""
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
     from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-    props = _ssm_params(_template())["/gherkai-backend/data-versions"]
-    assert props["Type"] == "String"
-    assert json.loads(props["Value"]) == {
-        "run_record_format": RUN_RECORD_FORMAT_VERSION,
-        "worker_protocol": WORKER_PROTOCOL_VERSION,
-        "backend_interface": names.BACKEND_INTERFACE_VERSION,
-    }
+    assert (typed(RUN_RECORD_FORMAT_VERSION), typed(WORKER_PROTOCOL_VERSION), typed(names.BACKEND_INTERFACE_VERSION)) == (2, 2, 1)
+    assert typed(_ssm_params(_template())["/gherkai-backend/data-versions"]) == {
+        "Name": "/gherkai-backend/data-versions", "Type": "String",
+        "Value": '{"run_record_format":2,"worker_protocol":2,"backend_interface":1}'}
 
 
 def test_data_versions_parameter_takes_each_key_from_its_own_constant(monkeypatch):
@@ -365,11 +378,10 @@ def test_data_versions_parameter_takes_each_key_from_its_own_constant(monkeypatc
 def test_data_versions_parameter_value_is_serialized_deterministically():
     """序列化固定：键按 `DATA_VERSIONS_FIELDS` 的次序、分隔符不带空白，同一组常量逐字得到同一个串，不给已部署的 stack 造出
     没有意义的变更集。值也不随 context 变化：它不经 context、不设旗标。"""
-    value = _ssm_params(_template())["/gherkai-backend/data-versions"]["Value"]
-    assert list(json.loads(value)) == list(names.DATA_VERSIONS_FIELDS)
-    assert value == json.dumps(json.loads(value), separators=(",", ":"))
+    serialized = '{"run_record_format":2,"worker_protocol":2,"backend_interface":1}'
+    assert _ssm_params(_template())["/gherkai-backend/data-versions"]["Value"] == serialized
     other = _template(prefix="prod-", context={"version": "unknown", "use_default_vpc": "true", **DF_CONTEXT})
-    assert _ssm_params(other)["/prod-backend/data-versions"]["Value"] == value
+    assert _ssm_params(other)["/prod-backend/data-versions"]["Value"] == serialized
 
 
 def _logical_id_of_param(t: Template, path: str) -> str:
@@ -773,8 +785,8 @@ def test_without_device_farm_project_no_device_grants_anywhere(context):
 ])
 def test_invalid_device_farm_project_fails_at_synth(bad):
     """非占位但形态不合法的项目 ARN 在合成期抛 ValueError（ADR 0037 决策 6）：拼错的会话前缀只会在运行期表现为 AccessDenied。"""
-    with pytest.raises(ValueError, match="Device Farm 项目 ARN"):
-        _template(context={"device_farm_project": bad})
+    assert outcome(_template, context={"device_farm_project": bad}) == Raised(
+        ValueError, f"Device Farm 项目 ARN 形态不对：须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 {bad!r}")
 
 
 @pytest.mark.parametrize("context", NO_DF_CONTEXTS)
@@ -800,9 +812,9 @@ def test_valid_device_farm_project_is_kept_verbatim(arn):
 
 
 def _named(t: Template, resource_type: str, name_key: str) -> set[str]:
-    """某类资源在模板里的全部名字（名字属性恒是字面量：由 prefix 纯推导、无 token）。"""
-    return {res["Properties"][name_key] for res in t.find_resources(resource_type).values()
-            if name_key in res.get("Properties", {})}
+    """某类资源在模板里的全部名字（名字属性恒是字面量：由 prefix 纯推导、无 token；两个资源同名时抛出，见 `_unique_by`）。"""
+    return set(_unique_by((res["Properties"][name_key] for res in t.find_resources(resource_type).values()
+                           if name_key in res.get("Properties", {})), lambda name: name))
 
 
 def test_prefix_switches_whole_set():
@@ -826,10 +838,12 @@ def test_prefix_switches_whole_set():
     assert _named(t, "AWS::Scheduler::ScheduleGroup", "Name") == {"prod-schedules"}
     assert _named(t, "AWS::IAM::Role", "RoleName") == {"prod-timeout-scheduler"}
     # 整份模板里不留缺省前缀：IAM 资源域（如 `schedule/<group 名>/*`）、Lambda env（如 KICKER_ARN）、event pattern 这类不在名字
-    # 属性上的串同样随前缀走，任何一处把缺省前缀写死都在这里照出来
+    # 属性上的串同样随前缀走，任何一处把缺省前缀写死都在这里照出来。查的是缺省前缀这个常量本身：缺省前缀改名之后，写死的是新名字，
+    # 查的也是新名字；它现在的取值由下一句与字面量比对
+    assert typed(names.DEFAULT_PREFIX) == "gherkai-"
     for context in (None, DF_CONTEXT):
         leftover = json.dumps(_template(prefix="prod-", context=context).to_json())
-        assert names.DEFAULT_PREFIX not in leftover, f"prod- 前缀的模板里还有 {names.DEFAULT_PREFIX!r}（context={context}）"
+        assert names.DEFAULT_PREFIX not in leftover, f"prod- 前缀的模板里还有缺省前缀 {names.DEFAULT_PREFIX!r}（context={context}）"
 
 
 # ---- 一次性定时触发的配套（ADR 0033 资源清单 15.、「IAM 最小权限」节）----
@@ -984,10 +998,10 @@ def test_prefix_over_length_limit_fails_at_synth():
     """48 个字符超限：合成期即拒，说明给出上限、当前长度与起约束的 IAM 角色名（构造库自带的名字校验只说某个名字不合法，
     不说 prefix 的上限）。"""
     prefix = "a" * 47 + "-"
-    with pytest.raises(ValueError, match="至多 47 个字符，当前为 48 个") as exc:
-        _template(prefix=prefix)
-    assert f"{prefix}timeout-scheduler" in str(exc.value)
-    assert "IAM 角色名不能超过 64 个字符" in str(exc.value)
+    assert outcome(_template, prefix=prefix) == Raised(
+        ValueError,
+        f"--prefix 至多 47 个字符，当前为 48 个（{prefix!r}）：部署要建的 IAM 角色 '{prefix}timeout-scheduler' 由前缀加固定后缀组成，"
+        "长度为 65 个字符，AWS 规定 IAM 角色名不能超过 64 个字符。请改用更短的前缀。")
 
 
 # ---- stopTimeout（grace 真容器校准入口，ADR 0032）----
@@ -1031,35 +1045,33 @@ def test_stop_timeout_accepts_lower_boundary_1():
 
 def test_stop_timeout_rejects_just_over_cap_121():
     # **刚越上界 121** fail-fast：锁定上限为 120（区分 <=120 / <=119 / <=130——180 太远、区分不了边界）。
-    with pytest.raises(ValueError, match="Fargate"):
-        _template(context={"stop_timeout": "121"})
+    assert outcome(_template, context={"stop_timeout": "121"}) == Raised(
+        ValueError, "stop_timeout=121s 越界：Fargate 要求 1..120s（硬上限，部署期会被 ECS 拒）")
 
 
 def test_stop_timeout_rejects_over_fargate_cap():
-    # 远越界（180 > grace 下限 150 > 120 硬上限）也拒——错误信息点名 Fargate 硬上限 + ADR 0032 冲突。
-    with pytest.raises(ValueError, match="Fargate"):
-        _template(context={"stop_timeout": "180"})
+    # 远越界（180 > grace 下限 150 > 120 硬上限）也拒——错误信息点名 Fargate 的取值范围与硬上限。
+    assert outcome(_template, context={"stop_timeout": "180"}) == Raised(
+        ValueError, "stop_timeout=180s 越界：Fargate 要求 1..120s（硬上限，部署期会被 ECS 拒）")
 
 
 def test_stop_timeout_rejects_zero_and_negative():
     # 下界外（0 / 负数）fail-fast——stopTimeout 须 ≥1。
     for bad in ("0", "-1"):
-        with pytest.raises(ValueError, match="Fargate"):
-            _template(context={"stop_timeout": bad})
+        assert outcome(_template, context={"stop_timeout": bad}) == Raised(
+            ValueError, f"stop_timeout={bad}s 越界：Fargate 要求 1..120s（硬上限，部署期会被 ECS 拒）")
 
 
 def test_stop_timeout_rejects_non_integer():
     # 非整数 context 值 fail-fast（笔误如 -c stop_timeout=abc）。
-    with pytest.raises(ValueError, match="整数秒"):
-        _template(context={"stop_timeout": "abc"})
+    assert outcome(_template, context={"stop_timeout": "abc"}) == Raised(ValueError, "stop_timeout context 须为整数秒，得到 'abc'")
 
 
 def test_stop_timeout_rejects_bool_and_float_typed_context():
     # cdk.json/编程式 context 可给原生 bool/float（非 CLI str）：True→int 子类、90.5→截断会绕过「须整数秒」意图。
     # 收紧后经 str() 归一，二者均 fail-fast（与 CLI str 路径同行为，见 _resolve_stop_timeout 注释）。
     for bad in (True, 90.5):
-        with pytest.raises(ValueError, match="整数秒"):
-            _template(context={"stop_timeout": bad})
+        assert outcome(_template, context={"stop_timeout": bad}) == Raised(ValueError, f"stop_timeout context 须为整数秒，得到 {bad!r}")
 
 
 # ---- 无状态批量运行事件驱动链（ADR 0034「端到端流程」cloud + 机制一/二）----

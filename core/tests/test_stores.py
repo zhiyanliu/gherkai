@@ -2,7 +2,9 @@
 （RunResult）只有写端，核对 to_dict 的输出形态。本机的提交记录与运行态经各写入口写下之后读回整份、与字面量比对，读的各入口忽略
 不认识的键（ADR 0037 决策 7「读的一方」与「机械护栏（暂不做）」的前提）。"""
 import copy
+import errno
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,11 +12,11 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, json_doc, outcome, typed  # noqa: E402
+from _exits import Dir, FileOp, Raised, file_ops, json_doc, outcome, tree, typed  # noqa: E402
 
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.result_store.local import LocalResultStore
-from gherkai_core.serialize import instant_from_iso, job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
+from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
 from gherkai_core.model import (
     STEP_ARGUMENT_KINDS,
     Job,
@@ -22,6 +24,7 @@ from gherkai_core.model import (
     JobState,
     ReportRef,
     ResourceUri,
+    RunListing,
     RunMeta,
     RunState,
     RunResult,
@@ -36,8 +39,20 @@ from gherkai_core.project import assemble_run_result
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import FileOp, Raised, file_ops, outcome  # noqa: E402
+
+def _job_state(scope_id: str, status: Status, *, session_id: str | None = None, claimed_at: str | None = None,
+               result_id: str | None = None, message: str | None = None) -> JobState:
+    """期望里的一个 job 条目：JobState 的各字段按关键字写全，没有给出的取这里写下的 None，不随模型的缺省值变。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=claimed_at, result_id=result_id,
+                    message=message)
+
+
+def _run_state(run_id: str, status: Status, jobs: dict[str, JobState], *, started_at: str | None = None,
+               ended_at: str | None = None, high_water_mark: int | None = None, message: str | None = None,
+               claim_count: int = 0) -> RunState:
+    """期望里的运行态：RunState 的各字段按关键字写全，没有给出的取这里写下的值，不随模型的缺省值变。"""
+    return RunState(run_id=run_id, status=status, jobs=jobs, started_at=started_at, ended_at=ended_at,
+                    high_water_mark=high_water_mark, message=message, claim_count=claim_count)
 
 
 def _job_def(scope_id: str, scope_name: str, engine: str) -> Job:
@@ -52,6 +67,20 @@ def _job_def(scope_id: str, scope_name: str, engine: str) -> Job:
         ),
         assertion_votes=3, timeout_s=300.0,  # 非默认值：护住 serialize round-trip 不丢该字段
     )
+
+
+def _job_def_record(scope_id: str, scope_name: str, engine: str) -> dict:
+    """`_job_def(scope_id, scope_name, engine)` 经 job_to_dict 写出的 dict，逐键写出。"""
+    return {"scope_id": scope_id, "scope_name": scope_name, "engine": engine,
+            "scenarios": [{"id": scope_id, "name": scope_name, "steps": [
+                {"index": 0, "keyword": "Given", "text": '"https://x"'}, {"index": 1, "keyword": "When", "text": "搜索 OpenAI"}]}],
+            "assertion_votes": 3, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}
+
+
+# `_job_def("s", "s", engine)` 的 scenarios 写出的样子
+_S_SCENARIOS_RECORD = _job_def_record("s", "s", "midscene")["scenarios"]
+# 应用条目不完整时说明的后半句
+_APP_ENTRY_RULE = "（definition 里的应用条目须五项齐全且为非空文本：别名、包名或 bundle id、安装包的 bucket、key、sha256）"
 
 
 def _sample_run(run_id: str = "20260629-abc") -> RunResult:
@@ -102,28 +131,55 @@ def _sample_run(run_id: str = "20260629-abc") -> RunResult:
     )
 
 
+def _sample_meta_record(run_id: str, **over) -> dict:
+    """`_sample_run(run_id).run_meta` 经 run_meta_to_dict 写出的 dict，逐键写出；over 里给出的键换成给出的值。"""
+    return {"schema_version": 2, "cli_version": None, "worker_protocol_version": 2, "run_id": run_id,
+            "created_at": "2026-06-29T00:00:00Z", "deadline_at": "2026-06-29T02:15:00+00:00",
+            "jobs": [_job_def_record("features/wiki.feature:6", "wiki", "midscene"), _job_def_record("登录场景", "登录场景", "novaact")],
+            "extra_http_headers": None, "max_concurrency": None, "steps_dir": None, "worker_variant": None,
+            "worker_task_defs": None, "session_warmup_url": None, **over}
+
+
+# `_sample_run` 里带判定明细的 job（features/wiki.feature:6）写出的明细各键（不含 scope_id 与 status：它们另取）
+_WIKI_DETAIL_RECORD = {
+    "duration_ms": 11000.0, "total_tokens": 10573, "total_time_worked_s": None, "session_id": "sess-1", "error_type": None,
+    "message": None, "report_refs": [{"kind": "report", "ref": "file:///x.html", "label": "r"}],
+    "scenarios": [{"scenario_id": "features/wiki.feature:6", "status": "passed", "duration_ms": 10000.0, "report_refs": [], "steps": [
+        {"index": 0, "status": "passed", "duration_ms": 3000.0, "votes": None, "error_type": None, "message": None,
+         "report_refs": [{"kind": "trajectory", "ref": "file:///a.html", "label": None}], "shortcircuited": False},
+        {"index": 1, "status": "passed", "duration_ms": 7000.0, "votes": {"yes": 3, "total": 3}, "error_type": None, "message": None,
+         "report_refs": [], "shortcircuited": False},
+        {"index": 2, "status": "skipped", "duration_ms": None, "votes": None, "error_type": None, "message": None, "report_refs": [],
+         "shortcircuited": True}]}],
+}
+
+
+def _sample_run_record() -> dict:
+    """`to_dict(_sample_run())` 的整份输出，逐键写出。"""
+    return {
+        "run_id": "20260629-abc", "status": "failed", "message": None, "duration_ms": 12000.0, "total_tokens": 10573,
+        "total_time_worked_s": None,
+        "jobs": [{"scope_id": "features/wiki.feature:6", "status": "passed", **copy.deepcopy(_WIKI_DETAIL_RECORD)},
+                 {"scope_id": "登录场景", "status": "failed", "duration_ms": None, "total_tokens": None, "total_time_worked_s": None,
+                  "session_id": None, "error_type": "assertion_failed", "message": "没过", "report_refs": [], "scenarios": []}],
+        "run_meta": _sample_meta_record("20260629-abc"),
+    }
+
+
 # ---- serialize：RunResult → dict（只有写端，输出形态）----
 def test_to_dict_carries_the_definition_the_record_state_and_the_details():
     """to_dict 的输出形态：definition 一份（经 run_meta 读回即原样），run 与 job 的状态取运行态，有判定明细的 job 带明细各键（会话、
-    产物指针、scenario 与 step，含非默认的 votes 与 shortcircuited），原生量由明细合计；整份可原样进出 JSON。"""
+    产物指针、scenario 与 step，含非默认的 votes 与 shortcircuited），原生量由明细合计；整份可原样进出 JSON。
+
+    聚合视图 normalize（ADR 0016）：definition 只在 run_meta.jobs[] 出现一份；jobs[] 只背判定、不嵌 job def（防同一批 Job 在一个
+    dict 里序列化两份的冗余回归），唯一保留的顶层 def 字段是 join key scope_id，消费端按它对到 run_meta 里的定义。产物指针不聚合到
+    scenario 级；被短路 step 的 shortcircuited=True 写出（ADR 0031 决定六），正常步写 False；原生量只合计报了这个量的明细。"""
     r = _sample_run()
     d = to_dict(r)
-    assert d["run_id"] == r.run_id
-    assert run_meta_from_dict(d["run_meta"]) == r.run_meta  # definition 完整（含 steps 与 assertion_votes）
-    assert (d["status"], d["message"], d["duration_ms"]) == ("failed", None, 12000.0)
-    assert (d["total_tokens"], d["total_time_worked_s"]) == (10573, None)  # 只合计报了这个量的明细
-    j0, j1 = d["jobs"]
-    assert (j0["scope_id"], j0["status"], j0["session_id"]) == ("features/wiki.feature:6", "passed", "sess-1")
-    assert j0["report_refs"] == [{"kind": "report", "ref": "file:///x.html", "label": "r"}]
-    sr = j0["scenarios"][0]
-    assert sr["report_refs"] == []  # 不聚合到 scenario 级
-    assert sr["steps"][0]["report_refs"][0]["kind"] == "trajectory" and sr["steps"][0]["duration_ms"] == 3000.0
-    assert sr["steps"][1]["votes"] == {"yes": 3, "total": 3}
-    # 被短路 step 的 shortcircuited=True 写出（ADR 0031 决定六）；正常步写 False
-    assert (sr["steps"][2]["status"], sr["steps"][2]["shortcircuited"]) == ("skipped", True)
-    assert sr["steps"][0]["shortcircuited"] is False
-    assert (j1["scope_id"], j1["status"], j1["error_type"], j1["message"]) == ("登录场景", "failed", "assertion_failed", "没过")
-    assert json.loads(json.dumps(d, ensure_ascii=False)) == d
+    written = _sample_run_record()
+    assert typed(d) == typed(written)
+    assert typed(outcome(run_meta_from_dict, d["run_meta"])) == typed(r.run_meta)  # definition 完整（含 steps 与 assertion_votes）
+    assert json_doc(json.dumps(d, ensure_ascii=False), end="") == written
 
 
 def test_to_dict_lists_every_job_and_takes_statuses_and_messages_from_the_record():
@@ -131,35 +187,19 @@ def test_to_dict_lists_every_job_and_takes_statuses_and_messages_from_the_record
     只有 scope_id、status 与运行态里的 job 级说明三个键，有判定明细的 job 的 status 也取运行态（ADR 0031 决定三「结束写」小节；
     ADR 0041 决策三）。"""
     r = _sample_run()
-    assert "message" in to_dict(r) and to_dict(r)["message"] is None
+    assert typed(to_dict(r)) == typed(_sample_run_record())  # 没有说明时 message 为 null
     j0, j1 = r.run_meta.jobs
     state = RunState(run_id=r.run_id, status=Status.ABORTED, message="已超过允许运行的时间", jobs={
         j0.scope_id: JobState(j0.scope_id, Status.ABORTED, session_id="sess-1"),  # 与明细里的 passed 不同：以运行态为准
         j1.scope_id: JobState(j1.scope_id, Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
     })
     ended = assemble_run_result(r.run_meta, state, r.details[:1], duration_ms=None)
-    d = to_dict(ended)
-    assert (d["status"], d["message"]) == ("aborted", "已超过允许运行的时间")
-    assert [j["scope_id"] for j in d["jobs"]] == [j0.scope_id, j1.scope_id]
-    assert d["jobs"][0]["status"] == "aborted" and "scenarios" in d["jobs"][0]
-    assert d["jobs"][1] == {"scope_id": j1.scope_id, "status": "skipped",
-                            "message": "这个 run 已超过允许运行的时间，job 没有启动"}
-    assert len(d["run_meta"]["jobs"]) == 2
-
-
-def test_aggregate_to_dict_normalized_no_def_duplication():
-    # 聚合视图 normalize（ADR 0016）：definition 只在 run_meta.jobs[] 出现一份；
-    # jobs[] 只背判定、不嵌 job def（防同一批 Job 在一个 dict 里序列化两份的冗余回归）。
-    d = to_dict(_sample_run())
-    assert "scenarios" in d["run_meta"]["jobs"][0]      # def 唯一真值在 run_meta
-    for jr_d in d["jobs"]:
-        assert "job" not in jr_d                         # 判定项不嵌完整 def
-        assert "scope_id" in jr_d                         # 唯一保留的顶层 def 字段就是 join key
-        assert "scope_name" not in jr_d and "engine" not in jr_d  # 其余 def 冗余已去（def 在 run_meta）
-    # 消费端按 scope_id 对到 run_meta 里的定义
-    defs = {j.scope_id: j for j in run_meta_from_dict(d["run_meta"]).jobs}
-    assert defs[d["jobs"][0]["scope_id"]].scenarios[0].steps[1].text == "搜索 OpenAI"
-    assert defs[d["jobs"][0]["scope_id"]].engine == "midscene"
+    assert typed(to_dict(ended)) == typed({
+        "run_id": "20260629-abc", "status": "aborted", "message": "已超过允许运行的时间", "duration_ms": None, "total_tokens": 10573,
+        "total_time_worked_s": None,
+        "jobs": [{"scope_id": "features/wiki.feature:6", "status": "aborted", **_WIKI_DETAIL_RECORD},
+                 {"scope_id": "登录场景", "status": "skipped", "message": "这个 run 已超过允许运行的时间，job 没有启动"}],
+        "run_meta": _sample_meta_record("20260629-abc")})
 
 
 def test_result_store_single_job_file_is_self_contained():
@@ -167,10 +207,9 @@ def test_result_store_single_job_file_is_self_contained():
     # 不读 run_meta 即可重建（与聚合 normalize 形态相对）。
     jr = _sample_run().details[0]
     d = job_result_to_dict(jr)                            # 默认 include_job=True
-    assert "job" in d and "scenarios" in d["job"]         # 自包含：嵌完整 def
-    jr2 = job_result_from_dict(d)                          # 不传 job=，从嵌套重建
-    assert jr2.job.scenarios[0].steps[1].text == "搜索 OpenAI"
-    assert jr2.scope_name == "wiki" and jr2.engine == "midscene"
+    assert typed(d) == typed({"job": _job_def_record("features/wiki.feature:6", "wiki", "midscene"), "status": "passed",
+                              **_WIKI_DETAIL_RECORD})
+    assert typed(outcome(job_result_from_dict, d)) == typed(jr)  # 不传 job=，从嵌套重建
 
 
 def _device_job_result() -> JobResult:
@@ -216,8 +255,8 @@ def test_job_result_round_trips_through_both_dict_forms():
     assert any(st.duration_ms is not None for st in steps) and any(jr.session_id for jr in details)
     assert any(jr.sessions for jr in details) and any(jr.device_observed_s is not None for jr in details)
     for jr in details:
-        assert job_result_from_dict(job_result_to_dict(jr)) == jr
-        assert job_result_from_dict(job_result_to_dict(jr, include_job=False), job=jr.job) == jr
+        assert typed(outcome(job_result_from_dict, job_result_to_dict(jr))) == typed(jr)
+        assert typed(outcome(job_result_from_dict, job_result_to_dict(jr, include_job=False), job=jr.job)) == typed(jr)
 
 
 # ---- LocalRunStore：create_run(meta,state) → load_run_meta/load_run_state 往返 ----
@@ -226,25 +265,22 @@ def test_run_store_create_load(tmp_path: Path, lock_holder):
     r = _sample_run("run-1")
     store.create_run(r.run_meta, r.state)
     run_dir = tmp_path / "runs" / "run-1"
-    assert (run_dir / "run_meta.json").exists()
-    assert (run_dir / "run_state.json").exists()
+    assert json_doc((run_dir / "run_meta.json").read_bytes().decode("utf-8"), end="") == _sample_meta_record("run-1")
+    assert json_doc((run_dir / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        "run_id": "run-1", "status": "failed", "claim_count": 0, "jobs": [
+            {"scope_id": "features/wiki.feature:6", "status": "passed", "session_id": "sess-1"},
+            {"scope_id": "登录场景", "status": "failed", "session_id": None}]}
     # definition 读回
-    meta = store.load_run_meta("run-1")
-    assert meta is not None and meta.run_id == "run-1" and meta.created_at == "2026-06-29T00:00:00Z"
-    assert len(meta.jobs) == 2 and meta.jobs[0].scope_id == "features/wiki.feature:6"
-    # 运行态读回（status/血缘，不含判定明细）。jobs 是 Map（scope_id → JobState，ADR 0030），按 key 取。
-    state = store.load_run_state("run-1")
-    assert state is not None and state.status == Status.FAILED
-    j0 = state.jobs["features/wiki.feature:6"]
-    j1 = state.jobs["登录场景"]
-    assert j0.scope_id == "features/wiki.feature:6" and j0.session_id == "sess-1"
-    assert j0.status == Status.PASSED and j1.status == Status.FAILED
+    assert typed(outcome(store.load_run_meta, "run-1")) == typed(r.run_meta)
+    # 运行态读回（status/血缘，不含判定明细）。jobs 是 Map（scope_id → JobState，ADR 0030）
+    assert typed(outcome(store.load_run_state, "run-1")) == typed(_run_state("run-1", Status.FAILED, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PASSED, session_id="sess-1"),
+        "登录场景": _job_state("登录场景", Status.FAILED)}))
 
 
 def test_run_store_load_missing_returns_none(tmp_path: Path):
     store = LocalRunStore(tmp_path / "runs")
-    assert store.load_run_meta("nope") is None
-    assert store.load_run_state("nope") is None
+    assert typed((outcome(store.load_run_meta, "nope"), outcome(store.load_run_state, "nope"))) == typed((None, None))
 
 
 def test_run_state_timestamps_round_trip(tmp_path: Path, lock_holder):
@@ -253,15 +289,12 @@ def test_run_state_timestamps_round_trip(tmp_path: Path, lock_holder):
     meta = _sample_run("run-ts").run_meta
     state = RunState(
         run_id="run-ts", status=Status.PASSED,
-        jobs={"features/wiki.feature:6": JobState(scope_id="features/wiki.feature:6", status=Status.PASSED, session_id="sess-1")},
-        started_at="2026-06-29T00:00:00Z", ended_at="2026-06-29T00:05:00Z",
+        jobs={"features/wiki.feature:6": JobState(scope_id="features/wiki.feature:6", status=Status.PASSED, session_id="sess-1",
+                                                  claimed_at=None, result_id=None, message=None)},
+        started_at="2026-06-29T00:00:00Z", ended_at="2026-06-29T00:05:00Z", high_water_mark=None, message=None, claim_count=0,
     )
     store.create_run(meta, state)
-    got = store.load_run_state("run-ts")
-    assert got is not None
-    assert got.started_at == "2026-06-29T00:00:00Z"
-    assert got.ended_at == "2026-06-29T00:05:00Z"
-    assert got == state  # 全字段等价
+    assert typed(outcome(store.load_run_state, "run-ts")) == typed(state)  # 全字段等价，起止时刻原样读回
 
 
 def test_run_state_omits_null_timestamps(tmp_path: Path, lock_holder):
@@ -271,10 +304,15 @@ def test_run_state_omits_null_timestamps(tmp_path: Path, lock_holder):
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     r = _sample_run("run-null")  # 样例的运行态不带起止 → None
     store.create_run(r.run_meta, r.state)
-    raw = json.loads((tmp_path / "runs" / "run-null" / "run_state.json").read_text("utf-8"))
-    assert "started_at" not in raw and "ended_at" not in raw  # 键缺席，非 null
-    got = store.load_run_state("run-null")
-    assert got is not None and got.started_at is None and got.ended_at is None  # 读回仍 None
+    # 键缺席，非 null
+    assert json_doc((tmp_path / "runs" / "run-null" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        "run_id": "run-null", "status": "failed", "claim_count": 0, "jobs": [
+            {"scope_id": "features/wiki.feature:6", "status": "passed", "session_id": "sess-1"},
+            {"scope_id": "登录场景", "status": "failed", "session_id": None}]}
+    # 读回仍 None
+    assert typed(outcome(store.load_run_state, "run-null")) == typed(_run_state("run-null", Status.FAILED, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PASSED, session_id="sess-1"),
+        "登录场景": _job_state("登录场景", Status.FAILED)}))
 
 
 # ---- LocalResultStore：每次保存一个文件，文件名只由标识构成（ADR 0030 决定三「点名」条）；两个 adapter 共有的性质在
@@ -288,23 +326,22 @@ def test_result_store_save_load_job(tmp_path: Path):
     for jr in r.details:
         store.save_job_result("run-2", ids[jr.scope_id], jr)
     jobs_dir = tmp_path / "runs" / "run-2" / "jobs"
-    assert sorted(p.name for p in jobs_dir.iterdir()) == sorted(f"{rid}.json" for rid in ids.values())
+    assert sorted(p.name for p in jobs_dir.iterdir()) == ["0000000000000000.json", "0000000000000001.json"]
     for jr in r.details:
-        got = store.load_job_result("run-2", ids[jr.scope_id])
-        assert got == jr and got.job.scenarios[0].steps[1].text == "搜索 OpenAI"
+        assert typed(outcome(store.load_job_result, "run-2", ids[jr.scope_id])) == typed(jr)
 
 
 def test_result_store_id_stays_one_file_under_jobs(tmp_path: Path):
     """标识按不透明标识符编码成文件名里的一段：含 / 与 .. 的值（只可能出自被手改过的运行态）也只落成 jobs/ 之下的一个文件，不造子目录、
     不逃出 jobs/，按同一个值读得回；scope_id 含 / 同样不进路径。"""
-    from urllib.parse import quote
-
     store = LocalResultStore(tmp_path / "runs")
-    jr = JobResult(job=_job_def("a/b/c:9", "anchor", "midscene"), status=Status.PASSED)
+    jr = JobResult(job=_job_def("a/b/c:9", "anchor", "midscene"), status=Status.PASSED, scenarios=[], session_id=None,
+                   total_tokens=None, total_time_worked_s=None, duration_ms=None, report_refs=(), error_type=None, message=None,
+                   sessions=[], device_observed_s=None, device_observed_missing=None)
     store.save_job_result("run-3", "../x/y", jr)
     written = [p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file()]
-    assert written == [Path("runs", "run-3", "jobs", quote("../x/y", safe="") + ".json")]
-    assert store.load_job_result("run-3", "../x/y") == jr
+    assert written == [Path("runs", "run-3", "jobs", "..%2Fx%2Fy.json")]
+    assert typed(outcome(store.load_job_result, "run-3", "../x/y")) == typed(jr)
 
 
 def test_result_store_reads_none_when_the_file_is_gone_after_a_probe(tmp_path: Path, monkeypatch):
@@ -321,9 +358,11 @@ def test_result_store_reads_none_when_the_file_is_gone_after_a_probe(tmp_path: P
 def test_result_store_load_lets_other_read_failures_through(tmp_path: Path):
     """只有「这个标识下没有文件」读作 None；别的读取失败照常抛出（这里落点被一个目录占住，读它抛 IsADirectoryError）。"""
     store = LocalResultStore(tmp_path / "runs")
-    (tmp_path / "runs" / "run-d" / "jobs" / "0000000000000001.json").mkdir(parents=True)
-    with pytest.raises(IsADirectoryError):
-        store.load_job_result("run-d", "0000000000000001")
+    occupied = tmp_path / "runs" / "run-d" / "jobs" / "0000000000000001.json"
+    occupied.mkdir(parents=True)
+    # 错误号与它的说明取自平台
+    assert outcome(store.load_job_result, "run-d", "0000000000000001") == Raised(
+        IsADirectoryError, f"[Errno {errno.EISDIR}] {os.strerror(errno.EISDIR)}: {str(occupied)!r}")
 
 
 # ---- RunStore 生命周期写：create_run → update_job_state（执行中）→ commit_job_states（终态，最后一个使 run 成为终态；ADR 0030 决定四）----
@@ -343,38 +382,31 @@ def test_realtime_write_lifecycle(tmp_path: Path, lock_holder):
 
     # 1) 开始：写 definition + 全 pending 初始态
     store.create_run(meta, _initial_state("rt-run", scope_ids))
-    s0 = store.load_run_state("rt-run")
-    assert s0 is not None and s0.status == Status.PENDING
-    assert all(js.status == Status.PENDING for js in s0.jobs.values())
-    assert store.load_run_meta("rt-run") is not None  # definition 也落了
+    assert typed(outcome(store.load_run_state, "rt-run")) == typed(_run_state("rt-run", Status.PENDING, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PENDING),
+        "登录场景": _job_state("登录场景", Status.PENDING)}, started_at="2026-07-01T00:00:00Z"))
+    assert typed(outcome(store.load_run_meta, "rt-run")) == typed(meta)  # definition 也落了
 
-    # 2) 第一个 job 开始运行 → running（带血缘）；中途读得到「部分完成态」（pending/running 混存）
+    # 2) 第一个 job 开始运行 → running（带血缘）；中途读得到「部分完成态」（pending/running 混存）：另一个还没动——Map 单元素更新
+    # 不互相污染；job 离开 pending 时 run 级已是 running（ADR 0034 机制三），终态待 finalize
     store.update_job_state("rt-run", JobState("features/wiki.feature:6", Status.RUNNING, session_id="sess-1"))
-    mid = store.load_run_state("rt-run")
-    assert mid is not None
-    assert mid.jobs["features/wiki.feature:6"].status == Status.RUNNING
-    assert mid.jobs["features/wiki.feature:6"].session_id == "sess-1"
-    assert mid.jobs["登录场景"].status == Status.PENDING  # 另一个还没动——Map 单元素更新不互相污染
-    assert mid.status == Status.RUNNING  # job 离开 pending 时 run 级已是 running（ADR 0034 机制三），终态待 finalize
+    assert typed(outcome(store.load_run_state, "rt-run")) == typed(_run_state("rt-run", Status.RUNNING, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.RUNNING, session_id="sess-1"),
+        "登录场景": _job_state("登录场景", Status.PENDING)}, started_at="2026-07-01T00:00:00Z"))
 
     # 3) 第一个 job 完成：终态写记下它，另一个还没结束，run 仍 running、没有结束时刻
     assert store.commit_job_states("rt-run", [JobState("features/wiki.feature:6", Status.PASSED, session_id="sess-1")],
                                    ended_at="2026-07-01T00:04:00Z") is CommitOutcome.OPEN
-    s2 = store.load_run_state("rt-run")
-    assert s2 is not None
-    assert s2.jobs["features/wiki.feature:6"].status == Status.PASSED
-    assert (s2.status, s2.ended_at) == (Status.RUNNING, None)
+    assert typed(outcome(store.load_run_state, "rt-run")) == typed(_run_state("rt-run", Status.RUNNING, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PASSED, session_id="sess-1"),
+        "登录场景": _job_state("登录场景", Status.PENDING)}, started_at="2026-07-01T00:00:00Z"))
 
-    # 4) 最后一个 job 完成：这次终态写使 run 成为终态，run 状态按取法写下，同一次写下结束时刻；各 job 态保留
+    # 4) 最后一个 job 完成：这次终态写使 run 成为终态，run 状态按取法写下，同一次写下结束时刻；create_run 填的起点与各 job 态保留
     assert store.commit_job_states("rt-run", [JobState("登录场景", Status.FAILED)],
                                    ended_at="2026-07-01T00:05:00Z") is CommitOutcome.ENDED_RUN
-    final = store.load_run_state("rt-run")
-    assert final is not None
-    assert final.status == Status.FAILED
-    assert final.ended_at == "2026-07-01T00:05:00Z"
-    assert final.started_at == "2026-07-01T00:00:00Z"  # create_run 填的起点保留
-    assert final.jobs["features/wiki.feature:6"] == JobState("features/wiki.feature:6", Status.PASSED, session_id="sess-1")
-    assert final.jobs["登录场景"].status == Status.FAILED
+    assert typed(outcome(store.load_run_state, "rt-run")) == typed(_run_state("rt-run", Status.FAILED, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PASSED, session_id="sess-1"),
+        "登录场景": _job_state("登录场景", Status.FAILED)}, started_at="2026-07-01T00:00:00Z", ended_at="2026-07-01T00:05:00Z"))
 
 
 def test_update_job_state_before_create_raises(tmp_path: Path):
@@ -382,12 +414,12 @@ def test_update_job_state_before_create_raises(tmp_path: Path):
     from gherkai_core.run_status import RUN_ENDINGS
 
     store = LocalRunStore(tmp_path / "runs")
-    with pytest.raises(FileNotFoundError):
-        store.update_job_state("nope", JobState("s", Status.RUNNING))
-    with pytest.raises(FileNotFoundError):
-        store.commit_job_states("nope", [JobState("s", Status.PASSED)], ended_at="t")
-    assert store.end_run("nope", RUN_ENDINGS["deadline"], ended_at="t") is False
-    assert not (tmp_path / "runs" / "nope").exists()
+    assert outcome(store.update_job_state, "nope", JobState("s", Status.RUNNING)) == Raised(
+        FileNotFoundError, "update_job_state：run_state 不存在（须先 create_run）：nope")
+    assert outcome(store.commit_job_states, "nope", [JobState("s", Status.PASSED)], ended_at="t") == Raised(
+        FileNotFoundError, "commit_job_states：run_state 不存在（须先 create_run）：nope")
+    assert typed(outcome(store.end_run, "nope", RUN_ENDINGS["deadline"], ended_at="t")) == typed(False)
+    assert tree(tmp_path) == {".": Dir()}  # 报告落点都没有建出来
 
 
 def test_job_timeout_s_round_trip():
@@ -395,14 +427,18 @@ def test_job_timeout_s_round_trip():
     # 落盘的 null 是定义违约，桌面 job 也一样（ADR 0054 决策十：不再有「不超时」）
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import job_from_dict, job_to_dict
+    from gherkai_core.model import Target
+
     j = _job_def("s", "s", "midscene")
-    jt = Job(scope_id="t", scope_name="t", engine="midscene", scenarios=j.scenarios, timeout_s=90.0)
-    assert job_to_dict(jt)["timeout_s"] == 90.0
-    assert job_from_dict(job_to_dict(jt)).timeout_s == 90.0
+    jt = Job(scope_id="t", scope_name="t", engine="midscene", scenarios=j.scenarios, assertion_votes=1, timeout_s=90.0,
+             target=Target(device="desktop", ui_kind="web", app=None), device_request=None)
     d = job_to_dict(jt)
+    assert typed(d) == typed({"scope_id": "t", "scope_name": "t", "engine": "midscene", "scenarios": _S_SCENARIOS_RECORD,
+                              "assertion_votes": 1, "timeout_s": 90.0, "target": {"device": "desktop", "ui_kind": "web"},
+                              "device_request": None})
+    assert typed(outcome(job_from_dict, d)) == typed(jt)
     d["timeout_s"] = None
-    with pytest.raises(DefinitionContractError, match="墙钟预算须为有限正数"):
-        job_from_dict(d)
+    assert outcome(job_from_dict, d) == Raised(DefinitionContractError, "job 't' 的墙钟预算须为有限正数（现为 None）")
 
 
 def test_job_target_and_device_request_round_trip_and_fixed_keys():
@@ -413,34 +449,52 @@ def test_job_target_and_device_request_round_trip_and_fixed_keys():
 
     j = _job_def("s", "s", "midscene")
     d = job_to_dict(j)
-    assert d["target"] == {"device": "desktop", "ui_kind": "web"} and d["device_request"] is None
-    assert job_from_dict(d).target == Target() and job_from_dict(d).device_request is None
-    dr = DeviceFarmRequest(project_arn="arn:p", os_version="15", billing_method="METERED")
-    aw = Job(scope_id="aw", scope_name="aw", engine="midscene", scenarios=j.scenarios, timeout_s=1500.0,
-             target=Target(device="android", ui_kind="web"), device_request=dr)
-    assert job_from_dict(job_to_dict(aw)) == aw
-    assert set(job_to_dict(aw)["device_request"]) == {"provider", "billing_method", "project_arn", "acquire_timeout_s", "os_version"}
-    ia = Job(scope_id="ia", scope_name="ia", engine="midscene", scenarios=j.scenarios, timeout_s=900.0,
-             target=Target(device="ios", ui_kind="app", app=AppRef(alias="shop", app_id="com.example.Shop", bucket="b", key="k", sha256="h")),
-             device_request=DeviceFarmRequest(project_arn="arn:p", device_arn="arn:d", billing_method="UNMETERED"))
-    assert job_from_dict(job_to_dict(ia)) == ia
+    assert typed(d) == typed({"scope_id": "s", "scope_name": "s", "engine": "midscene", "scenarios": _S_SCENARIOS_RECORD,
+                              "assertion_votes": 3, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"},
+                              "device_request": None})
+    assert typed(outcome(job_from_dict, d)) == typed(Job(
+        scope_id="s", scope_name="s", engine="midscene", scenarios=j.scenarios, assertion_votes=3, timeout_s=300.0,
+        target=Target(device="desktop", ui_kind="web", app=None), device_request=None))
+    dr = DeviceFarmRequest(project_arn="arn:p", device_arn=None, os_version="15", billing_method="METERED", acquire_timeout_s=600.0,
+                           provider="aws-device-farm")
+    aw = Job(scope_id="aw", scope_name="aw", engine="midscene", scenarios=j.scenarios, assertion_votes=1, timeout_s=1500.0,
+             target=Target(device="android", ui_kind="web", app=None), device_request=dr)
+    assert typed(job_to_dict(aw)) == typed({
+        "scope_id": "aw", "scope_name": "aw", "engine": "midscene", "scenarios": _S_SCENARIOS_RECORD, "assertion_votes": 1,
+        "timeout_s": 1500.0, "target": {"device": "android", "ui_kind": "web"},
+        "device_request": {"provider": "aws-device-farm", "billing_method": "METERED", "project_arn": "arn:p",
+                           "acquire_timeout_s": 600.0, "os_version": "15"}})
+    assert typed(outcome(job_from_dict, job_to_dict(aw))) == typed(aw)
+    ia = Job(scope_id="ia", scope_name="ia", engine="midscene", scenarios=j.scenarios, assertion_votes=1, timeout_s=900.0,
+             target=Target(device="ios", ui_kind="app",
+                           app=AppRef(alias="shop", app_id="com.example.Shop", bucket="b", key="k", sha256="h")),
+             device_request=DeviceFarmRequest(project_arn="arn:p", device_arn="arn:d", os_version=None, billing_method="UNMETERED",
+                                              acquire_timeout_s=600.0, provider="aws-device-farm"))
+    assert typed(outcome(job_from_dict, job_to_dict(ia))) == typed(ia)
     plan_form = Job(scope_id="p", scope_name="p", engine="midscene", scenarios=j.scenarios, timeout_s=900.0,
                     target=Target(device="ios", ui_kind="app", app=AppRef(alias="shop", app_id="com.example.Shop")))
-    assert job_to_dict(plan_form)["target"]["app"] == {"alias": "shop", "app_id": "com.example.Shop"}  # 位置三项省略
+    assert typed(job_to_dict(plan_form)) == typed({  # 应用条目的位置三项省略
+        "scope_id": "p", "scope_name": "p", "engine": "midscene", "scenarios": _S_SCENARIOS_RECORD, "assertion_votes": 1,
+        "timeout_s": 900.0, "target": {"device": "ios", "ui_kind": "app", "app": {"alias": "shop", "app_id": "com.example.Shop"}},
+        "device_request": None})
 
 
-@pytest.mark.parametrize("patch, match", [
-    (lambda d: d.update(device_request=None), "非桌面目标当且仅当带设备请求"),
-    (lambda d: d.pop("device_request"), "缺键 device_request"),   # 键集固定：缺键是定义违约、不是「无设备请求」
-    (lambda d: d["device_request"].update(device_arn="arn:d"), "恰给一个"),
-    (lambda d: d["device_request"].pop("os_version"), "恰给一个"),
-    (lambda d: d["device_request"].update(project_arn=""), "缺 project_arn"),
-    (lambda d: d["device_request"].update(acquire_timeout_s=0), "有限正数"),
-    (lambda d: d["target"].update(ui_kind="app"), "必须带应用条目"),
-    (lambda d: d.update(timeout_s=None), "墙钟预算须为有限正数"),
-    (lambda d: d.pop("timeout_s"), "缺键 timeout_s"),
+@pytest.mark.parametrize("patch, message", [
+    (lambda d: d.update(device_request=None), "job 'aw'：非桌面目标当且仅当带设备请求（现为目标 android/web、设备请求无）"),
+    # 键集固定：缺键是定义违约、不是「无设备请求」
+    (lambda d: d.pop("device_request"), "definition 里的 job 缺键 device_request（必有键恒写，不适用的值写 null）；已有键 "
+                                        "['assertion_votes', 'engine', 'scenarios', 'scope_id', 'scope_name', 'target', 'timeout_s']"),
+    (lambda d: d["device_request"].update(device_arn="arn:d"),
+     "job 'aw' 的设备请求须在 device_arn 与 os_version 之间恰给一个（现两个都给）"),
+    (lambda d: d["device_request"].pop("os_version"), "job 'aw' 的设备请求须在 device_arn 与 os_version 之间恰给一个（现两个都缺）"),
+    (lambda d: d["device_request"].update(project_arn=""), "job 'aw' 的设备请求缺 project_arn"),
+    (lambda d: d["device_request"].update(acquire_timeout_s=0), "job 'aw' 的设备请求 acquire_timeout_s 须为有限正数（现为 0）"),
+    (lambda d: d["target"].update(ui_kind="app"), "job 'aw'：界面类型为应用时必须带应用条目，为网页时不得带（现为 app、应用条目无）"),
+    (lambda d: d.update(timeout_s=None), "job 'aw' 的墙钟预算须为有限正数（现为 None）"),
+    (lambda d: d.pop("timeout_s"), "definition 里的 job 缺键 timeout_s（必有键恒写，不适用的值写 null）；已有键 "
+                                   "['assertion_votes', 'device_request', 'engine', 'scenarios', 'scope_id', 'scope_name', 'target']"),
 ])
-def test_job_from_dict_rejects_malformed_device_definitions(patch, match):
+def test_job_from_dict_rejects_malformed_device_definitions(patch, message):
     """推进器读 definition 时的结构校验（ADR 0048 决策 3）：非桌面却缺设备请求、ARN 与版本同给或同缺、project_arn 为空、
     预算非有限正数、应用目标缺应用条目、没有墙钟预算，都拒绝。"""
     from gherkai_core.errors import DefinitionContractError
@@ -452,8 +506,7 @@ def test_job_from_dict_rejects_malformed_device_definitions(patch, match):
              target=Target(device="android", ui_kind="web"), device_request=DeviceFarmRequest(project_arn="arn:p", os_version="15", billing_method="METERED"))
     d = job_to_dict(aw)
     patch(d)
-    with pytest.raises(DefinitionContractError, match=match):
-        job_from_dict(d)
+    assert outcome(job_from_dict, d) == Raised(DefinitionContractError, message)
 
 
 def _ios_app_job(scenarios, **over):
@@ -477,41 +530,43 @@ def test_validate_definition_rejects_each_incomplete_app_field(field, bad):
 
     j = _job_def("s", "s", "midscene")
     good = _ios_app_job(j.scenarios)
-    validate_job_definition(good)  # 完整形态通过
+    assert typed(outcome(validate_job_definition, good)) == typed(None)  # 完整形态通过
     app = dataclasses.replace(good.target.app, **{field: bad})
     bad_job = dataclasses.replace(good, target=dataclasses.replace(good.target, app=app))
-    with pytest.raises(DefinitionContractError, match=f"应用条目缺 {field}"):
-        validate_job_definition(bad_job)
+    assert outcome(validate_job_definition, bad_job) == Raised(DefinitionContractError,
+                                                              f"job 'ia' 的应用条目缺 {field}{_APP_ENTRY_RULE}")
 
 
-@pytest.mark.parametrize("over, match", [
-    (dict(device_request=None), "非桌面目标当且仅当带设备请求"),
-    (dict(timeout_s=None), "墙钟预算须为有限正数"),
-    (dict(timeout_s=0), "墙钟预算须为有限正数"),
-    (dict(timeout_s=float("inf")), "有限正数"),
-    (dict(timeout_s=10 ** 400), "有限正数"),  # 超出 float 范围的整数：不是 OverflowError 漏出去
+@pytest.mark.parametrize("over, message", [
+    (dict(device_request=None), "job 'ia'：非桌面目标当且仅当带设备请求（现为目标 ios/app:shop、设备请求无）"),
+    (dict(timeout_s=None), "job 'ia' 的墙钟预算须为有限正数（现为 None）"),
+    (dict(timeout_s=0), "job 'ia' 的墙钟预算须为有限正数（现为 0）"),
+    (dict(timeout_s=float("inf")), "job 'ia' 的墙钟预算须为有限正数（现为 inf）"),
+    # 超出 float 范围的整数：不是 OverflowError 漏出去
+    (dict(timeout_s=10 ** 400), f"job 'ia' 的墙钟预算须为有限正数（现为 {10 ** 400}）"),
 ])
-def test_validate_definition_rejects_device_job_variants(over, match):
+def test_validate_definition_rejects_device_job_variants(over, message):
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.target import validate_job_definition
 
     j = _job_def("s", "s", "midscene")
-    with pytest.raises(DefinitionContractError, match=match):
-        validate_job_definition(_ios_app_job(j.scenarios, **over))
+    assert outcome(validate_job_definition, _ios_app_job(j.scenarios, **over)) == Raised(DefinitionContractError, message)
 
 
-@pytest.mark.parametrize("patch, match", [
-    (dict(device_arn=123), "device_arn 须为非空文本或不设"),  # 错类型不当作「未提供」
-    (dict(device_arn=[]), "device_arn 须为非空文本或不设"),
-    (dict(device_arn=None, os_version=None), "恰给一个"),
-    (dict(os_version="15"), "恰给一个"),  # 与已有的 device_arn 两个都给
-    (dict(project_arn=None), "缺 project_arn"),
-    (dict(billing_method=None), "缺 billing_method"),
-    (dict(acquire_timeout_s=10 ** 400), "有限正数"),
-    (dict(acquire_timeout_s=True), "有限正数"),
-    (dict(provider="other"), "服务商未知"),
+@pytest.mark.parametrize("patch, message", [
+    # 错类型不当作「未提供」
+    (dict(device_arn=123), "job 'ia' 的设备请求 device_arn 须为非空文本或不设（现为 123）"),
+    (dict(device_arn=[]), "job 'ia' 的设备请求 device_arn 须为非空文本或不设（现为 []）"),
+    (dict(device_arn=None, os_version=None), "job 'ia' 的设备请求须在 device_arn 与 os_version 之间恰给一个（现两个都缺）"),
+    # 与已有的 device_arn 两个都给
+    (dict(os_version="15"), "job 'ia' 的设备请求须在 device_arn 与 os_version 之间恰给一个（现两个都给）"),
+    (dict(project_arn=None), "job 'ia' 的设备请求缺 project_arn"),
+    (dict(billing_method=None), "job 'ia' 的设备请求缺 billing_method"),
+    (dict(acquire_timeout_s=10 ** 400), f"job 'ia' 的设备请求 acquire_timeout_s 须为有限正数（现为 {10 ** 400}）"),
+    (dict(acquire_timeout_s=True), "job 'ia' 的设备请求 acquire_timeout_s 须为有限正数（现为 True）"),
+    (dict(provider="other"), "job 'ia' 的设备请求服务商未知：'other'"),
 ])
-def test_validate_definition_rejects_device_request_variants(patch, match):
+def test_validate_definition_rejects_device_request_variants(patch, message):
     import dataclasses
 
     from gherkai_core.errors import DefinitionContractError
@@ -520,8 +575,7 @@ def test_validate_definition_rejects_device_request_variants(patch, match):
     j = _job_def("s", "s", "midscene")
     good = _ios_app_job(j.scenarios)
     bad = dataclasses.replace(good, device_request=dataclasses.replace(good.device_request, **patch))
-    with pytest.raises(DefinitionContractError, match=match):
-        validate_job_definition(bad)
+    assert outcome(validate_job_definition, bad) == Raised(DefinitionContractError, message)
 
 
 def test_validate_definition_rejects_desktop_with_device_request_or_app_and_web_with_app():
@@ -535,33 +589,46 @@ def test_validate_definition_rejects_desktop_with_device_request_or_app_and_web_
     j = _job_def("s", "s", "midscene")
     app = AppRef(alias="a", app_id="b", bucket="c", key="d", sha256="e")
     cases = [
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED"), timeout_s=300.0), "非桌面目标当且仅当带设备请求"),
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, target=Target(device="desktop", ui_kind="app", app=app), timeout_s=300.0), "不是合法组合"),
+        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED"), timeout_s=300.0),
+         "job 'd'：非桌面目标当且仅当带设备请求（现为目标 desktop/web、设备请求有）"),
+        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, target=Target(device="desktop", ui_kind="app", app=app), timeout_s=300.0),
+         "job 'd' 的测试目标 'desktop'/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
         (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, timeout_s=900.0, target=Target(device="android", ui_kind="web", app=app),
-             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")), "为网页时不得带"),
+             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")),
+         "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 web、应用条目有）"),
         (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, timeout_s=900.0, target=Target(device="android", ui_kind="app", app=None),
-             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")), "必须带应用条目"),
-        (dataclasses.replace(_ios_app_job(j.scenarios), target=Target(device=[], ui_kind="web")), "不是合法组合"),  # 错类型不抛 TypeError
+             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")),
+         "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 app、应用条目无）"),
+        # 错类型不抛 TypeError
+        (dataclasses.replace(_ios_app_job(j.scenarios), target=Target(device=[], ui_kind="web")),
+         "job 'ia' 的测试目标 []/'web' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
     ]
-    for job, match in cases:
-        with pytest.raises(DefinitionContractError, match=match):
-            validate_job_definition(job)
+    assert [outcome(validate_job_definition, job) for job, _message in cases] == [
+        Raised(DefinitionContractError, message) for _job, message in cases]
 
 
-@pytest.mark.parametrize("mutate, match", [
-    (lambda d: d.update(target="android/web"), "形态不对"),                      # target 不是对象
-    (lambda d: d["target"].pop("device"), "不是合法组合"),                        # 缺 device
-    (lambda d: d["target"].pop("ui_kind"), "不是合法组合"),
-    (lambda d: d["target"].update(app="shop"), "形态不对"),                       # app 不是对象
-    (lambda d: d["target"]["app"].pop("alias"), "应用条目缺 alias"),
-    (lambda d: d["target"]["app"].pop("app_id"), "应用条目缺 app_id"),
-    (lambda d: d.update(device_request="x"), "形态不对"),
-    (lambda d: d["device_request"].pop("project_arn"), "缺 project_arn"),
-    (lambda d: d["device_request"].pop("billing_method"), "缺 billing_method"),   # 读端不补缺省值
-    (lambda d: d["device_request"].pop("acquire_timeout_s"), "有限正数"),
-    (lambda d: d["device_request"].pop("provider"), "服务商未知"),
+@pytest.mark.parametrize("mutate, message", [
+    # target 不是对象
+    (lambda d: d.update(target="android/web"),
+     "definition 里的 target 形态不对（TypeError：target 须为对象（桌面网页也写 desktop/web））：'android/web'"),
+    # 缺 device
+    (lambda d: d["target"].pop("device"), "job 'ia' 的测试目标 None/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
+    (lambda d: d["target"].pop("ui_kind"), "job 'ia' 的测试目标 'ios'/None 不是合法组合（桌面只有网页；设备可为网页或应用）"),
+    # app 不是对象；括号里是解释器对这次取属性失败的原话
+    (lambda d: d["target"].update(app="shop"),
+     "definition 里的 target 形态不对（AttributeError：'str' object has no attribute 'get'）："
+     "{'device': 'ios', 'ui_kind': 'app', 'app': 'shop'}"),
+    (lambda d: d["target"]["app"].pop("alias"), f"job 'ia' 的应用条目缺 alias{_APP_ENTRY_RULE}"),
+    (lambda d: d["target"]["app"].pop("app_id"), f"job 'ia' 的应用条目缺 app_id{_APP_ENTRY_RULE}"),
+    (lambda d: d.update(device_request="x"),
+     "definition 里的 device_request 形态不对（AttributeError：'str' object has no attribute 'get'）：'x'"),
+    (lambda d: d["device_request"].pop("project_arn"), "job 'ia' 的设备请求缺 project_arn"),
+    # 读端不补缺省值
+    (lambda d: d["device_request"].pop("billing_method"), "job 'ia' 的设备请求缺 billing_method"),
+    (lambda d: d["device_request"].pop("acquire_timeout_s"), "job 'ia' 的设备请求 acquire_timeout_s 须为有限正数（现为 None）"),
+    (lambda d: d["device_request"].pop("provider"), "job 'ia' 的设备请求服务商未知：None"),
 ])
-def test_job_from_dict_maps_missing_keys_and_wrong_shapes_to_definition_error(mutate, match):
+def test_job_from_dict_maps_missing_keys_and_wrong_shapes_to_definition_error(mutate, message):
     """读时校验（ADR 0048 决策 3）：键缺失与形态不对也归 DefinitionContractError（不漏 KeyError / TypeError），读端不替缺键补缺省值。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import job_from_dict, job_to_dict
@@ -569,8 +636,7 @@ def test_job_from_dict_maps_missing_keys_and_wrong_shapes_to_definition_error(mu
     j = _job_def("s", "s", "midscene")
     d = job_to_dict(_ios_app_job(j.scenarios))
     mutate(d)
-    with pytest.raises(DefinitionContractError, match=match):
-        job_from_dict(d)
+    assert outcome(job_from_dict, d) == Raised(DefinitionContractError, message)
 
 
 def test_job_to_dict_keeps_target_for_illegal_desktop_app_so_read_side_can_reject():
@@ -583,9 +649,13 @@ def test_job_to_dict_keeps_target_for_illegal_desktop_app_so_read_side_can_rejec
     bad = Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios,
               target=Target(device="desktop", ui_kind="app", app=AppRef(alias="a", app_id="b", bucket="c", key="d", sha256="e")), timeout_s=300.0)
     d = job_to_dict(bad)
-    assert "target" in d
-    with pytest.raises(DefinitionContractError, match="不是合法组合"):
-        job_from_dict(d)
+    assert typed(d) == typed({
+        "scope_id": "d", "scope_name": "d", "engine": "midscene", "scenarios": _S_SCENARIOS_RECORD, "assertion_votes": 1,
+        "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "app",
+                                       "app": {"alias": "a", "app_id": "b", "bucket": "c", "key": "d", "sha256": "e"}},
+        "device_request": None})
+    assert outcome(job_from_dict, d) == Raised(
+        DefinitionContractError, "job 'd' 的测试目标 'desktop'/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）")
 
 
 def test_job_from_dict_rejects_incomplete_app_entry_and_desktop_with_app():
@@ -595,16 +665,17 @@ def test_job_from_dict_rejects_incomplete_app_entry_and_desktop_with_app():
 
     j = _job_def("s", "s", "midscene")
     dr = DeviceFarmRequest(project_arn="arn:p", device_arn="arn:d", billing_method="METERED")
-    for app in (AppRef(alias="shop", app_id="x"), AppRef(alias="shop", app_id="x", bucket="b", key="k", sha256=""),
-                AppRef(alias="", app_id="x", bucket="b", key="k", sha256="h")):
+    for app, missing in ((AppRef(alias="shop", app_id="x"), "bucket"),
+                         (AppRef(alias="shop", app_id="x", bucket="b", key="k", sha256=""), "sha256"),
+                         (AppRef(alias="", app_id="x", bucket="b", key="k", sha256="h"), "alias")):
         bad = Job(scope_id="ia", scope_name="ia", engine="midscene", scenarios=j.scenarios, timeout_s=900.0,
                   target=Target(device="ios", ui_kind="app", app=app), device_request=dr)
-        with pytest.raises(DefinitionContractError, match="应用条目"):
-            job_from_dict(job_to_dict(bad))
+        assert outcome(job_from_dict, job_to_dict(bad)) == Raised(DefinitionContractError,
+                                                                  f"job 'ia' 的应用条目缺 {missing}{_APP_ENTRY_RULE}")
     d = job_to_dict(j)
     d["target"] = {"device": "desktop", "ui_kind": "app", "app": {"alias": "a", "app_id": "b", "bucket": "c", "key": "d", "sha256": "e"}}
-    with pytest.raises(DefinitionContractError, match="不是合法组合"):
-        job_from_dict(d)
+    assert outcome(job_from_dict, d) == Raised(
+        DefinitionContractError, "job 's' 的测试目标 'desktop'/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）")
 
 
 def test_run_meta_extra_http_headers_round_trip():
@@ -613,33 +684,28 @@ def test_run_meta_extra_http_headers_round_trip():
 
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     meta = _sample_run("h-run").run_meta
-    assert run_meta_to_dict(meta)["extra_http_headers"] is None  # 默认 None → null（键集固定，ADR 0037 决策 7）
-    assert run_meta_from_dict(run_meta_to_dict(meta)).extra_http_headers is None
+    assert typed(run_meta_to_dict(meta)) == typed(_sample_meta_record("h-run"))  # 默认 None → null（键集固定，ADR 0037 决策 7）
+    assert typed(outcome(run_meta_from_dict, run_meta_to_dict(meta))) == typed(meta)
     # 空 tuple 与 None 语义合一（都是「不注入额外头」）：同样写 null、读回 None，不落 {} 也不变形出 ()
     empty = dataclasses.replace(meta, extra_http_headers=())
-    assert run_meta_to_dict(empty)["extra_http_headers"] is None
-    assert run_meta_from_dict(run_meta_to_dict(empty)).extra_http_headers is None
+    assert typed(run_meta_to_dict(empty)) == typed(_sample_meta_record("h-run"))
+    assert typed(outcome(run_meta_from_dict, run_meta_to_dict(empty))) == typed(meta)
     meta2 = dataclasses.replace(meta, extra_http_headers=(("ngrok-skip-browser-warning", "1"),))
-    got = run_meta_from_dict(run_meta_to_dict(meta2))
-    assert got.extra_http_headers == (("ngrok-skip-browser-warning", "1"),)
+    assert typed(run_meta_to_dict(meta2)) == typed(_sample_meta_record("h-run", extra_http_headers={"ngrok-skip-browser-warning": "1"}))
+    assert typed(outcome(run_meta_from_dict, run_meta_to_dict(meta2))) == typed(meta2)
 
 
 def test_run_meta_max_concurrency_round_trip():
     # RunMeta.max_concurrency（ADR 0034 机制四）：带值往返不丢；None 写 null（键集固定，ADR 0037 决策 7），表示提交侧没有给，推进器按各自口径回落
+    # 0 也必须落键（判真会把它当 None 省掉）：`is not None` 判，于是 0 忠实往返、不被悄悄变形成 None（语义校验归组合根，序列化层不改值）
     import dataclasses
 
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     meta = _sample_run("mc-run").run_meta
-    assert run_meta_to_dict(meta)["max_concurrency"] is None  # 默认 None → null
-    assert run_meta_from_dict(run_meta_to_dict(meta)).max_concurrency is None
-    meta3 = dataclasses.replace(meta, max_concurrency=3)
-    assert run_meta_to_dict(meta3)["max_concurrency"] == 3
-    assert run_meta_from_dict(run_meta_to_dict(meta3)).max_concurrency == 3
-    # 1 也必须落键（判真会把它当 None 省掉是另一码事，但 0 才是判真的真陷阱）：
-    # `is not None` 判，于是 0 忠实往返、不被悄悄变形成 None（语义校验归组合根，序列化层不改值）
-    zero = dataclasses.replace(meta, max_concurrency=0)
-    assert run_meta_to_dict(zero)["max_concurrency"] == 0
-    assert run_meta_from_dict(run_meta_to_dict(zero)).max_concurrency == 0
+    for value in (None, 3, 0):
+        given = dataclasses.replace(meta, max_concurrency=value)
+        assert typed(run_meta_to_dict(given)) == typed(_sample_meta_record("mc-run", max_concurrency=value)), value
+        assert typed(outcome(run_meta_from_dict, run_meta_to_dict(given))) == typed(given), value
 
 
 def test_run_meta_steps_dir_round_trip():
@@ -647,20 +713,16 @@ def test_run_meta_steps_dir_round_trip():
 
     载体在 definition 的理由：起 worker 的两个 local 宿主（同步 run / 后台推进进程）
     CWD 各不相同，只有随 definition 走才对两者一致（core 只搬运、不消费语义）。
+    `is not None` 判（同 max_concurrency）：空串这类无意义值也忠实往返、不在序列化层悄悄变形成「缺失」。
     """
     import dataclasses
 
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     meta = _sample_run("sd-run").run_meta
-    assert run_meta_to_dict(meta)["steps_dir"] is None  # 默认 None → null
-    assert run_meta_from_dict(run_meta_to_dict(meta)).steps_dir is None
-    meta2 = dataclasses.replace(meta, steps_dir="/abs/project/steps")
-    assert run_meta_to_dict(meta2)["steps_dir"] == "/abs/project/steps"
-    assert run_meta_from_dict(run_meta_to_dict(meta2)).steps_dir == "/abs/project/steps"
-    # `is not None` 判（同 max_concurrency）：空串这类无意义值也忠实往返、不在序列化层悄悄变形成「缺失」
-    blank = dataclasses.replace(meta, steps_dir="")
-    assert run_meta_to_dict(blank)["steps_dir"] == ""
-    assert run_meta_from_dict(run_meta_to_dict(blank)).steps_dir == ""
+    for value in (None, "/abs/project/steps", ""):
+        given = dataclasses.replace(meta, steps_dir=value)
+        assert typed(run_meta_to_dict(given)) == typed(_sample_meta_record("sd-run", steps_dir=value)), value
+        assert typed(outcome(run_meta_from_dict, run_meta_to_dict(given))) == typed(given), value
 
 
 def test_run_meta_worker_fields_round_trip():
@@ -669,33 +731,20 @@ def test_run_meta_worker_fields_round_trip():
     载体在 definition 的理由与 max_concurrency 同源（ADR 0034 机制四「`max_concurrency` 随 definition 走 + 推进器侧 cap」段，
     另见 ADR 0038「运行时与 preflight」节「选择进 definition」条）：起 task 的宿主（两个推进器 Lambda：kicker / reconciler）
     与提交进程分离，只有随 META 持久化才到得了推进器；且「用的是哪套确定性 step 集」影响判定可复现性、本就属 run 定义。
+    两者各自独立（序列化层不替语义层做「有 A 必有 B」的把关）；`is not None` 判（同 steps_dir）：空 dict 也忠实往返、不被悄悄变形成
+    「缺失」。
     """
     import dataclasses
 
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     meta = _sample_run("wk-run").run_meta
-    d0 = run_meta_to_dict(meta)
-    assert d0["worker_variant"] is None and d0["worker_task_defs"] is None  # 默认 None → 双双 null
-    got0 = run_meta_from_dict(d0)
-    assert got0.worker_variant is None and got0.worker_task_defs is None
-
     arns = {"novaact": "arn:aws:ecs:us-east-1:1:task-definition/gherkai-novaact-worker:7",
             "midscene": "arn:aws:ecs:us-east-1:1:task-definition/gherkai-midscene-worker:3"}
-    meta2 = dataclasses.replace(meta, worker_variant="login", worker_task_defs=arns)
-    d2 = run_meta_to_dict(meta2)
-    assert d2["worker_variant"] == "login" and d2["worker_task_defs"] == arns
-    got2 = run_meta_from_dict(d2)
-    assert got2.worker_variant == "login" and got2.worker_task_defs == arns
-    assert got2 == meta2  # 逐字段恒等（往返忠实）
-
-    # 各自独立（序列化层不替语义层做「有 A 必有 B」的把关）
-    only_variant = dataclasses.replace(meta, worker_variant="base")
-    assert run_meta_to_dict(only_variant)["worker_variant"] == "base"
-    assert run_meta_to_dict(only_variant)["worker_task_defs"] is None
-    # `is not None` 判（同 steps_dir）：空 dict 也忠实往返、不被悄悄变形成「缺失」
-    empty = dataclasses.replace(meta, worker_task_defs={})
-    assert run_meta_to_dict(empty)["worker_task_defs"] == {}
-    assert run_meta_from_dict(run_meta_to_dict(empty)).worker_task_defs == {}
+    for variant, task_defs in ((None, None), ("login", arns), ("base", None), (None, {})):
+        given = dataclasses.replace(meta, worker_variant=variant, worker_task_defs=task_defs)
+        assert typed(run_meta_to_dict(given)) == typed(_sample_meta_record(
+            "wk-run", worker_variant=variant, worker_task_defs=None if task_defs is None else dict(task_defs))), variant
+        assert typed(outcome(run_meta_from_dict, run_meta_to_dict(given))) == typed(given), variant  # 逐字段恒等（往返忠实）
 
 
 def test_run_meta_extra_http_headers_multiple_normalize_at_write_side():
@@ -711,15 +760,19 @@ def test_run_meta_extra_http_headers_multiple_normalize_at_write_side():
     hdrs = (("x-tunnel", "b"), ("ngrok-skip-browser-warning", "1"))  # 非字典序（x- 在前）
     meta2 = dataclasses.replace(meta, extra_http_headers=hdrs)
     d = run_meta_to_dict(meta2)
-    assert list(d["extra_http_headers"]) == ["ngrok-skip-browser-warning", "x-tunnel"]  # 写端规范化
-    got = run_meta_from_dict(d)
-    assert dict(got.extra_http_headers) == dict(hdrs)  # 键值不丢
-    assert got.extra_http_headers == (("ngrok-skip-browser-warning", "1"), ("x-tunnel", "b"))  # 读端保落盘序
+    # 写端规范化：比较 dict 不看键的先后，键序另比
+    assert typed(d) == typed(_sample_meta_record("h2-run", extra_http_headers={"ngrok-skip-browser-warning": "1", "x-tunnel": "b"}))
+    assert list(d["extra_http_headers"].items()) == [("ngrok-skip-browser-warning", "1"), ("x-tunnel", "b")]
+    # 读端保落盘序，键值不丢
+    normalized = dataclasses.replace(meta, extra_http_headers=(("ngrok-skip-browser-warning", "1"), ("x-tunnel", "b")))
+    got = outcome(run_meta_from_dict, d)
+    assert typed(got) == typed(normalized)
     # 规范形上往返逐字恒等（写端规范化，故幂等）
-    assert run_meta_from_dict(run_meta_to_dict(got)).extra_http_headers == got.extra_http_headers
+    assert typed(outcome(run_meta_from_dict, run_meta_to_dict(got))) == typed(normalized)
     # 读端忠实还原落盘键序（手改落盘、键序非字典序）——若读端也 sorted，这条即挂
     unsorted = {**run_meta_to_dict(meta), "extra_http_headers": {"x-tunnel": "b", "ngrok-skip-browser-warning": "1"}}
-    assert run_meta_from_dict(unsorted).extra_http_headers == (("x-tunnel", "b"), ("ngrok-skip-browser-warning", "1"))
+    assert typed(outcome(run_meta_from_dict, unsorted)) == typed(dataclasses.replace(
+        meta, extra_http_headers=(("x-tunnel", "b"), ("ngrok-skip-browser-warning", "1"))))
 
 
 # ---- definition 的 run 记录格式版本与必有键（ADR 0037 决策 7）----
@@ -730,33 +783,37 @@ def test_definition_schema_version_is_written_and_read_end_accepts_only_its_own(
     from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION, run_meta_from_dict, run_meta_to_dict
 
-    d = run_meta_to_dict(_sample_run("v").run_meta)
-    assert d["schema_version"] == RUN_RECORD_FORMAT_VERSION == 2 and d["cli_version"] is None
-    assert run_meta_from_dict(d).run_id == "v"
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
-        run_meta_from_dict({k: v for k, v in d.items() if k != "schema_version"})
-    assert (ei.value.found, ei.value.supported, ei.value.cli_version) == (0, 2, None)
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
-        run_meta_from_dict({**d, "schema_version": 3, "cli_version": "9.9.0"})
-    assert ei.value.found == 3 and ei.value.cli_version == "9.9.0"
+    def refused(record):
+        """读 record 的结果，与它抛出的不认的版本带着的三个字段（读出的号、本读端的号、写出版本）。"""
+        got = outcome(run_meta_from_dict, record)
+        return got, typed((got.error.found, got.error.supported, got.error.cli_version))
+
+    assert RUN_RECORD_FORMAT_VERSION == 2
+    meta = _sample_run("v").run_meta
+    d = run_meta_to_dict(meta)
+    assert typed(d) == typed(_sample_meta_record("v"))
+    assert typed(outcome(run_meta_from_dict, d)) == typed(meta)
+    assert refused({k: v for k, v in d.items() if k != "schema_version"}) == (
+        Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 0，本读端读写的是 2"), typed((0, 2, None)))
     # 异常的文字只进日志，同样只陈述两边的记录格式版本：不分哪一边更新、不给出路（ADR 0037 决策 7 总则 4）；写出版本由说明按字段拼出
-    assert str(ei.value) == "提交记录的 run 记录格式版本是 3，本读端读写的是 2"
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
-        run_meta_from_dict({**d, "schema_version": 3, "cli_version": 17})
-    assert ei.value.cli_version == 17  # 写出版本原样带出、不核类型：说明里怎样写由拼句的一处定
+    assert refused({**d, "schema_version": 3, "cli_version": "9.9.0"}) == (
+        Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2"), typed((3, 2, "9.9.0")))
+    # 写出版本原样带出、不核类型：说明里怎样写由拼句的一处定
+    assert refused({**d, "schema_version": 3, "cli_version": 17}) == (
+        Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2"), typed((3, 2, 17)))
     # 1 不是本格式，同样拒读：读端只认本格式的 run 记录格式版本、不分方向（ADR 0037 决策 7 总则 1）
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
-        run_meta_from_dict({**d, "schema_version": 1})
-    assert (ei.value.found, ei.value.supported) == (1, 2)
-    with pytest.raises(UnsupportedDefinitionSchema) as ei:
-        run_meta_from_dict({**d, "schema_version": 0})  # 显式的 0 与缺键同样是不认的版本，不是定义违约
-    assert ei.value.found == 0
+    assert refused({**d, "schema_version": 1}) == (
+        Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 1，本读端读写的是 2"), typed((1, 2, None)))
+    # 显式的 0 与缺键同样是不认的版本，不是定义违约
+    assert refused({**d, "schema_version": 0}) == (
+        Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 0，本读端读写的是 2"), typed((0, 2, None)))
     # 与本格式的号数值相等的 "2" 与 2.0（Python 里 2.0 == 2）也是定义违约：先核类型、再比版本，比相等在前就会把它当作本格式读出
     for bad in (str(RUN_RECORD_FORMAT_VERSION), float(RUN_RECORD_FORMAT_VERSION), "1", 1.0, True, None):
-        with pytest.raises(DefinitionContractError, match="schema_version 须为整数"):
-            run_meta_from_dict({**d, "schema_version": bad})
-    with pytest.raises(UnsupportedDefinitionSchema):
-        run_meta_from_dict({"schema_version": 3})  # 版本不符先于缺键
+        assert outcome(run_meta_from_dict, {**d, "schema_version": bad}) == Raised(
+            DefinitionContractError, f"definition 的 schema_version 须为整数，现为 {bad!r}")
+    # 版本不符先于缺键
+    assert outcome(run_meta_from_dict, {"schema_version": 3}) == Raised(
+        UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2")
 
 
 @pytest.mark.parametrize("key", ["cli_version", "run_id", "created_at", "deadline_at", "jobs",
@@ -770,10 +827,16 @@ def test_definition_run_level_keys_are_all_required(key):
 
     d = run_meta_to_dict(_sample_run("k").run_meta)
     d.pop(key)
-    with pytest.raises(DefinitionContractError) as ei:
-        run_meta_from_dict(d)
-    # 异常的文字只进日志：说清缺了哪个键与必有键的规则
-    assert str(ei.value).startswith(f"definition 里的 run_meta 缺键 {key}（必有键恒写，不适用的值写 null）；已有键 ")
+    # 异常的文字只进日志：说清缺了哪个键与必有键的规则，列出已有的键
+    assert outcome(run_meta_from_dict, d) == Raised(
+        DefinitionContractError,
+        f"definition 里的 run_meta 缺键 {key}（必有键恒写，不适用的值写 null）；已有键 {[k for k in _RUN_META_KEYS if k != key]}")
+
+
+# run_meta_to_dict 写出的 run 级各键与 job 条目的各键，按名字排序
+_RUN_META_KEYS = ["cli_version", "created_at", "deadline_at", "extra_http_headers", "jobs", "max_concurrency", "run_id",
+                  "schema_version", "session_warmup_url", "steps_dir", "worker_protocol_version", "worker_task_defs", "worker_variant"]
+_JOB_KEYS = ["assertion_votes", "device_request", "engine", "scenarios", "scope_id", "scope_name", "target", "timeout_s"]
 
 
 @pytest.mark.parametrize("key", ["scope_id", "scope_name", "engine", "scenarios", "assertion_votes", "timeout_s", "target", "device_request"])
@@ -783,8 +846,9 @@ def test_definition_job_level_keys_are_all_required(key):
 
     d = run_meta_to_dict(_sample_run("jk").run_meta)
     d["jobs"][0].pop(key)
-    with pytest.raises(DefinitionContractError, match=f"缺键 {key}"):
-        run_meta_from_dict(d)
+    assert outcome(run_meta_from_dict, d) == Raised(
+        DefinitionContractError,
+        f"definition 里的 job 缺键 {key}（必有键恒写，不适用的值写 null）；已有键 {[k for k in _JOB_KEYS if k != key]}")
 
 
 @pytest.mark.parametrize("engine", ["selenium", "", None, "NovaAct"])
@@ -796,10 +860,14 @@ def test_definition_job_engine_outside_the_closed_set_is_a_contract_error(engine
     from gherkai_core.model import ENGINES
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
 
-    d = run_meta_to_dict(_sample_run("eng").run_meta)
+    import dataclasses
+
+    meta = _sample_run("eng").run_meta
+    d = run_meta_to_dict(meta)
     for known in ENGINES:
         d["jobs"][0]["engine"] = known
-        assert run_meta_from_dict(d).jobs[0].engine == known
+        assert typed(outcome(run_meta_from_dict, d)) == typed(dataclasses.replace(
+            meta, jobs=(dataclasses.replace(meta.jobs[0], engine=known), *meta.jobs[1:]))), known
     d["jobs"][0]["engine"] = engine
     assert outcome(run_meta_from_dict, d) == Raised(
         DefinitionContractError, f"definition 里 job 的 engine 不是认得的引擎名（现为 {engine!r}，可取 ['novaact', 'midscene']）")
@@ -811,8 +879,8 @@ def test_definition_target_must_be_an_object_even_for_desktop():
 
     d = run_meta_to_dict(_sample_run("t").run_meta)
     d["jobs"][0]["target"] = None
-    with pytest.raises(DefinitionContractError, match="target"):
-        run_meta_from_dict(d)
+    assert outcome(run_meta_from_dict, d) == Raised(
+        DefinitionContractError, "definition 里的 target 形态不对（TypeError：target 须为对象（桌面网页也写 desktop/web））：None")
 
 
 def test_run_meta_cli_version_and_session_warmup_url_round_trip():
@@ -820,13 +888,12 @@ def test_run_meta_cli_version_and_session_warmup_url_round_trip():
 
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     meta = _sample_run("cv").run_meta
-    d = run_meta_to_dict(meta)
-    assert d["cli_version"] is None and d["session_warmup_url"] is None
-    meta2 = dataclasses.replace(meta, cli_version="1.5.0",
-                                session_warmup_url="https://h.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=T")
+    assert typed(run_meta_to_dict(meta)) == typed(_sample_meta_record("cv"))
+    url = "https://h.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=T"
+    meta2 = dataclasses.replace(meta, cli_version="1.5.0", session_warmup_url=url)
     d2 = run_meta_to_dict(meta2)
-    assert d2["cli_version"] == "1.5.0" and d2["session_warmup_url"].endswith("=T")
-    assert run_meta_from_dict(d2) == meta2
+    assert typed(d2) == typed(_sample_meta_record("cv", cli_version="1.5.0", session_warmup_url=url))
+    assert typed(outcome(run_meta_from_dict, d2)) == typed(meta2)
 
 
 def test_a_run_meta_built_without_a_worker_protocol_version_is_a_type_error():
@@ -903,25 +970,28 @@ def test_run_meta_worker_protocol_version_round_trips_and_must_be_an_integer(tmp
     r = _sample_run("pv")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(r.run_meta, r.state)
-    on_disk = json.loads((tmp_path / "pv" / "run_meta.json").read_text(encoding="utf-8"))
-    assert on_disk["worker_protocol_version"] == WORKER_PROTOCOL_VERSION
-    assert store.load_run_meta("pv").worker_protocol_version == WORKER_PROTOCOL_VERSION
+    assert json_doc((tmp_path / "pv" / "run_meta.json").read_bytes().decode("utf-8"), end="") == _sample_meta_record("pv")
+    assert typed(outcome(store.load_run_meta, "pv")) == typed(r.run_meta)
     assert outcome(run_meta_from_dict, {**run_meta_to_dict(r.run_meta), "worker_protocol_version": [2]}) == Raised(
         DefinitionContractError, _NOT_AN_INTEGER.format("[2]"))
 
 
 def test_run_meta_deadline_at_round_trip_through_dict_and_local_store(tmp_path: Path, lock_holder):
     """运行期限（ADR 0054 决策二）是 definition 的固定键：原样写出、原样读回，本机落盘的 run_meta.json 里同样带着它。"""
+    import dataclasses
+
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     r = _sample_run("dl")
     d = run_meta_to_dict(r.run_meta)
-    assert d["deadline_at"] == "2026-06-29T02:15:00+00:00"
-    assert run_meta_from_dict(d) == r.run_meta
-    assert run_meta_from_dict({**d, "deadline_at": "2026-06-29T10:15:00+08:00"}).deadline_at == "2026-06-29T10:15:00+08:00"  # 原样读回、不改写
+    assert typed(d) == typed(_sample_meta_record("dl"))
+    assert typed(outcome(run_meta_from_dict, d)) == typed(r.run_meta)
+    # 原样读回、不改写
+    assert typed(outcome(run_meta_from_dict, {**d, "deadline_at": "2026-06-29T10:15:00+08:00"})) == typed(
+        dataclasses.replace(r.run_meta, deadline_at="2026-06-29T10:15:00+08:00"))
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(r.run_meta, r.state)
-    assert json.loads((tmp_path / "dl" / "run_meta.json").read_text(encoding="utf-8"))["deadline_at"] == r.run_meta.deadline_at
-    assert store.load_run_meta("dl").deadline_at == r.run_meta.deadline_at
+    assert json_doc((tmp_path / "dl" / "run_meta.json").read_bytes().decode("utf-8"), end="") == _sample_meta_record("dl")
+    assert typed(outcome(store.load_run_meta, "dl")) == typed(r.run_meta)
 
 
 # ---- 提交记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提：记录由手写映射写出，读回的整份与字面量比对）----
@@ -934,21 +1004,24 @@ _WARMUP_URL = "https://h.example/.well-known/gherkai-tunnel-auth?gherkai_tunnel_
 
 def _full_meta(run_id: str) -> RunMeta:
     """run 级可省的各项都有值、两种 step 参数与设备应用目标都在的运行定义：读回整份比对用它，哪一个键漏写、改名或改了写法都照得出。
-    额外请求头已按写端规范化的次序给出（规范化另有用例），读回的运行定义因而与它相等。"""
+    额外请求头已按写端规范化的次序给出（规范化另有用例），读回的运行定义因而与它相等。读回的期望也用它，所以各层都按关键字写全。"""
     from gherkai_core.model import AppRef, DeviceFarmRequest, StepArgument, Target
 
     desktop = Job(scope_id="features/wiki.feature:6", scope_name="wiki", engine="midscene", assertion_votes=3, timeout_s=300.0,
                   scenarios=(Scenario(id="features/wiki.feature:6", name="搜索", steps=(
-                      Step(0, "Given", '"https://x"'),
-                      Step(1, "When", "填表", StepArgument(kind="dataTable", rows=(("k", "v"), ("", "空")))),
-                      Step(2, "Then", "看到", StepArgument(kind="docString", content="第一行\n第二行")),
-                  )),))
-    device = Job(scope_id="登录场景", scope_name="登录", engine="midscene", timeout_s=1500.0,
-                 scenarios=(Scenario(id="features/login.feature:3", name="登录", steps=(Step(0, "Given", "打开应用"),)),),
+                      Step(index=0, keyword="Given", text='"https://x"', argument=None),
+                      Step(index=1, keyword="When", text="填表",
+                           argument=StepArgument(kind="dataTable", content=None, rows=(("k", "v"), ("", "空")))),
+                      Step(index=2, keyword="Then", text="看到",
+                           argument=StepArgument(kind="docString", content="第一行\n第二行", rows=None)),
+                  )),), target=Target(device="desktop", ui_kind="web", app=None), device_request=None)
+    device = Job(scope_id="登录场景", scope_name="登录", engine="midscene", assertion_votes=1, timeout_s=1500.0,
+                 scenarios=(Scenario(id="features/login.feature:3", name="登录", steps=(
+                     Step(index=0, keyword="Given", text="打开应用", argument=None),)),),
                  target=Target(device="ios", ui_kind="app", app=AppRef(alias="shop", app_id="com.example.Shop", bucket="b",
                                                                       key="apps/ab/shop.ipa", sha256="ab" * 32)),
-                 device_request=DeviceFarmRequest(project_arn=_PROJECT_ARN, device_arn=_DEVICE_ARN, billing_method="UNMETERED",
-                                                  acquire_timeout_s=900.0))
+                 device_request=DeviceFarmRequest(project_arn=_PROJECT_ARN, device_arn=_DEVICE_ARN, os_version=None,
+                                                  billing_method="UNMETERED", acquire_timeout_s=900.0, provider="aws-device-farm"))
     return RunMeta(run_id=run_id, created_at="2026-06-29T00:00:00Z", jobs=(desktop, device), deadline_at="2026-06-29T02:15:00+00:00",
                    worker_protocol_version=2, extra_http_headers=(("ngrok-skip-browser-warning", "1"), ("x-tunnel", "b")),
                    max_concurrency=2, steps_dir="/abs/project/steps", worker_variant="login",
@@ -1012,14 +1085,17 @@ def test_reading_a_local_commit_record_ignores_keys_it_does_not_know(tmp_path: P
     与同一份不带这些键的记录相同，也与写出它的运行定义相同。"""
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     path = tmp_path / "run-w" / "run_meta.json"
+    from gherkai_core.model import DefinitionHeader
+
     store.create_run(_full_meta("run-w"), RunState(run_id="run-w", status=Status.PENDING, jobs={
         "features/wiki.feature:6": JobState("features/wiki.feature:6", Status.PENDING), "登录场景": JobState("登录场景", Status.PENDING)}))
     reads = {}
     for name, record in (("plain", _full_meta_record("run-w")), ("with-unknown", _with_unknown_definition_keys(_full_meta_record("run-w")))):
         path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
         reads[name] = (outcome(store.load_run_meta, "run-w"), outcome(store.peek_definition_header, "run-w"))
-    assert reads["with-unknown"] == reads["plain"] == (
-        _full_meta("run-w"), (2, "1.5.0", datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)))
+    read = (_full_meta("run-w"),
+            DefinitionHeader(schema_version=2, cli_version="1.5.0", deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)))
+    assert typed(reads) == typed({"plain": read, "with-unknown": read})
 
 
 
@@ -1030,20 +1106,24 @@ def test_run_meta_deadline_at_must_be_a_timezone_aware_iso_time(bad):
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
     d = run_meta_to_dict(_sample_run("dl").run_meta)
-    with pytest.raises(DefinitionContractError, match="deadline_at 须为带时区的 ISO 时刻"):
-        run_meta_from_dict({**d, "deadline_at": bad})
+    assert outcome(run_meta_from_dict, {**d, "deadline_at": bad}) == Raised(
+        DefinitionContractError, f"definition 里 run_meta 的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 {bad!r}）")
 
 @pytest.mark.parametrize("bad", ["2", 2.5, True, [2]])
 def test_run_meta_max_concurrency_must_be_an_integer_or_null(bad):
     """max_concurrency 只接受整数或 null：推进器拿它比较大小、决定一步认领几个 job，别的类型到那里才以 TypeError 出错，
     所以在读 definition 时按定义违约拒绝。整数（含 0）与 null 照常读回。"""
+    import dataclasses
+
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
-    d = run_meta_to_dict(_sample_run("mc").run_meta)
-    with pytest.raises(DefinitionContractError, match="max_concurrency 须为整数或 null"):
-        run_meta_from_dict({**d, "max_concurrency": bad})
+    meta = _sample_run("mc").run_meta
+    d = run_meta_to_dict(meta)
+    assert outcome(run_meta_from_dict, {**d, "max_concurrency": bad}) == Raised(
+        DefinitionContractError, f"definition 里 run_meta 的 max_concurrency 须为整数或 null（现为 {bad!r}）")
     for good in (None, 0, 3):
-        assert run_meta_from_dict({**d, "max_concurrency": good}).max_concurrency == good
+        assert typed(outcome(run_meta_from_dict, {**d, "max_concurrency": good})) == typed(
+            dataclasses.replace(meta, max_concurrency=good))
 
 
 def test_report_run_meta_is_gated_by_definition_schema():
@@ -1052,46 +1132,54 @@ def test_report_run_meta_is_gated_by_definition_schema():
 
     doc = to_dict(_sample_run("rep"))
     doc["run_meta"]["schema_version"] = 3
-    with pytest.raises(UnsupportedDefinitionSchema):
-        run_meta_from_dict(doc["run_meta"])
+    assert outcome(run_meta_from_dict, doc["run_meta"]) == Raised(
+        UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2")
 
 
 def test_local_run_store_peeks_definition_header_without_full_read(tmp_path: Path, lock_holder):
     import dataclasses
 
     from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
+    from gherkai_core.model import DefinitionHeader
+
     r = _sample_run("pk")
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     store.create_run(dataclasses.replace(r.run_meta, cli_version="1.5.0"), r.state)
-    assert store.peek_definition_header("pk") == (2, "1.5.0", instant_from_iso(r.run_meta.deadline_at))
-    assert store.peek_definition_header("nope") is None
+    assert typed(outcome(store.peek_definition_header, "pk")) == typed(DefinitionHeader(
+        schema_version=2, cli_version="1.5.0", deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)))
+    assert typed(outcome(store.peek_definition_header, "nope")) == typed(None)
     path = tmp_path / "pk" / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = _sample_meta_record("pk", cli_version="1.5.0")
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == d  # 下面改写的底稿就是建 run 写下的这一份
     d["schema_version"] = 3
     path.write_text(json.dumps(d), encoding="utf-8")
-    assert store.peek_definition_header("pk") == (3, "1.5.0", None)  # 只读头、不按本版本解释正文；别的格式不读期限
-    with pytest.raises(UnsupportedDefinitionSchema):
-        store.load_run_meta("pk")
+    # 只读头、不按本版本解释正文；别的格式不读期限
+    assert typed(outcome(store.peek_definition_header, "pk")) == typed(DefinitionHeader(
+        schema_version=3, cli_version="1.5.0", deadline_at=None))
+    assert outcome(store.load_run_meta, "pk") == Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 3，本读端读写的是 2")
     # 内容不是合法的 UTF-8：读到了内容而解析不了，读头与读整份定义都按定义违约抛出，类型恰为 DefinitionContractError，不漏出解码错误。
     # 写进去的是一份完整的本格式定义，只有写出版本的值里是两个非法字节，所以抛出只能来自解码。说明是产品语言的一句，解码器的原话只在
-    # 异常链上（ADR 0037 决策 7「读的一方」的「标准 JSON」条）
+    # 异常链上（ADR 0037 决策 7「读的一方」的「标准 JSON」条）；原话是解释器的措辞，非法字节的位置按写进去的字节算出
     d.update(schema_version=2, cli_version="@@")
     raw = json.dumps(d).encode("utf-8")
     path.write_bytes(raw)
-    assert store.load_run_meta("pk").cli_version == "@@"  # 换进非法字节之前，这份定义照常读回
+    # 换进非法字节之前，这份定义照常读回
+    assert typed(outcome(store.load_run_meta, "pk")) == typed(dataclasses.replace(r.run_meta, cli_version="@@"))
     bad = raw.replace(b'"@@"', b'"\xff\xfe"')
     path.write_bytes(bad)
+    position = bad.index(b"\xff")
     for read in (store.peek_definition_header, store.load_run_meta):
-        assert outcome(read, "pk") == Raised(DefinitionContractError, "definition 不是 UTF-8 编码的文本"), read
-        with pytest.raises(DefinitionContractError) as e:
-            read("pk")
-        assert type(e.value.__cause__) is UnicodeDecodeError, read
-    # 文法不对：同一个读入口说不是合法的 JSON，解析器的原话同样只在异常链上
-    path.write_bytes(b'{"schema_version": 2, "cli_version": "1.5.0"')
-    assert outcome(store.load_run_meta, "pk") == Raised(DefinitionContractError, "definition 不是合法的 JSON")
-    with pytest.raises(DefinitionContractError) as e:
-        store.load_run_meta("pk")
-    assert type(e.value.__cause__) is json.JSONDecodeError
+        got = outcome(read, "pk")
+        assert (got, Raised.of(got.error.__cause__)) == (
+            Raised(DefinitionContractError, "definition 不是 UTF-8 编码的文本"),
+            Raised(UnicodeDecodeError, f"'utf-8' codec can't decode byte 0xff in position {position}: invalid start byte")), read
+    # 文法不对：同一个读入口说不是合法的 JSON，解析器的原话（解释器的措辞）同样只在异常链上
+    truncated = b'{"schema_version": 2, "cli_version": "1.5.0"'
+    path.write_bytes(truncated)
+    got = outcome(store.load_run_meta, "pk")
+    assert (got, Raised.of(got.error.__cause__)) == (
+        Raised(DefinitionContractError, "definition 不是合法的 JSON"),
+        Raised(json.JSONDecodeError, f"Expecting ',' delimiter: line 1 column {len(truncated) + 1} (char {len(truncated)})"))
 
 
 def test_job_state_claimed_at_round_trip(tmp_path: Path, lock_holder):
@@ -1099,14 +1187,12 @@ def test_job_state_claimed_at_round_trip(tmp_path: Path, lock_holder):
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     meta = _sample_run("ca-run").run_meta
     sid0, sid1 = meta.jobs[0].scope_id, meta.jobs[1].scope_id
-    state = RunState(run_id="ca-run", status=Status.RUNNING, jobs={
-        sid0: JobState(sid0, Status.RUNNING, claimed_at="2026-08-13T00:00:00Z"),
-        sid1: JobState(sid1, Status.PENDING),
+    state = _run_state("ca-run", Status.RUNNING, {
+        sid0: _job_state(sid0, Status.RUNNING, claimed_at="2026-08-13T00:00:00Z"),
+        sid1: _job_state(sid1, Status.PENDING),
     })
     store.create_run(meta, state)
-    got = store.load_run_state("ca-run")
-    assert got.jobs[sid0].claimed_at == "2026-08-13T00:00:00Z"
-    assert got.jobs[sid1].claimed_at is None
+    assert typed(outcome(store.load_run_state, "ca-run")) == typed(state)
 
 
 def test_job_state_message_round_trips_and_is_omitted_when_none(tmp_path: Path, lock_holder):
@@ -1115,20 +1201,21 @@ def test_job_state_message_round_trips_and_is_omitted_when_none(tmp_path: Path, 
     from gherkai_core.serialize import run_state_from_dict, run_state_to_dict
     meta = _sample_run("msg-run").run_meta
     sid0, sid1 = meta.jobs[0].scope_id, meta.jobs[1].scope_id
-    state = RunState(run_id="msg-run", status=Status.ABORTED, ended_at="2026-11-19T02:00:00Z", message="run 级说明", jobs={
-        sid0: JobState(sid0, Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
-        sid1: JobState(sid1, Status.PASSED, session_id="s1", claimed_at="2026-11-19T00:00:00Z"),
-    })
-    entries = {e["scope_id"]: e for e in run_state_to_dict(state)["jobs"]}
-    assert entries[sid0]["message"] == "这个 run 已超过允许运行的时间，job 没有启动"
-    assert "message" not in entries[sid1]
-    assert run_state_from_dict(run_state_to_dict(state)) == state
+    state = _run_state("msg-run", Status.ABORTED, {
+        sid0: _job_state(sid0, Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
+        sid1: _job_state(sid1, Status.PASSED, session_id="s1", claimed_at="2026-11-19T00:00:00Z"),
+    }, ended_at="2026-11-19T02:00:00Z", message="run 级说明")
+    written = {"run_id": "msg-run", "status": "aborted", "ended_at": "2026-11-19T02:00:00Z", "message": "run 级说明",
+               "claim_count": 0, "jobs": [
+                   {"scope_id": sid0, "status": "skipped", "session_id": None, "message": "这个 run 已超过允许运行的时间，job 没有启动"},
+                   {"scope_id": sid1, "status": "passed", "session_id": "s1", "claimed_at": "2026-11-19T00:00:00Z"}]}
+    assert typed(run_state_to_dict(state)) == typed(written)
+    assert typed(outcome(run_state_from_dict, run_state_to_dict(state))) == typed(state)
 
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     store.create_run(meta, state)
-    raw = json.loads((tmp_path / "runs" / "msg-run" / "run_state.json").read_text("utf-8"))
-    assert {e["scope_id"]: "message" in e for e in raw["jobs"]} == {sid0: True, sid1: False}
-    assert store.load_run_state("msg-run") == state
+    assert json_doc((tmp_path / "runs" / "msg-run" / "run_state.json").read_bytes().decode("utf-8"), end="") == written
+    assert typed(outcome(store.load_run_state, "msg-run")) == typed(state)
 
 
 def test_run_state_from_dict_reads_a_missing_jobs_key_as_unreadable_and_an_empty_list_as_no_jobs():
@@ -1140,10 +1227,8 @@ def test_run_state_from_dict_reads_a_missing_jobs_key_as_unreadable_and_an_empty
     state = RunState(run_id="nojobs", status=Status.RUNNING, jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
     d = run_state_to_dict(state)
     del d["jobs"]
-    with pytest.raises(ValueError) as raised:
-        run_state_from_dict(d)
-    assert str(raised.value) == "job 清单缺失或形态不对"
-    assert run_state_from_dict({**d, "jobs": []}).jobs == {}
+    assert outcome(run_state_from_dict, d) == Raised(ValueError, "job 清单缺失或形态不对")
+    assert typed(outcome(run_state_from_dict, {**d, "jobs": []})) == typed(_run_state("nojobs", Status.RUNNING, {}))
 
 
 def _advance_local_run(store: LocalRunStore, run_id: str, status: str) -> None:
@@ -1159,6 +1244,17 @@ def _advance_local_run(store: LocalRunStore, run_id: str, status: str) -> None:
     if status == "passed":
         assert store.commit_job_states(run_id, [JobState(sid, Status.PASSED) for sid in scope_ids],
                                        ended_at="2026-07-01T00:01:00Z") == CommitOutcome.ENDED_RUN
+
+
+def _advanced_state_record(run_id: str, status: str) -> dict:
+    """`_advance_local_run(store, run_id, status)` 之后本机 run_state.json 的整份内容，逐键写出。"""
+    sids = ("features/wiki.feature:6", "登录场景")
+    if status == "pending":
+        return {"run_id": run_id, "status": "pending", "started_at": "2026-07-01T00:00:00Z", "claim_count": 0,
+                "jobs": [{"scope_id": sid, "status": "pending", "session_id": None} for sid in sids]}
+    return {"run_id": run_id, "status": status, "started_at": "2026-07-01T00:00:00Z",
+            **({"ended_at": "2026-07-01T00:01:00Z"} if status == "passed" else {}), "claim_count": 2,
+            "jobs": [{"scope_id": sid, "status": status, "session_id": None, "claimed_at": "2026-07-01T00:00:01Z"} for sid in sids]}
 
 
 @pytest.mark.parametrize("call", ["load_run_state", "end_run"])
@@ -1177,8 +1273,8 @@ def test_a_local_run_state_without_jobs_is_unreadable_until_finished_and_never_e
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     _advance_local_run(store, "nojobs", status)
     path = tmp_path / "runs" / "nojobs" / "run_state.json"
-    raw = json.loads(path.read_text("utf-8"))
-    assert raw["status"] == status  # 构造的前提
+    raw = _advanced_state_record("nojobs", status)
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == raw  # 构造的前提
     del raw["jobs"]
     path.write_text(json.dumps(raw), encoding="utf-8")
     before = path.read_bytes()
@@ -1209,8 +1305,7 @@ def test_a_verdict_detail_without_scenarios_is_unreadable():
     for d in (job_result_to_dict(jr), job_result_to_dict(jr, include_job=False)):
         kw = {} if "job" in d else {"job": jr.job}
         del d["scenarios"]
-        with pytest.raises(KeyError):
-            job_result_from_dict(d, **kw)
+        assert outcome(job_result_from_dict, d, **kw) == Raised(KeyError, "'scenarios'")
         assert typed(job_result_from_dict({**d, "scenarios": []}, **kw)) == typed(dataclasses.replace(jr, scenarios=[]))
 
 
@@ -1228,14 +1323,15 @@ def test_a_verdict_detail_status_outside_the_closed_set_is_unreadable(level, val
         target["status"] = known
         job_result_from_dict(d)
     target["status"] = value
-    with pytest.raises(ValueError, match="状态不是认得的取值"):
-        job_result_from_dict(d)
+    assert outcome(job_result_from_dict, d) == Raised(ValueError, f"判定明细里 scenario 或 step 的状态不是认得的取值（现为 {value!r}）")
 
 
 @pytest.mark.parametrize("key, value", [("origin", "borrowed"), ("origin", None), ("release", "maybe"), ("release", "")])
 def test_a_verdict_detail_session_origin_or_release_outside_the_closed_set_is_unreadable(key, value):
     """判定明细里会话的 origin 与 release 是封闭集合（`model.SESSION_ORIGINS`、`SESSION_RELEASES`）：集合外的值读不出（ValueError）；
     release 为 null 读作没有收到会话关闭。"""
+    import dataclasses
+
     from gherkai_core.model import SESSION_ORIGINS, SESSION_RELEASES, SessionRecord
 
     jr = _sample_run("ses").details[0]
@@ -1245,12 +1341,12 @@ def test_a_verdict_detail_session_origin_or_release_outside_the_closed_set_is_un
     for origin in SESSION_ORIGINS:
         for release in (*SESSION_RELEASES, None):
             d["sessions"][0].update(origin=origin, release=release)
-            assert job_result_from_dict(d).sessions[0] == SessionRecord(
-                session_id="arn:a", name="n", origin=origin, release=release, observed_s=1.0)
+            # 读回的明细与原明细只差这一项会话记录
+            assert typed(outcome(job_result_from_dict, d)) == typed(dataclasses.replace(jr, sessions=[SessionRecord(
+                session_id="arn:a", name="n", origin=origin, release=release, observed_s=1.0, provider_minutes=None, device=None)]))
     d["sessions"][0].update(origin="created", release="confirmed")
     d["sessions"][0][key] = value
-    with pytest.raises(ValueError, match=f"会话的 {key} 不是认得的取值"):
-        job_result_from_dict(d)
+    assert outcome(job_result_from_dict, d) == Raised(ValueError, f"判定明细里会话的 {key} 不是认得的取值（现为 {value!r}）")
 
 
 def test_job_state_result_id_round_trips_and_is_omitted_when_none(tmp_path: Path, lock_holder):
@@ -1259,42 +1355,40 @@ def test_job_state_result_id_round_trips_and_is_omitted_when_none(tmp_path: Path
     from gherkai_core.serialize import run_state_from_dict, run_state_to_dict
     meta = _sample_run("rid-run").run_meta
     sid0, sid1 = meta.jobs[0].scope_id, meta.jobs[1].scope_id
-    state = RunState(run_id="rid-run", status=Status.ABORTED, ended_at="2026-11-20T02:00:00Z", message="run 级说明", jobs={
-        sid0: JobState(sid0, Status.PASSED, session_id="s0", claimed_at="2026-11-20T00:00:00Z", result_id="0123456789abcdef"),
-        sid1: JobState(sid1, Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
-    })
-    entries = {e["scope_id"]: e for e in run_state_to_dict(state)["jobs"]}
-    assert entries[sid0]["result_id"] == "0123456789abcdef"
-    assert "result_id" not in entries[sid1]
-    assert run_state_from_dict(run_state_to_dict(state)) == state
+    state = _run_state("rid-run", Status.ABORTED, {
+        sid0: _job_state(sid0, Status.PASSED, session_id="s0", claimed_at="2026-11-20T00:00:00Z", result_id="0123456789abcdef"),
+        sid1: _job_state(sid1, Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
+    }, ended_at="2026-11-20T02:00:00Z", message="run 级说明")
+    written = {"run_id": "rid-run", "status": "aborted", "ended_at": "2026-11-20T02:00:00Z", "message": "run 级说明",
+               "claim_count": 0, "jobs": [
+                   {"scope_id": sid0, "status": "passed", "session_id": "s0", "claimed_at": "2026-11-20T00:00:00Z",
+                    "result_id": "0123456789abcdef"},
+                   {"scope_id": sid1, "status": "skipped", "session_id": None, "message": "这个 run 已超过允许运行的时间，job 没有启动"}]}
+    assert typed(run_state_to_dict(state)) == typed(written)
+    assert typed(outcome(run_state_from_dict, run_state_to_dict(state))) == typed(state)
 
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     store.create_run(meta, state)
-    raw = json.loads((tmp_path / "runs" / "rid-run" / "run_state.json").read_text("utf-8"))
-    assert {e["scope_id"]: e.get("result_id") for e in raw["jobs"]} == {sid0: "0123456789abcdef", sid1: None}
-    assert {e["scope_id"]: "result_id" in e for e in raw["jobs"]} == {sid0: True, sid1: False}
-    assert store.load_run_state("rid-run") == state
+    assert json_doc((tmp_path / "runs" / "rid-run" / "run_state.json").read_bytes().decode("utf-8"), end="") == written
+    assert typed(outcome(store.load_run_state, "rid-run")) == typed(state)
 
 
 def test_run_state_jobs_map_round_trip(tmp_path: Path, lock_holder):
     # RunState.jobs 是 Map（ADR 0030）：内存 dict → 落盘 list JSON → 读回仍是等价 Map
     store = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     meta = _sample_run("map-run").run_meta
-    state = RunState(
-        run_id="map-run", status=Status.PASSED,
-        jobs={
-            "features/wiki.feature:6": JobState("features/wiki.feature:6", Status.PASSED, session_id="s1"),
-            "登录场景": JobState("登录场景", Status.PASSED),
-        },
-    )
+    state = _run_state("map-run", Status.PASSED, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PASSED, session_id="s1"),
+        "登录场景": _job_state("登录场景", Status.PASSED),
+    })
     store.create_run(meta, state)
     # 落盘 JSON 仍是 list（向后兼容）
-    raw = json.loads((tmp_path / "runs" / "map-run" / "run_state.json").read_text("utf-8"))
-    assert isinstance(raw["jobs"], list) and len(raw["jobs"]) == 2
-    # 读回是等价 Map
-    got = store.load_run_state("map-run")
-    assert got is not None and got == state
-    assert isinstance(got.jobs, dict)
+    assert json_doc((tmp_path / "runs" / "map-run" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        "run_id": "map-run", "status": "passed", "claim_count": 0, "jobs": [
+            {"scope_id": "features/wiki.feature:6", "status": "passed", "session_id": "s1"},
+            {"scope_id": "登录场景", "status": "passed", "session_id": None}]}
+    # 读回是等价 Map（按确切类型比，jobs 是 dict）
+    assert typed(outcome(store.load_run_state, "map-run")) == typed(state)
 
 
 # ---- 运行态读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提）：经每个写入口写下之后，读回的整份记录与字面量比对 ----
@@ -1379,8 +1473,8 @@ def test_each_local_write_entry_leaves_the_whole_run_state_as_written(tmp_path: 
     path = tmp_path / "run-s" / "run_state.json"
     written = []
     for name, write, returned in _STATE_WRITES:
-        written.append((name, write(store), json.loads(path.read_bytes())))
-    assert written == [(name, returned, _LOCAL_STATE_AFTER[name]) for name, _write, returned in _STATE_WRITES]
+        written.append((name, typed(write(store)), json_doc(path.read_bytes().decode("utf-8"), end="")))
+    assert written == [(name, typed(returned), _LOCAL_STATE_AFTER[name]) for name, _write, returned in _STATE_WRITES]
 
 
 # 别的写方写下、本版本不认识的键：运行态顶层一个，每个 job 条目各一个（键名或值各不相同，带回到别的条目或顶层时照得出）
@@ -1406,8 +1500,9 @@ def test_each_local_write_entry_carries_back_keys_it_does_not_know(tmp_path: Pat
     path.write_text(json.dumps(_with_unknown_local_keys(_LOCAL_STATE_AFTER["create_run"])), encoding="utf-8")
     written = []
     for name, write, _returned in rewrites:
-        written.append((name, write(store), json.loads(path.read_bytes())))
-    assert written == [(name, returned, _with_unknown_local_keys(_LOCAL_STATE_AFTER[name])) for name, _write, returned in rewrites]
+        written.append((name, typed(write(store)), json_doc(path.read_bytes().decode("utf-8"), end="")))
+    assert written == [(name, typed(returned), _with_unknown_local_keys(_LOCAL_STATE_AFTER[name]))
+                       for name, _write, returned in rewrites]
 
 
 def _running_state_record(run_id: str) -> dict:
@@ -1435,43 +1530,60 @@ def test_reading_a_local_run_state_ignores_keys_it_does_not_know(tmp_path: Path,
                        outcome(store.list_runs, [Status.RUNNING], limit=None))
     from gherkai_core.model import RunListing, RunStateRead
 
-    state = RunState(run_id="run-u", status=Status.RUNNING, started_at=_T0, high_water_mark=3, claim_count=1, jobs={
-        "a": JobState("a", Status.RUNNING, session_id="sess-a", claimed_at=_T1), "b": JobState("b", Status.PENDING)})
-    assert reads["with-unknown"] == reads["plain"] == (state, RunStateRead(status=Status.RUNNING, state=state), [
+    state = _run_state("run-u", Status.RUNNING, {
+        "a": _job_state("a", Status.RUNNING, session_id="sess-a", claimed_at=_T1), "b": _job_state("b", Status.PENDING)},
+        started_at=_T0, high_water_mark=3, claim_count=1)
+    read = (state, RunStateRead(status=Status.RUNNING, state=state, error=None), [
         RunListing(run_id="run-u", status=Status.RUNNING, state=state, detached=False, header=(2, None),
                    deadline_at=datetime(2026, 7, 1, 2, 0, tzinfo=timezone.utc))])
+    assert typed(reads) == typed({"plain": read, "with-unknown": read})
 
 
 def test_step_message_survives_round_trip_and_missing_key_is_none():
     """step 级 message 写读两端同批（ADR 0042 决策三）：样例必须带**非默认**的 message——全 None 时
     to_dict/from_dict 往返照不出漏读端（默认值恰好相等的假绿）。缺键取 None（ADR 0031 决定六「判定结果读端对三个明细键的缺省」条）。"""
+    import dataclasses
+
     jr = _sample_run().details[0]
     jr.scenarios[0].steps[1] = StepResult(index=1, status=Status.FAILED, error_type="assertion_failed",
                                           message="AI 断言未过多数票（0/1）：搜索 OpenAI")
     d = job_result_to_dict(jr)
-    assert d["scenarios"][0]["steps"][1]["message"] == "AI 断言未过多数票（0/1）：搜索 OpenAI"
-    assert job_result_from_dict(d).scenarios[0].steps[1].message == "AI 断言未过多数票（0/1）：搜索 OpenAI"
+    written = {"job": _job_def_record("features/wiki.feature:6", "wiki", "midscene"), "status": "passed",
+               **copy.deepcopy(_WIKI_DETAIL_RECORD)}
+    written["scenarios"][0]["steps"][1] = {"index": 1, "status": "failed", "duration_ms": None, "votes": None,
+                                           "error_type": "assertion_failed", "message": "AI 断言未过多数票（0/1）：搜索 OpenAI",
+                                           "report_refs": [], "shortcircuited": False}
+    assert typed(d) == typed(written)
+    assert typed(outcome(job_result_from_dict, d)) == typed(jr)
     del d["scenarios"][0]["steps"][1]["message"]
-    assert job_result_from_dict(d).scenarios[0].steps[1].message is None
+    without = copy.deepcopy(jr)
+    without.scenarios[0].steps[1] = dataclasses.replace(without.scenarios[0].steps[1], message=None)
+    assert typed(outcome(job_result_from_dict, d)) == typed(without)
 
 
-@pytest.mark.parametrize("mutate, match", [
-    (lambda d: d["jobs"][0]["scenarios"][0].pop("steps"), "缺键 steps"),
-    (lambda d: d["jobs"][0]["scenarios"][0].pop("name"), "缺键 name"),
-    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].pop("text"), "缺键 text"),
-    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "docString"}), "缺键 content"),
-    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "dataTable"}), "缺键 rows"),
-    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "weird", "content": "x"}), "kind 未知"),
+_RULE = "（必有键恒写，不适用的值写 null）"
+
+
+@pytest.mark.parametrize("mutate, message", [
+    (lambda d: d["jobs"][0]["scenarios"][0].pop("steps"), f"definition 里的 scenario 缺键 steps{_RULE}；已有键 ['id', 'name']"),
+    (lambda d: d["jobs"][0]["scenarios"][0].pop("name"), f"definition 里的 scenario 缺键 name{_RULE}；已有键 ['id', 'steps']"),
+    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].pop("text"),
+     f"definition 里的 step 缺键 text{_RULE}；已有键 ['index', 'keyword']"),
+    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "docString"}),
+     f"definition 里的 docString 参数 缺键 content{_RULE}；已有键 ['kind']"),
+    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "dataTable"}),
+     f"definition 里的 dataTable 参数 缺键 rows{_RULE}；已有键 ['kind']"),
+    (lambda d: d["jobs"][0]["scenarios"][0]["steps"][0].update(argument={"kind": "weird", "content": "x"}),
+     "definition 里的 step 参数 kind 未知：'weird'"),
 ])
-def test_definition_scenario_step_and_argument_keys_are_required(mutate, match):
+def test_definition_scenario_step_and_argument_keys_are_required(mutate, message):
     """键集固定下沿到 scenario / step / 多行参数：缺键是定义违约，读端不补空值（step 的 argument 本身可省：无参数的 step 不带它）。"""
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_from_dict, run_meta_to_dict
 
     d = run_meta_to_dict(_sample_run("sc").run_meta)
     mutate(d)
-    with pytest.raises(DefinitionContractError, match=match):
-        run_meta_from_dict(d)
+    assert outcome(run_meta_from_dict, d) == Raised(DefinitionContractError, message)
 
 
 # STEP_ARGUMENT_KINDS 的每个取值各一份样本：给集合加值而读端没有跟上时，下面的往返先失败
@@ -1480,25 +1592,42 @@ _ARGUMENT_SAMPLES = {"docString": {"kind": "docString", "content": "  正文  \n
                      "dataTable": {"kind": "dataTable", "rows": [["a", "b"]]}}
 
 
+def _step_argument_read(kind: str):
+    """`_ARGUMENT_SAMPLES[kind]` 读出的 step 参数。"""
+    from gherkai_core.model import StepArgument
+
+    return {"docString": StepArgument(kind="docString", content="  正文  \n  第二行\n", rows=None),
+            "dataTable": StepArgument(kind="dataTable", content=None, rows=(("a", "b"),))}[kind]
+
+
 @pytest.mark.parametrize("kind", STEP_ARGUMENT_KINDS)
 def test_definition_reads_every_step_argument_kind_of_the_closed_set(kind):
     """运行定义里 step 参数的 kind 是封闭集合 STEP_ARGUMENT_KINDS（ADR 0037 决策 7「加号的纪律」第 6 问）：集合里的每个取值都读得出、
     写回的形态与读入的相同；集合之外的取值（含不是字符串的与 null）是定义违约。"""
+    import dataclasses
+
     from gherkai_core.errors import DefinitionContractError
     from gherkai_core.serialize import run_meta_to_dict
 
-    d = run_meta_to_dict(_sample_run("sc").run_meta)
+    meta = _sample_run("sc").run_meta
+    d = run_meta_to_dict(meta)
     # 读入的是样本的独立副本：读端若就地改写读入的字典，与样本比对时照得出来
     d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = copy.deepcopy(_ARGUMENT_SAMPLES[kind])
-    step = run_meta_from_dict(d).jobs[0].scenarios[0].steps[0]
-    assert step.argument is not None and step.argument.kind == kind
-    assert run_meta_to_dict(run_meta_from_dict(d))["jobs"][0]["scenarios"][0]["steps"][0]["argument"] == _ARGUMENT_SAMPLES[kind]
+    # 读出的运行定义与样本 run 的只差第一个 job 第一个 step 的参数
+    job, (scenario,) = meta.jobs[0], meta.jobs[0].scenarios
+    first, *rest = scenario.steps
+    with_argument = dataclasses.replace(meta, jobs=(dataclasses.replace(job, scenarios=(dataclasses.replace(
+        scenario, steps=(dataclasses.replace(first, argument=_step_argument_read(kind)), *rest)),)), *meta.jobs[1:]))
+    read = outcome(run_meta_from_dict, d)
+    assert typed(read) == typed(with_argument)
+    expected_record = _sample_meta_record("sc")
+    expected_record["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = _ARGUMENT_SAMPLES[kind]
+    assert typed(run_meta_to_dict(read)) == typed(expected_record)
     # 首字母大写的写法（"DocString"、"DataTable"，与 Gherkin 自己的节点名写法相同）逐字送进去：只认它的放宽（当作别名收下、把首字母
     # 规整成小写）不会让全大写的写法变成集合里的值，只送全大写的照不出
     for bad in (kind[:1].upper() + kind[1:], kind.upper(), 1, [kind], None):
         d["jobs"][0]["scenarios"][0]["steps"][0]["argument"] = {**_ARGUMENT_SAMPLES[kind], "kind": bad}
-        with pytest.raises(DefinitionContractError, match="kind 未知"):
-            run_meta_from_dict(d)
+        assert outcome(run_meta_from_dict, d) == Raised(DefinitionContractError, f"definition 里的 step 参数 kind 未知：{bad!r}")
 
 
 def test_run_state_message_is_omitted_when_none_and_round_trips_when_set():
@@ -1506,26 +1635,29 @@ def test_run_state_message_is_omitted_when_none_and_round_trips_when_set():
     from gherkai_core.model import JobState, RunState, Status
     from gherkai_core.serialize import run_state_from_dict, run_state_to_dict
 
-    plain = RunState(run_id="r", status=Status.PASSED, jobs={"a": JobState("a", Status.PASSED)})
-    assert "message" not in run_state_to_dict(plain)
-    assert run_state_from_dict(run_state_to_dict(plain)).message is None
-    told = RunState(run_id="r", status=Status.ERROR, jobs={}, message="提交记录不能由本后端执行：缺 worker 镜像版本")
+    plain = _run_state("r", Status.PASSED, {"a": _job_state("a", Status.PASSED)})
+    assert typed(run_state_to_dict(plain)) == typed({"run_id": "r", "status": "passed", "claim_count": 0, "jobs": [
+        {"scope_id": "a", "status": "passed", "session_id": None}]})
+    assert typed(outcome(run_state_from_dict, run_state_to_dict(plain))) == typed(plain)
+    told = _run_state("r", Status.ERROR, {}, message="提交记录不能由本后端执行：缺 worker 镜像版本")
     d = run_state_to_dict(told)
-    assert d["message"] == told.message
-    assert run_state_from_dict(d).message == told.message
+    assert typed(d) == typed({"run_id": "r", "status": "error", "message": "提交记录不能由本后端执行：缺 worker 镜像版本",
+                              "claim_count": 0, "jobs": []})
+    assert typed(outcome(run_state_from_dict, d)) == typed(told)
 
 
 def test_run_state_claim_count_is_always_written_and_missing_reads_as_zero():
     """认领计数（ADR 0034 机制三「run 级状态只进不退」条①）写端恒写：为 0 时同样出键（不按 omit-when-None 省掉），非零值原样往返；读端缺键读作 0。"""
     from gherkai_core.serialize import run_state_from_dict, run_state_to_dict
 
-    fresh = RunState(run_id="r", status=Status.PENDING, jobs={"a": JobState("a", Status.PENDING)})
-    assert run_state_to_dict(fresh)["claim_count"] == 0
-    claimed = RunState(run_id="r", status=Status.RUNNING, jobs={"a": JobState("a", Status.RUNNING)}, claim_count=3)
-    assert run_state_from_dict(run_state_to_dict(claimed)).claim_count == 3
+    fresh = _run_state("r", Status.PENDING, {"a": _job_state("a", Status.PENDING)})
+    assert typed(run_state_to_dict(fresh)) == typed({"run_id": "r", "status": "pending", "claim_count": 0, "jobs": [
+        {"scope_id": "a", "status": "pending", "session_id": None}]})
+    claimed = _run_state("r", Status.RUNNING, {"a": _job_state("a", Status.RUNNING)}, claim_count=3)
+    assert typed(outcome(run_state_from_dict, run_state_to_dict(claimed))) == typed(claimed)
     d = run_state_to_dict(claimed)
     del d["claim_count"]
-    assert run_state_from_dict(d).claim_count == 0
+    assert typed(outcome(run_state_from_dict, d)) == typed(_run_state("r", Status.RUNNING, {"a": _job_state("a", Status.RUNNING)}))
 
 
 def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
@@ -1543,8 +1675,11 @@ def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
                     started_at="t0", ended_at="t1", high_water_mark=4, message="m", claim_count=2)
     assert all(getattr(full, f.name) not in (None, 0) for f in dataclasses.fields(RunState)), "前提：每个字段都有非空值"
     assert all(getattr(job, f.name) is not None for f in dataclasses.fields(JobState)), "前提：每个字段都有值"
-    assert set(run_state_to_dict(full)) == RUN_STATE_KEYS
-    assert {f.name for f in dataclasses.fields(RunState)} == RUN_STATE_KEYS
+    assert typed(RUN_STATE_KEYS) == typed(frozenset({"run_id", "status", "started_at", "ended_at", "high_water_mark", "message",
+                                                     "claim_count", "jobs"}))
+    assert typed(JOB_STATE_KEYS) == typed(frozenset({"scope_id", "status", "session_id", "claimed_at", "result_id", "message"}))
+    assert typed(_JOB_ITEM_KEYS) == typed(frozenset({"status", "session_id", "claimed_at", "result_id", "message"}))
+    assert set(run_state_to_dict(full)) == {f.name for f in dataclasses.fields(RunState)} == RUN_STATE_KEYS
     assert [set(entry) for entry in run_state_to_dict(full)["jobs"]] == [JOB_STATE_KEYS]
     assert {f.name for f in dataclasses.fields(JobState)} == JOB_STATE_KEYS
     assert set(_job_state_to_item(job)) == _JOB_ITEM_KEYS == JOB_STATE_KEYS - {"scope_id"}
@@ -1606,7 +1741,8 @@ def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lo
     r = _sample_run("run-k")
     LocalRunStore(tmp_path / "runs", detached=True, lock_holder=lock_holder).create_run(
         r.run_meta, _initial_state("run-k", [j.scope_id for j in r.run_meta.jobs]))
-    on_disk = json.loads((tmp_path / "runs" / "run-k" / "run_state.json").read_text("utf-8"))
+    on_disk = {"detached": True, **_advanced_state_record("run-k", "pending")}
+    assert json_doc((tmp_path / "runs" / "run-k" / "run_state.json").read_bytes().decode("utf-8"), end="") == on_disk
     assert set(on_disk) - expected["run"] == expected["local_file_extra"]
     assert all(set(job) <= expected["job"] for job in on_disk["jobs"])
 
@@ -1621,25 +1757,42 @@ def test_local_run_store_detached_marker_is_written_only_by_create_run(tmp_path:
     LocalRunStore(tmp_path / "runs", detached=True, lock_holder=lock_holder).create_run(
         r.run_meta, _initial_state("run-d", [j.scope_id for j in r.run_meta.jobs]))
     path = tmp_path / "runs" / "run-d" / "run_state.json"
-    assert json.loads(path.read_text("utf-8"))["detached"] is True
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {"detached": True, **_advanced_state_record("run-d", "pending")}
     other = LocalRunStore(tmp_path / "runs")  # 不带 detached 的实例
     other.update_job_state("run-d", JobState(scope_id="features/wiki.feature:6", status=Status.RUNNING))
-    assert other.load_run_state("run-d").jobs["features/wiki.feature:6"].status == Status.RUNNING  # 前提：这次写写成了
-    assert json.loads(path.read_text("utf-8"))["detached"] is True
+    running_d = _run_state("run-d", Status.RUNNING, {
+        "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.RUNNING),
+        "登录场景": _job_state("登录场景", Status.PENDING)}, started_at="2026-07-01T00:00:00Z")
+    assert typed(outcome(other.load_run_state, "run-d")) == typed(running_d)  # 前提：这次写写成了
+    assert json_doc(path.read_bytes().decode("utf-8"), end="") == {
+        "detached": True, "run_id": "run-d", "status": "running", "started_at": "2026-07-01T00:00:00Z", "claim_count": 0, "jobs": [
+            {"scope_id": "features/wiki.feature:6", "status": "running", "session_id": None},
+            {"scope_id": "登录场景", "status": "pending", "session_id": None}]}
     assert not hasattr(other.load_run_state("run-d"), "detached")
 
     meta = _sample_run("run-s").run_meta
     sync = LocalRunStore(tmp_path / "runs", lock_holder=lock_holder)
     sync.create_run(meta, _initial_state("run-s", [j.scope_id for j in meta.jobs]))
     sync_path = tmp_path / "runs" / "run-s" / "run_state.json"
-    assert "detached" not in json.loads(sync_path.read_text("utf-8"))
-    listed = {row.run_id: row.detached for row in sync.list_runs([Status.PENDING, Status.RUNNING], limit=None)}
-    assert listed == {"run-d": True, "run-s": False}
+    assert json_doc(sync_path.read_bytes().decode("utf-8"), end="") == _advanced_state_record("run-s", "pending")
+    deadline = datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)
+    assert typed(outcome(sync.list_runs, [Status.PENDING, Status.RUNNING], limit=None)) == typed([
+        RunListing(run_id="run-s", status=Status.PENDING, state=_run_state("run-s", Status.PENDING, {
+            "features/wiki.feature:6": _job_state("features/wiki.feature:6", Status.PENDING),
+            "登录场景": _job_state("登录场景", Status.PENDING)}, started_at="2026-07-01T00:00:00Z"),
+                   detached=False, header=(2, None), deadline_at=deadline),
+        RunListing(run_id="run-d", status=Status.RUNNING, state=running_d, detached=True, header=(2, None), deadline_at=deadline)])
     submit_instance = LocalRunStore(tmp_path / "runs", detached=True)
     submit_instance.update_job_state("run-s", JobState(scope_id=meta.jobs[0].scope_id, status=Status.RUNNING))
     assert submit_instance.try_claim_job("run-s", meta.jobs[1].scope_id) is True
     assert submit_instance.end_run("run-s", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-06-29T00:10:00Z") is True
-    assert "detached" not in json.loads(sync_path.read_text("utf-8"))
+    exited = "执行这个 run 的 gherkai 进程已退出"
+    assert json_doc(sync_path.read_bytes().decode("utf-8"), end="") == {
+        "run_id": "run-s", "status": "aborted", "started_at": "2026-07-01T00:00:00Z", "ended_at": "2026-06-29T00:10:00Z",
+        "message": f"{exited}（已记为已结束）", "claim_count": 1, "jobs": [
+            {"scope_id": "features/wiki.feature:6", "status": "aborted", "session_id": None,
+             "message": f"{exited}，job 没有结果（已记为已结束）"},
+            {"scope_id": "登录场景", "status": "aborted", "session_id": None, "message": f"{exited}，job 没有结果（已记为已结束）"}]}
 
 
 def test_local_run_store_write_entries_refuse_a_corrupted_run_state(tmp_path: Path, lock_holder):
@@ -1651,8 +1804,10 @@ def test_local_run_store_write_entries_refuse_a_corrupted_run_state(tmp_path: Pa
     path = tmp_path / "runs" / "run-p" / "run_state.json"
     path.write_text("{not json", encoding="utf-8")
     other = LocalRunStore(tmp_path / "runs")
-    [row] = other.list_runs([Status.PENDING, Status.RUNNING], limit=None)
-    assert (row.run_id, row.status, row.state, row.detached) == ("run-p", None, None, None)  # 没有状态可归，也不给后台执行标记
+    # 没有状态可归，也不给后台执行标记
+    assert typed(outcome(other.list_runs, [Status.PENDING, Status.RUNNING], limit=None)) == typed([
+        RunListing(run_id="run-p", status=None, state=None, detached=None, header=(2, None),
+                   deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc))])
     running = RunState(run_id="run-p", status=Status.RUNNING, high_water_mark=1,
                        jobs={sid: JobState(scope_id=sid, status=Status.RUNNING, session_id="s1")})
     for write in (lambda: other.update_job_state("run-p", JobState(scope_id=sid, status=Status.RUNNING)),
@@ -1661,6 +1816,9 @@ def test_local_run_store_write_entries_refuse_a_corrupted_run_state(tmp_path: Pa
                   lambda: other.commit_job_states("run-p", [JobState(scope_id=sid, status=Status.FAILED)],
                                                   ended_at="2026-06-29T00:10:00Z"),
                   lambda: other.end_run("run-p", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-06-29T00:10:00Z")):
-        with pytest.raises(ValueError):
-            write()
-        assert path.read_text(encoding="utf-8") == "{not json"
+        got = outcome(write)
+        # 解析器的原话是解释器的措辞
+        assert (got, Raised.of(got.error.__cause__)) == (
+            Raised(ValueError, "运行态不是合法的 JSON"),
+            Raised(json.JSONDecodeError, "Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"))
+        assert path.read_bytes() == b"{not json"

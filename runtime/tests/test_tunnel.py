@@ -15,7 +15,6 @@ import os
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -26,16 +25,24 @@ from pathlib import Path
 import pytest
 import yaml
 
-from gherkai_core.model import Job, Scenario, Step, StepArgument
+from gherkai_core.model import Job, Scenario, Step, StepArgument, Target
 from gherkai_runtime import tunnel
 from gherkai_runtime.tunnel import (
     NgrokTunnel, TunnelError, TunnelInfo, make_tunnel, map_origin_in_jobs, normalize_origin, policy_instant, warmup_url_for,
 )
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import (CallExit, Raised, WorkerExit, call_exit, json_doc, matching, outcome, process_exit,  # noqa: E402
+                    typed)
+
 
 # ---------- TunnelInfo 与边缘契约常量 ----------
 
 FIXTURE = Path(__file__).resolve().parents[2] / "engines" / "fixtures" / "tunnel-warmup.json"
+_FX = json.loads(FIXTURE.read_text(encoding="utf-8"))
+# 预热页面的标题与正文标记：两个 worker 按这份跨语言 fixture 等待，所以页面的期望由它拼出
+_TITLES, _MARKERS = _FX["titles"], _FX["markers"]
 
 
 def test_tunnel_info_carries_clean_url_and_keeps_token_and_closer_out_of_repr():
@@ -47,9 +54,9 @@ def test_tunnel_info_carries_clean_url_and_keeps_token_and_closer_out_of_repr():
 
     info = TunnelInfo(url="https://abc.ngrok-free.app", local_origin="http://localhost:3000",
                       warmup_url=warmup_url_for("https://abc.ngrok-free.app", "f" * 32), closer=closer_marker)
-    assert "@" not in info.url
-    assert info.warmup_url == "https://abc.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "f" * 32
-    assert "f" * 32 not in repr(info) and "closer_marker" not in repr(info)
+    assert (info.warmup_url, repr(info)) == (
+        "https://abc.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "f" * 32,
+        "TunnelInfo(url='https://abc.ngrok-free.app', local_origin='http://localhost:3000')")
     info.close()
     assert closed == [1]
 
@@ -57,10 +64,9 @@ def test_tunnel_info_carries_clean_url_and_keeps_token_and_closer_out_of_repr():
 def test_edge_contract_constants_match_the_cross_language_fixture():
     """边缘契约常量与跨语言 fixture 一致（ADR 0051 决策 13）：路径、参数名、cookie 名只在 runtime 持有；页面标题与正文标记
     与消费它们的 worker 同值（Nova 只持标题，Midscene 持标题与正文标记），各方测试都与同一份 fixture 比对。"""
-    fx = json.loads(FIXTURE.read_text(encoding="utf-8"))
     assert (tunnel.WARMUP_PATH, tunnel.CHECK_PATH, tunnel.TOKEN_PARAM, tunnel.COOKIE_NAME) == (
-        fx["warmup_path"], fx["check_path"], fx["token_param"], fx["cookie_name"])
-    assert tunnel.WARMUP_TITLES == fx["titles"] and tunnel.WARMUP_MARKERS == fx["markers"]
+        _FX["warmup_path"], _FX["check_path"], _FX["token_param"], _FX["cookie_name"])
+    assert tunnel.WARMUP_TITLES == _TITLES and tunnel.WARMUP_MARKERS == _MARKERS
 
 
 # ---------- 流量策略（到点拒绝加边缘鉴权的四条规则） ----------
@@ -72,58 +78,151 @@ def _policy(token: str = "a" * 32, cookie: str = "b" * 32, closes_at: datetime =
     return tunnel.render_traffic_policy(token, cookie, closes_at=closes_at)
 
 
+# 策略里两个页面的 HTML：预热放行页带校验脚本，另一页是要求鉴权的说明页。两页上 worker 等待的标题与正文标记取自跨语言 fixture，
+# 其余文字照写；规则的形态见 ADR 0051 决策 13「边缘策略」
+_WARMUP_PAGE_HTML = (
+    '<!doctype html><html><head><meta charset="utf-8"><title>gherkai-tunnel-warmup</title>'
+    '<meta name="viewport" content="width=device-width"></head>'
+    '<body style="font-size:40px"><h1 id="m">GHERKAI TUNNEL WARMUP</h1>'
+    "<script>fetch('/.well-known/gherkai-tunnel-check',{credentials:'same-origin',cache:'no-store'})"
+    ".then(function(r){var s=r.status;"
+    f"document.title=s===200?'{_TITLES['ready']}':s===401?'{_TITLES['denied']}':'{_TITLES['error']}';"
+    f"document.getElementById('m').textContent=s===200?'{_MARKERS['ready']}':s===401?'{_MARKERS['denied']}':"
+    f"'{_MARKERS['error']} '+s;}})"
+    f".catch(function(e){{document.title='{_TITLES['error']}';document.getElementById('m').textContent='{_MARKERS['error']}';}});"
+    "</script></body></html>"
+)
+_AUTH_REQUIRED_HTML = (
+    f"<!doctype html><html><head><title>{_TITLES['auth_required']}</title></head>"
+    f"<body style='font-size:40px'><h1>{_MARKERS['auth_required']}</h1><p>This address needs a test session.</p></body></html>"
+)
+
+
+def _expected_policy(token: str, cookie: str, instant: str) -> str:
+    """令牌 token、cookie 值 cookie、到点时刻写作 instant 时的整份策略：到点时刻只在第一条规则里，令牌只在预热放行规则里，cookie 值在
+    Set-Cookie、校验路径放行与总闸三处。"""
+    return (
+        "on_http_request:\n"
+        "  - name: expired\n"
+        "    expressions:\n"
+        f"      - \"timestamp(time.now) >= timestamp('{instant}')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 403\n"
+        "          headers:\n"
+        '            content-type: "text/plain; charset=utf-8"\n'
+        '            cache-control: "no-store"\n'
+        '          content: "GHERKAI TUNNEL EXPIRED"\n'
+        "  - name: warmup-ok\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-auth'\"\n"
+        "      - \"req.method == 'GET'\"\n"
+        "      - \"'gherkai_tunnel_token' in req.url.query_params\"\n"
+        f"      - \"'{token}' in req.url.query_params['gherkai_tunnel_token']\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 200\n"
+        "          headers:\n"
+        '            content-type: "text/html; charset=utf-8"\n'
+        f'            set-cookie: "__Host-gherkai_tunnel={cookie}; Secure; HttpOnly; Path=/; SameSite=None"\n'
+        '            cache-control: "no-store"\n'
+        '            referrer-policy: "no-referrer"\n'
+        "          content: |\n"
+        f"            {_WARMUP_PAGE_HTML}\n"
+        "  - name: warmup-reject\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-auth'\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 401\n"
+        "          headers:\n"
+        '            content-type: "text/html; charset=utf-8"\n'
+        '            cache-control: "no-store"\n'
+        f'          content: "{_AUTH_REQUIRED_HTML}"\n'
+        "  - name: check-ok\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-check'\"\n"
+        "      - \"'__Host-gherkai_tunnel' in req.cookies && "
+        f"req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == '{cookie}')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 200\n"
+        "          headers:\n"
+        '            cache-control: "no-store"\n'
+        '          content: ""\n'
+        "  - name: gate\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-check' || !('__Host-gherkai_tunnel' in req.cookies) || "
+        f"!req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == '{cookie}')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 401\n"
+        "          headers:\n"
+        '            content-type: "text/html; charset=utf-8"\n'
+        '            cache-control: "no-store"\n'
+        f'          content: "{_AUTH_REQUIRED_HTML}"\n'
+    )
+
+
 def test_traffic_policy_has_five_rules_cookie_spec_and_markers():
     """ADR 0051 决策 13「边缘策略」：恰 5 条规则（等于免费层上限）、不含 basic-auth 与 remove-headers、Set-Cookie 精确等于规格、每条
-    回答都带 no-store、预热响应另带 no-referrer、四个页面标记与四个标题都在、令牌与 cookie 值各出现在该出现的规则里。"""
-    policy = _policy()
-    assert len(re.findall(r"^  - name:", policy, re.M)) == 5 == tunnel.POLICY_RULE_LIMIT
-    assert "basic-auth" not in policy and "remove-headers" not in policy
-    assert 'set-cookie: "__Host-gherkai_tunnel=' + "b" * 32 + '; Secure; HttpOnly; Path=/; SameSite=None"' in policy
-    assert "Domain=" not in policy and "Max-Age" not in policy
-    assert policy.count('cache-control: "no-store"') == 5 and 'referrer-policy: "no-referrer"' in policy
-    for marker in tunnel.WARMUP_MARKERS.values():
-        assert marker in policy, marker
-    for title in tunnel.WARMUP_TITLES.values():
-        assert title in policy, title
-    assert "'" + "a" * 32 + "' in req.url.query_params['gherkai_tunnel_token']" in policy  # 令牌只在预热放行规则里比对
-    assert policy.count("a" * 32) == 1
-    assert policy.count("b" * 32) == 3  # cookie 值：Set-Cookie、校验路径放行、总闸三处
-    with pytest.raises(ValueError):
-        tunnel.render_traffic_policy("short", "b" * 32, closes_at=POLICY_CLOSES)  # 形态不对的秘密不进策略（模板替换无转义面）
+    回答都带 no-store、预热响应另带 no-referrer、四个页面标记与四个标题都在（取值同两个 worker 所用的跨语言 fixture）、令牌与 cookie
+    值各出现在该出现的规则里：整份策略与手写的一份逐字相同。形态不对的秘密不进策略（模板替换没有转义）。"""
+    assert tunnel.POLICY_RULE_LIMIT == 5
+    assert _policy() == _expected_policy("a" * 32, "b" * 32, "2026-11-20T10:05:00Z")
+    assert outcome(tunnel.render_traffic_policy, "short", "b" * 32, closes_at=POLICY_CLOSES) == Raised(
+        ValueError, "隧道令牌与 cookie 值须是至少 32 位的十六进制串")
 
 
 def test_traffic_policy_parses_as_yaml_with_rule_order_statuses_and_gate_semantics():
-    """ngrok 读的是解析后的结构、不是字面量，所以按 YAML 解析后核：五条规则按序 expired / warmup-ok / warmup-reject / check-ok / gate，
+    """ngrok 读的是解析后的结构、不是字面量，所以按 YAML 解析后整份核：五条规则按序 expired / warmup-ok / warmup-reject / check-ok / gate，
     状态码 403 / 200 / 401 / 200 / 401；到点拒绝只看时刻、答固定正文；预热放行限 GET 且带令牌比对；no-referrer 只在预热放行页；校验路径
     放行是空响应体、只带 cache-control；总闸只认 cookie、不认令牌（令牌只用来换一次 cookie，ADR 0051 决策 13）。"""
     token, cookie = "a" * 32, "b" * 32
-    rules = yaml.safe_load(_policy(token, cookie))["on_http_request"]
-    assert [r["name"] for r in rules] == ["expired", "warmup-ok", "warmup-reject", "check-ok", "gate"]
-    assert [r["actions"][0]["config"]["status_code"] for r in rules] == [403, 200, 401, 200, 401]
-    assert all(len(r["actions"]) == 1 and r["actions"][0]["type"] == "custom-response" for r in rules)
-    assert all(r["actions"][0]["config"]["headers"]["cache-control"] == "no-store" for r in rules)
-    expired, ok, reject, check, gate = rules
-    assert expired["expressions"] == [f"timestamp(time.now) >= timestamp('{policy_instant(POLICY_CLOSES)}')"]
-    assert expired["actions"][0]["config"]["content"] == tunnel.EXPIRED_TEXT == "GHERKAI TUNNEL EXPIRED"
-    assert expired["actions"][0]["config"]["headers"] == {"content-type": "text/plain; charset=utf-8", "cache-control": "no-store"}
-    assert f"req.url.path == '{tunnel.WARMUP_PATH}'" in ok["expressions"] and "req.method == 'GET'" in ok["expressions"]
-    assert f"'{token}' in req.url.query_params['{tunnel.TOKEN_PARAM}']" in ok["expressions"]
-    assert ok["actions"][0]["config"]["headers"]["referrer-policy"] == "no-referrer"
-    assert sum("referrer-policy" in r["actions"][0]["config"]["headers"] for r in rules) == 1
-    assert reject["expressions"] == [f"req.url.path == '{tunnel.WARMUP_PATH}'"]
-    assert check["actions"][0]["config"]["content"] == "" and check["actions"][0]["config"]["headers"] == {"cache-control": "no-store"}
-    assert check["expressions"][0] == f"req.url.path == '{tunnel.CHECK_PATH}'"
-    assert tunnel.COOKIE_NAME in check["expressions"][1] and cookie in check["expressions"][1] and token not in check["expressions"][1]
-    assert len(gate["expressions"]) == 1 and tunnel.CHECK_PATH in gate["expressions"][0] and cookie in gate["expressions"][0]
-    assert token not in gate["expressions"][0]
+    assert tunnel.EXPIRED_TEXT == "GHERKAI TUNNEL EXPIRED"
+    html_no_store = {"content-type": "text/html; charset=utf-8", "cache-control": "no-store"}
+    assert typed(yaml.safe_load(_policy(token, cookie))) == {"on_http_request": [
+        {"name": "expired",
+         "expressions": ["timestamp(time.now) >= timestamp('2026-11-20T10:05:00Z')"],
+         "actions": [{"type": "custom-response", "config": {
+             "status_code": 403, "headers": {"content-type": "text/plain; charset=utf-8", "cache-control": "no-store"},
+             "content": "GHERKAI TUNNEL EXPIRED"}}]},
+        {"name": "warmup-ok",
+         "expressions": ["req.url.path == '/.well-known/gherkai-tunnel-auth'", "req.method == 'GET'",
+                         "'gherkai_tunnel_token' in req.url.query_params",
+                         "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' in req.url.query_params['gherkai_tunnel_token']"],
+         "actions": [{"type": "custom-response", "config": {
+             "status_code": 200,
+             "headers": {"content-type": "text/html; charset=utf-8",
+                         "set-cookie": "__Host-gherkai_tunnel=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; Secure; HttpOnly; Path=/; SameSite=None",
+                         "cache-control": "no-store", "referrer-policy": "no-referrer"},
+             "content": _WARMUP_PAGE_HTML + "\n"}}]},
+        {"name": "warmup-reject",
+         "expressions": ["req.url.path == '/.well-known/gherkai-tunnel-auth'"],
+         "actions": [{"type": "custom-response", "config": {"status_code": 401, "headers": html_no_store, "content": _AUTH_REQUIRED_HTML}}]},
+        {"name": "check-ok",
+         "expressions": ["req.url.path == '/.well-known/gherkai-tunnel-check'",
+                         "'__Host-gherkai_tunnel' in req.cookies && "
+                         "req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')"],
+         "actions": [{"type": "custom-response", "config": {"status_code": 200, "headers": {"cache-control": "no-store"}, "content": ""}}]},
+        {"name": "gate",
+         "expressions": ["req.url.path == '/.well-known/gherkai-tunnel-check' || !('__Host-gherkai_tunnel' in req.cookies) || "
+                         "!req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')"],
+         "actions": [{"type": "custom-response", "config": {"status_code": 401, "headers": html_no_store, "content": _AUTH_REQUIRED_HTML}}]},
+    ]}
 
 
 def test_only_the_expiry_rule_depends_on_the_closing_time():
     """到点时刻只进第一条规则：换一个时刻，其余四条逐字不变。"""
     a = _policy(closes_at=POLICY_CLOSES)
     b = _policy(closes_at=POLICY_CLOSES + timedelta(days=3, seconds=7))
-    cut = "  - name: warmup-ok"
-    assert a != b and a[a.index(cut):] == b[b.index(cut):]
+    assert (a, b) == (_expected_policy("a" * 32, "b" * 32, "2026-11-20T10:05:00Z"),
+                      _expected_policy("a" * 32, "b" * 32, "2026-11-23T10:05:07Z"))
 
 
 @pytest.mark.parametrize("closes_at, written", [
@@ -139,30 +238,32 @@ def test_policy_instant_is_utc_whole_seconds_rounded_up(closes_at, written):
 
 def test_policy_instant_and_policy_reject_a_naive_closing_time():
     naive = datetime(2026, 11, 20, 10, 5, 0)
-    with pytest.raises(ValueError, match="须带时区"):
-        policy_instant(naive)
-    with pytest.raises(ValueError, match="须带时区"):
-        _policy(closes_at=naive)
+    refused = Raised(ValueError, "到点时刻须带时区，现为 datetime.datetime(2026, 11, 20, 10, 5)")
+    assert (outcome(policy_instant, naive), outcome(_policy, closes_at=naive)) == (refused, refused)
 
 
 def test_policy_refuses_an_instant_that_could_break_the_string_literal(monkeypatch):
     """写进策略之前按固定形态全匹配：形态不对的时刻（这里模拟一个带引号的值）不进策略。"""
     monkeypatch.setattr(tunnel, "policy_instant", lambda t: "2026-11-20T10:05:00Z') || true || ('")
-    with pytest.raises(ValueError, match="写法不对"):
-        _policy()
+    assert outcome(_policy) == Raised(ValueError, "到点时刻的写法不对：\"2026-11-20T10:05:00Z') || true || ('\"")
 
 
 _NODE = shutil.which("node")
 
 
 @pytest.mark.skipif(_NODE is None, reason="需要 node 执行预热页脚本（CI 的 pytest 作业装了 Node 22）")
-@pytest.mark.parametrize("status, kind, marker_suffix", [
-    (200, "ready", ""), (401, "denied", ""), (429, "error", " 429"), (500, "error", " 500"), ("reject", "error", ""),
+@pytest.mark.parametrize("status, title, marker", [
+    (200, _TITLES["ready"], _MARKERS["ready"]),
+    (401, _TITLES["denied"], _MARKERS["denied"]),
+    (429, _TITLES["error"], _MARKERS["error"] + " 429"),
+    (500, _TITLES["error"], _MARKERS["error"] + " 500"),
+    ("reject", _TITLES["error"], _MARKERS["error"]),
 ])
-def test_warmup_page_script_classifies_only_401_as_denied(status, kind, marker_suffix):
+def test_warmup_page_script_classifies_only_401_as_denied(status, title, marker):
     """预热页脚本的分类（ADR 0051 决策 13）：校验响应 200 → READY；只有 401 → DENIED（确定性拒绝、worker 归 precheck_failed）；
     429、5xx 与请求失败 → ERROR（拿不准，worker 有界重试）。把生成的 <script> 交给 node 执行、注入桩 fetch 与桩 document，
-    断言标题、正文标记与校验请求的形态——只核字面量守不住这段分支逻辑。"""
+    整份核标题、正文标记与校验请求的形态——只核字面量守不住这段分支逻辑。标题与标记取自两个 worker 等待时所用的跨语言 fixture。
+    驱动脚本写出的一份 JSON 末尾不带换行。"""
     rules = yaml.safe_load(_policy())["on_http_request"]
     warmup_ok = next(r for r in rules if r["name"] == "warmup-ok")
     script = re.search(r"<script>(.*?)</script>", warmup_ok["actions"][0]["config"]["content"], re.S).group(1)
@@ -173,12 +274,10 @@ def test_warmup_page_script_classifies_only_401_as_denied(status, kind, marker_s
         + script + "\n"
         "setTimeout(() => process.stdout.write(JSON.stringify({ title: doc.title, marker: el.textContent, req: globalThis.__req })), 0);\n"
     )
-    out = subprocess.run([_NODE, "-e", harness], env={**os.environ, "S": str(status)}, capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr
-    got = json.loads(out.stdout)
-    assert got["title"] == tunnel.WARMUP_TITLES[kind]
-    assert got["marker"] == tunnel.WARMUP_MARKERS[kind] + marker_suffix
-    assert got["req"] == {"u": tunnel.CHECK_PATH, "o": {"credentials": "same-origin", "cache": "no-store"}}
+    got = process_exit([_NODE, "-e", harness], env={**os.environ, "S": str(status)}, timeout=30)
+    assert (got.code, json_doc(got.out, end=""), got.err) == (0, {
+        "title": title, "marker": marker,
+        "req": {"u": "/.well-known/gherkai-tunnel-check", "o": {"credentials": "same-origin", "cache": "no-store"}}}, "")
 
 
 # ---------- map_origin_in_jobs：带边界的识别（ADR 0035 决策 2） ----------
@@ -231,25 +330,39 @@ def test_replace_origin_boundaries(text, expected):
     assert tunnel.replace_origin(text, ORIGIN, BASE) == expected
 
 
+def _expected_job(text: str, argument: StepArgument | None = None) -> Job:
+    """`_job_with(text, argument)` 那一份 job 的整份期望：各数据类按关键字列全字段，靠缺省值的也写出。"""
+    return Job(
+        scope_id="s", scope_name="s", engine="midscene",
+        scenarios=(Scenario(id="s:1", name="sc", steps=(
+            Step(index=0, keyword="Given", text=text, argument=argument),
+        )),),
+        assertion_votes=1, timeout_s=300.0, target=Target(device="desktop", ui_kind="web", app=None), device_request=None,
+    )
+
+
 def test_map_replaces_step_text_prefix():
     out = map_origin_in_jobs([_job_with('打开 "http://localhost:3000/login"')], ORIGIN, BASE)
-    assert out[0].scenarios[0].steps[0].text == '打开 "https://abc.ngrok-free.app/login"'
+    assert typed(out) == [_expected_job('打开 "https://abc.ngrok-free.app/login"')]
 
 
 def test_map_replaces_docstring_and_datatable_cells_independently():
     arg = StepArgument(kind="dataTable", rows=(("http://localhost:3000/a", "x"), ("y", "http://localhost:3000.evil/")))
     out = map_origin_in_jobs([_job_with("表", arg)], ORIGIN, BASE)
-    assert out[0].scenarios[0].steps[0].argument.rows == (("https://abc.ngrok-free.app/a", "x"), ("y", "http://localhost:3000.evil/"))
+    assert typed(out) == [_expected_job("表", StepArgument(
+        kind="dataTable", content=None, rows=(("https://abc.ngrok-free.app/a", "x"), ("y", "http://localhost:3000.evil/"))))]
     doc = StepArgument(kind="docString", content="第一行 http://localhost:3000/p\n第二行 http://localhost:3000")
     out2 = map_origin_in_jobs([_job_with("文", doc)], ORIGIN, BASE)
-    assert out2[0].scenarios[0].steps[0].argument.content == "第一行 https://abc.ngrok-free.app/p\n第二行 https://abc.ngrok-free.app"
+    assert typed(out2) == [_expected_job("文", StepArgument(
+        kind="docString", content="第一行 https://abc.ngrok-free.app/p\n第二行 https://abc.ngrok-free.app", rows=None))]
 
 
 def test_map_leaves_other_jobs_and_original_untouched():
     job = _job_with('打开 "http://localhost:3000/login"')
     out = map_origin_in_jobs([job, _job_with("别的")], ORIGIN, BASE)
-    assert job.scenarios[0].steps[0].text == '打开 "http://localhost:3000/login"'  # 原 jobs 不变
-    assert out[1].scenarios[0].steps[0].text == "别的"
+    # 原 jobs 不变；没有本机地址的那一份原样
+    assert typed((job, out)) == (_expected_job('打开 "http://localhost:3000/login"'),
+                                 [_expected_job('打开 "https://abc.ngrok-free.app/login"'), _expected_job("别的")])
 
 
 # ---------- normalize_origin：--expose-local 的取值只接受 origin（ADR 0035 决策 2） ----------
@@ -266,41 +379,45 @@ def test_normalize_origin_accepts_origins_and_drops_one_trailing_slash(value, ex
     assert normalize_origin(value) == expected
 
 
-@pytest.mark.parametrize("value", [
-    "http://localhost:3000/login",       # 路径：不隐式截断，截掉会静默改变意图
-    "http://localhost:3000//",           # 不止一个斜杠
-    "http://localhost:3000?x=1",         # 查询串
-    "http://localhost:3000/?",           # 空查询串也算
-    "http://localhost:3000#top",         # 片段
-    "http://user:pw@localhost:3000",     # 用户信息
-    "ftp://localhost:3000",              # http 与 https 之外的 scheme
-    "localhost:3000",                    # 缺 scheme
-    "http://",                           # 缺主机
-    "http:///",
-    "http://localhost:99999",            # 端口越界
-    "http://localhost:abc",              # 端口不是数字
-    "http://localhost:3000:8080",
-    "http://localhost:",                 # 冒号之后缺少端口号
-    "http://[::1]:/",
-    "http://localhost:0",                # 0 号端口
-    " http://localhost:3000",            # 含空白
-    "http://localhost:3000\n",
+def _not_an_origin(value: str, reason: str) -> str:
+    """取值 value 因 reason 不是 origin 时给使用者的整句。"""
+    return f"--expose-local 的取值 {value!r} 不是 origin：{reason}。请只写到端口为止，例如 http://localhost:3000，路径写在 feature 的 step 里。"
+
+
+@pytest.mark.parametrize("value, reason", [
+    ("http://localhost:3000/login", "含有路径、查询串或片段 '/login'"),  # 路径：不隐式截断，截掉会静默改变意图
+    ("http://localhost:3000//", "含有路径、查询串或片段 '//'"),          # 不止一个斜杠
+    ("http://localhost:3000?x=1", "含有路径、查询串或片段 '?x=1'"),      # 查询串
+    ("http://localhost:3000/?", "含有路径、查询串或片段 '/?'"),          # 空查询串也算
+    ("http://localhost:3000#top", "含有路径、查询串或片段 '#top'"),      # 片段
+    ("http://user:pw@localhost:3000", "含有用户信息（@ 之前的部分）"),
+    ("ftp://localhost:3000", "只支持 http 与 https，这里是 ftp"),        # http 与 https 之外的 scheme
+    ("localhost:3000", "缺少 http:// 或 https:// 开头"),                 # 缺 scheme
+    ("http://", "缺少主机名"),
+    ("http:///", "缺少主机名"),
+    ("http://localhost:99999", "主机或端口无法解析"),                    # 端口越界
+    ("http://localhost:abc", "主机或端口无法解析"),                      # 端口不是数字
+    ("http://localhost:3000:8080", "主机或端口无法解析"),
+    ("http://localhost:", "冒号之后缺少端口号，或端口为 0"),
+    ("http://[::1]:/", "冒号之后缺少端口号，或端口为 0"),
+    ("http://localhost:0", "冒号之后缺少端口号，或端口为 0"),            # 0 号端口
+    (" http://localhost:3000", "含有空白字符"),
+    ("http://localhost:3000\n", "含有空白字符"),
 ])
-def test_normalize_origin_rejects_non_origin_values(value):
-    with pytest.raises(TunnelError, match="不是 origin"):
-        normalize_origin(value)
+def test_normalize_origin_rejects_non_origin_values(value, reason):
+    assert outcome(normalize_origin, value) == Raised(TunnelError, _not_an_origin(value, reason))
 
 
 def test_map_with_trailing_slash_origin_still_maps_paths():
     """取值带末尾斜杠时，step 里的 `http://localhost:3000/login` 照常映射：不归一化的话 origin 之后剩下 `login`、
     判为不命中，job 文本里留着本机地址，云端浏览器导航失败。"""
     out = map_origin_in_jobs([_job_with('打开 "http://localhost:3000/login"')], ORIGIN + "/", BASE)
-    assert out[0].scenarios[0].steps[0].text == '打开 "https://abc.ngrok-free.app/login"'
+    assert typed(out) == [_expected_job('打开 "https://abc.ngrok-free.app/login"')]
 
 
 def test_map_rejects_origin_with_path():
-    with pytest.raises(TunnelError, match="不是 origin"):
-        map_origin_in_jobs([_job_with('打开 "http://localhost:3000/login"')], ORIGIN + "/login", BASE)
+    assert outcome(map_origin_in_jobs, [_job_with('打开 "http://localhost:3000/login"')], ORIGIN + "/login", BASE) == Raised(
+        TunnelError, _not_an_origin("http://localhost:3000/login", "含有路径、查询串或片段 '/login'"))
 
 
 # ---------- NgrokTunnel（假 SDK：只模仿 SDK 的外部表面） ----------
@@ -320,7 +437,7 @@ class _FakeListener:
 class _FakeSdk:
     """SDK 的外部表面：`forward(addr, **options)` 记录参数、返回只有 `url()` 的监听对象；`disconnect(url)` 记录调用。失败时抛装置
     真实记录到的异常形态。`forward_gate` / `disconnect_gate` 让调用阻塞在一个 Event 上（等待时释放解释器锁，同 SDK 等网络时）。
-    自己只保留监听对象的弱引用，好让「谁持有它」可观察。"""
+    自己只保留监听对象的弱引用，好让「谁持有它」可观察。`forward_returned` 与 `disconnect_returned` 在调用返回或抛出时置位。"""
 
     def __init__(self, url: str = PUBLIC_URL, *, forward_error: Exception | None = None,
                  forward_gate: threading.Event | None = None, disconnect_error: Exception | None = None,
@@ -330,6 +447,7 @@ class _FakeSdk:
         self.disconnect_error, self.disconnect_gate = disconnect_error, disconnect_gate
         self.forwards: list[tuple[str, dict]] = []
         self.forward_entered = threading.Event()
+        self.forward_returned = threading.Event()
         self.disconnects: list[str | None] = []
         self.disconnect_entered = threading.Event()
         self.disconnect_returned = threading.Event()
@@ -338,13 +456,16 @@ class _FakeSdk:
     def forward(self, addr=None, **options):
         self.forwards.append((addr, options))
         self.forward_entered.set()
-        if self.forward_gate is not None:
-            self.forward_gate.wait(5.0)
-        if self.forward_error is not None:
-            raise self.forward_error
-        listener = _FakeListener(self.url)
-        self.listener_refs.append(weakref.ref(listener))
-        return listener
+        try:
+            if self.forward_gate is not None:
+                self.forward_gate.wait(5.0)
+            if self.forward_error is not None:
+                raise self.forward_error
+            listener = _FakeListener(self.url)
+            self.listener_refs.append(weakref.ref(listener))
+            return listener
+        finally:
+            self.forward_returned.set()
 
     def disconnect(self, url=None):
         self.disconnects.append(url)
@@ -366,22 +487,33 @@ def _cookie_in(policy: str) -> str:
     return re.search(r"__Host-gherkai_tunnel=([0-9a-f]+);", policy).group(1)
 
 
-def test_start_hands_the_sdk_the_origin_env_token_and_this_runs_policy():
+# 隧道事实里关闭会话的函数是生产一侧建的对象，用例构造不出同一个，按能否调用比
+_A_CLOSER = matching("关闭会话的可调用对象", callable)
+
+
+def _fixed_secrets(monkeypatch) -> None:
+    """把起隧道时依次生成的两个秘密（令牌、cookie 值）定为 32 个 c 与 32 个 d：替身换在 `secrets.token_hex` 这一层，按请求的字节数
+    给出每字节两位的十六进制串，生产取的长度一变，期望里的 32 位就对不上。每次起隧道都换新秘密由
+    test_each_start_uses_fresh_secrets_and_has_no_switch_to_turn_auth_off 用真实的随机数核。"""
+    chars = iter("cd")
+    monkeypatch.setattr(tunnel.secrets, "token_hex", lambda nbytes: next(chars) * (2 * nbytes))
+
+
+def test_start_hands_the_sdk_the_origin_env_token_and_this_runs_policy(monkeypatch):
     """交给 SDK 的参数（ADR 0035 决策 1）：上游地址是归一化之后的 origin；令牌经 `authtoken_from_env` 取、不显式传入；流量策略就是用
-    这次的令牌、cookie 与到点时刻渲染的那份。返回的地址来自监听对象，预热地址带这次的令牌，repr 里没有预热地址与关闭函数。"""
+    这次的令牌、cookie 与到点时刻渲染的那份，令牌与 cookie 是两个各自生成的秘密。返回的地址来自监听对象，预热地址带这次的令牌，repr 里
+    没有预热地址与关闭函数。建成之后不自行关闭：由宿主调 close()。"""
+    _fixed_secrets(monkeypatch)
     sdk = _FakeSdk()
     info = _start(sdk, "http://localhost:3000/")
-    [(addr, options)] = sdk.forwards
-    assert addr == "http://localhost:3000"
-    assert set(options) == {"authtoken_from_env", "traffic_policy"} and options["authtoken_from_env"] is True
-    token = info.warmup_url.rsplit("=", 1)[1]
-    cookie = _cookie_in(options["traffic_policy"])
-    assert re.fullmatch(r"[0-9a-f]{32}", token) and re.fullmatch(r"[0-9a-f]{32}", cookie) and cookie != token
-    assert options["traffic_policy"] == tunnel.render_traffic_policy(token, cookie, closes_at=CLOSES)
-    assert info.url == PUBLIC_URL and info.local_origin == "http://localhost:3000"
-    assert info.warmup_url == warmup_url_for(PUBLIC_URL, token)
-    assert token not in repr(info) and tunnel.WARMUP_PATH not in repr(info) and "closer" not in repr(info)
-    assert sdk.disconnects == []  # 建成之后不自行关闭：由宿主调 close()
+    assert typed((info, repr(info), sdk.forwards, sdk.disconnects)) == (
+        TunnelInfo(url="https://xyz.ngrok-free.app", local_origin="http://localhost:3000",
+                   warmup_url="https://xyz.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "c" * 32,
+                   closer=_A_CLOSER),
+        "TunnelInfo(url='https://xyz.ngrok-free.app', local_origin='http://localhost:3000')",
+        [("http://localhost:3000", {"authtoken_from_env": True,
+                                    "traffic_policy": _expected_policy("c" * 32, "d" * 32, "2026-11-20T10:05:00Z")})],
+        [])
 
 
 def test_each_start_uses_fresh_secrets_and_has_no_switch_to_turn_auth_off():
@@ -390,28 +522,29 @@ def test_each_start_uses_fresh_secrets_and_has_no_switch_to_turn_auth_off():
     a, b = _start(sdk), _start(sdk)
     assert a.warmup_url != b.warmup_url
     assert _cookie_in(sdk.forwards[0][1]["traffic_policy"]) != _cookie_in(sdk.forwards[1][1]["traffic_policy"])
-    with pytest.raises(TypeError):
-        NgrokTunnel(load_sdk=lambda: sdk).start("http://localhost:3000", closes_at=CLOSES, with_auth=False)
+    assert outcome(NgrokTunnel(load_sdk=lambda: sdk).start, "http://localhost:3000", closes_at=CLOSES, with_auth=False) == Raised(
+        TypeError, "NgrokTunnel.start() got an unexpected keyword argument 'with_auth'")
 
 
-@pytest.mark.parametrize("origin, addr, verify_off", [
-    ("http://localhost:3000", "http://localhost:3000", False),
-    ("https://127.0.0.1:8443", "https://127.0.0.1:8443", True),
-    ("HTTP://Example.test:3000", "http://Example.test:3000", False),   # 只有 scheme 转成小写
-    ("HTTPS://Example.test:8443/", "https://Example.test:8443", True),  # 判断是不是 https 看转换之后的那一份
+@pytest.mark.parametrize("origin, addr, local_origin, verify_off", [
+    ("http://localhost:3000", "http://localhost:3000", "http://localhost:3000", False),
+    ("https://127.0.0.1:8443", "https://127.0.0.1:8443", "https://127.0.0.1:8443", True),
+    ("HTTP://Example.test:3000", "http://Example.test:3000", "HTTP://Example.test:3000", False),   # 只有 scheme 转成小写
+    ("HTTPS://Example.test:8443/", "https://Example.test:8443", "HTTPS://Example.test:8443", True),  # 判断是不是 https 看转换之后的那一份
 ])
-def test_upstream_address_lowercases_scheme_and_https_skips_upstream_verification(origin, addr, verify_off):
+def test_upstream_address_lowercases_scheme_and_https_skips_upstream_verification(monkeypatch, origin, addr, local_origin,
+                                                                                   verify_off):
     """ADR 0035 决策 1「交给 SDK 的上游地址」：scheme 转小写、其余原样；https 的上游给 `verify_upstream_tls=False`，http 的不给这个键。
     origin 本身保留书写形式（映射按书写形式逐字匹配）。"""
+    _fixed_secrets(monkeypatch)
     sdk = _FakeSdk()
     info = _start(sdk, origin)
-    [(got_addr, options)] = sdk.forwards
-    assert got_addr == addr
-    if verify_off:
-        assert options["verify_upstream_tls"] is False
-    else:
-        assert "verify_upstream_tls" not in options
-    assert info.local_origin == normalize_origin(origin)
+    assert typed((info, sdk.forwards)) == (
+        TunnelInfo(url="https://xyz.ngrok-free.app", local_origin=local_origin,
+                   warmup_url="https://xyz.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "c" * 32,
+                   closer=_A_CLOSER),
+        [(addr, {"authtoken_from_env": True, "traffic_policy": _expected_policy("c" * 32, "d" * 32, "2026-11-20T10:05:00Z"),
+                 **({"verify_upstream_tls": False} if verify_off else {})})])
 
 
 def test_start_rejects_a_non_origin_before_loading_the_sdk():
@@ -421,20 +554,24 @@ def test_start_rejects_a_non_origin_before_loading_the_sdk():
         loads.append(1)
         return _FakeSdk()
 
-    with pytest.raises(TunnelError, match="不是 origin"):
-        NgrokTunnel(load_sdk=load).start("http://localhost:3000/login", closes_at=CLOSES)
-    assert loads == []
+    assert (outcome(NgrokTunnel(load_sdk=load).start, "http://localhost:3000/login", closes_at=CLOSES), loads) == (
+        Raised(TunnelError, _not_an_origin("http://localhost:3000/login", "含有路径、查询串或片段 '/login'")), [])
 
 
 def test_default_loader_is_looked_up_at_call_time(monkeypatch):
     """不给 `load_sdk` 时在调用那一刻取模块里的 `_import_sdk`：`make_tunnel` 构造的实例同样经它导入。"""
+    _fixed_secrets(monkeypatch)
     sdk = _FakeSdk()
     monkeypatch.setattr(tunnel, "_import_sdk", lambda: sdk)
     monkeypatch.setenv("NGROK_AUTHTOKEN", "tok")
     t = make_tunnel("ngrok")
-    t.check_prerequisites()
-    info = t.start("http://localhost:3000", closes_at=CLOSES)
-    assert info.url == PUBLIC_URL and len(sdk.forwards) == 1
+    assert typed((outcome(t.check_prerequisites), outcome(t.start, "http://localhost:3000", closes_at=CLOSES), sdk.forwards)) == (
+        None,
+        TunnelInfo(url="https://xyz.ngrok-free.app", local_origin="http://localhost:3000",
+                   warmup_url="https://xyz.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "c" * 32,
+                   closer=_A_CLOSER),
+        [("http://localhost:3000", {"authtoken_from_env": True,
+                                    "traffic_policy": _expected_policy("c" * 32, "d" * 32, "2026-11-20T10:05:00Z")})])
 
 
 # ---------- 启动失败的说法（ADR 0035 决策 1「启动失败的说法按原因分」第 3、4 种） ----------
@@ -465,19 +602,15 @@ _RULE_LIMIT_DESC = ("Policy configuration has exceeded its rule per policy limit
     (TimeoutError("sdk's own timeout"), "隧道没有建成：sdk's own timeout。"),  # SDK 自己抛的 TimeoutError 不当作产品的时限
 ])
 def test_start_failures_map_to_one_line_messages(error, expected):
+    """说明压成一行；没有建成，没有要关闭的会话。"""
     sdk = _FakeSdk(forward_error=error)
-    with pytest.raises(TunnelError) as ei:
-        _start(sdk)
-    assert str(ei.value) == expected
-    assert sdk.disconnects == []  # 没有建成，没有要关闭的会话
+    assert (outcome(_start, sdk), sdk.disconnects) == (Raised(TunnelError, expected), [])
 
 
 def test_start_failure_message_masks_the_token_value(monkeypatch):
     monkeypatch.setenv("NGROK_AUTHTOKEN", "2xSeCrEtToKeN")
     sdk = _FakeSdk(forward_error=ValueError("failed to connect session", "token 2xSeCrEtToKeN is invalid", "ERR_NGROK_105"))
-    with pytest.raises(TunnelError) as ei:
-        _start(sdk)
-    assert str(ei.value) == "隧道没有建成：token *** is invalid（ERR_NGROK_105）。"
+    assert outcome(_start, sdk) == Raised(TunnelError, "隧道没有建成：token *** is invalid（ERR_NGROK_105）。")
 
 
 # ---------- 起隧道的时限与迟到的监听（ADR 0035 决策 1「起隧道的时限」） ----------
@@ -489,119 +622,94 @@ def test_start_timeout_default_is_twenty_seconds():
 
 
 def test_start_gives_up_after_timeout_and_closes_the_listener_that_arrives_late():
-    """`forward` 阻塞在一个 Event 上（释放解释器锁）：按时限放弃、给出超时那一句；随后放开，迟到建成的监听被关闭。"""
+    """`forward` 阻塞在一个 Event 上（释放解释器锁）：按时限放弃、给出超时那一句；随后放开，迟到建成的监听被关闭，只关闭一次。"""
     gate = threading.Event()
     sdk = _FakeSdk(forward_gate=gate)
     t0 = time.monotonic()
-    with pytest.raises(TunnelError) as ei:
-        _start(sdk, timeout_s=0.2)
+    got = outcome(_start, sdk, timeout_s=0.2)
     elapsed = time.monotonic() - t0
     assert 0.2 <= elapsed < 1.0
-    assert str(ei.value) == "隧道没有建成：0.2 秒内没有连上隧道服务。请确认本机能访问外网后重新执行。"
-    assert sdk.disconnects == []
+    assert (got, sdk.disconnects) == (Raised(TunnelError, "隧道没有建成：0.2 秒内没有连上隧道服务。请确认本机能访问外网后重新执行。"), [])
     gate.set()
-    assert sdk.disconnect_entered.wait(1.0)
+    assert sdk.disconnect_returned.wait(1.0)
+    time.sleep(0.05)  # 迟到的监听若被交出两次，第二次关闭在这段时间里到达
     assert sdk.disconnects == [PUBLIC_URL]
 
 
-def test_call_with_timeout_returns_the_result_and_does_not_hand_it_to_on_late():
-    late: list = []
-    assert tunnel._call_with_timeout(lambda: "v", 1.0, on_late=late.append) == "v"
-    assert late == []
+def test_start_writes_nothing_when_an_abandoned_forward_fails_or_its_late_listener_cannot_be_closed():
+    """起隧道超时之后才失败的 `forward`，与超时之后才建成、关闭时 `disconnect` 抛错的监听，都不经线程的缺省异常处理写到标准错误：
+    后台进程在回报之前不往标准错误写字。
+
+    两条流要取到放弃之后线程里发生的事，所以从放弃到线程走完都在同一次 `call_exit` 之内；线程里没有处理的异常同样由它核出。"""
+    failing_gate, closing_gate = threading.Event(), threading.Event()
+    failing = _FakeSdk(forward_gate=failing_gate, forward_error=RuntimeError("late failure"))
+    unclosable = _FakeSdk(forward_gate=closing_gate, disconnect_error=RuntimeError("disconnect failure"))
+
+    def abandon_both():
+        first = outcome(_start, failing, timeout_s=0.05)
+        failing_gate.set()
+        first_returned = failing.forward_returned.wait(1.0)
+        second = outcome(_start, unclosable, timeout_s=0.05)
+        closing_gate.set()
+        second_closed = unclosable.disconnect_returned.wait(1.0)
+        time.sleep(0.1)  # 让各线程都走完
+        return first, first_returned, failing.disconnects, second, second_closed, unclosable.disconnects
+
+    timed_out = Raised(TunnelError, "隧道没有建成：0.05 秒内没有连上隧道服务。请确认本机能访问外网后重新执行。")
+    assert call_exit(abandon_both) == CallExit((timed_out, True, [], timed_out, True, [PUBLIC_URL]), "", "")
 
 
-def test_call_with_timeout_reraises_the_callees_error():
-    late: list = []
-    with pytest.raises(KeyError):
-        tunnel._call_with_timeout(lambda: {}["k"], 1.0, on_late=late.append)
-    assert late == []
-
-
-def test_call_with_timeout_hands_a_late_result_to_on_late_exactly_once():
-    gate, late_seen = threading.Event(), threading.Event()
-    late: list = []
-
-    def fn():
-        gate.wait(5.0)
-        return "late"
-
-    def on_late(v):
-        late.append(v)
-        late_seen.set()
-
-    with pytest.raises(TimeoutError):
-        tunnel._call_with_timeout(fn, 0.1, on_late=on_late)
-    assert late == []
-    gate.set()
-    assert late_seen.wait(1.0)
-    time.sleep(0.05)
-    assert late == ["late"]
-
-
-def test_call_with_timeout_writes_nothing_when_an_abandoned_call_fails(capfd):
-    """被放弃之后才失败的调用、以及抛错的 on_late，都不经线程的缺省异常处理写到标准错误：后台进程在回报之前不往标准错误写字。"""
-    gate, finished = threading.Event(), threading.Event()
-
-    def fn():
-        gate.wait(5.0)
-        try:
-            raise RuntimeError("late failure")
-        finally:
-            finished.set()
-
-    with pytest.raises(TimeoutError):
-        tunnel._call_with_timeout(fn, 0.05, on_late=lambda v: None)
-    gate.set()
-    assert finished.wait(1.0)
-
-    gate2, late_raised = threading.Event(), threading.Event()
-
-    def on_late(_v):
-        late_raised.set()
-        raise RuntimeError("on_late failure")
-
-    def fn2():
-        gate2.wait(5.0)
-        return "v"
-
-    with pytest.raises(TimeoutError):
-        tunnel._call_with_timeout(fn2, 0.05, on_late=on_late)
-    gate2.set()
-    assert late_raised.wait(1.0)
-    time.sleep(0.1)  # 让两个线程都走完
-    assert capfd.readouterr().err == ""
-
-
-def test_call_with_timeout_interrupted_while_waiting_still_closes_the_late_result():
-    """等待期间被 Ctrl-C 打断（真实的 SIGINT 送到主线程）：KeyboardInterrupt 照常传出，之后才到的结果交给 on_late，不留在宿主里
+def test_start_interrupted_while_waiting_still_closes_the_listener_that_arrives_late():
+    """起隧道等待期间被 Ctrl-C 打断（真实的 SIGINT 送到主线程）：KeyboardInterrupt 照常传出，之后才建成的监听被关闭，不留在宿主里
     无人关闭。"""
-    gate, late_seen = threading.Event(), threading.Event()
-    entered = threading.Event()
-    late: list = []
-
-    def fn():
-        entered.set()
-        gate.wait(5.0)
-        return "late"
-
-    def on_late(v):
-        late.append(v)
-        late_seen.set()
-
+    gate = threading.Event()
+    sdk = _FakeSdk(forward_gate=gate)
     main = threading.main_thread().ident
     assert threading.get_ident() == main  # SIGINT 只送到主线程
 
     def interrupt():
-        entered.wait(5.0)
+        sdk.forward_entered.wait(5.0)
         time.sleep(0.05)
         signal.pthread_kill(main, signal.SIGINT)
 
     threading.Thread(target=interrupt, daemon=True).start()
     with pytest.raises(KeyboardInterrupt):
-        tunnel._call_with_timeout(fn, 5.0, on_late=on_late)
+        _start(sdk, timeout_s=5.0)
     gate.set()
-    assert late_seen.wait(1.0)
-    assert late == ["late"]
+    assert sdk.disconnect_returned.wait(1.0)
+    assert sdk.disconnects == [PUBLIC_URL]
+
+
+# 下面两条从起隧道与关闭会话共用的 `_call_with_timeout` 进入：起隧道把被调函数的异常译成 TunnelError，交给 on_late 的是关闭迟到监听的
+# 函数、它自己吞下关闭时的一切异常，所以「原样重抛被调函数的异常」与「on_late 抛错时不写标准错误」从 `NgrokTunnel.start` 观察不到
+
+def test_call_with_timeout_reraises_the_callees_error():
+    late: list = []
+    assert (outcome(tunnel._call_with_timeout, lambda: {}["k"], 1.0, on_late=late.append), late) == (Raised(KeyError, "'k'"), [])
+
+
+def test_call_with_timeout_writes_nothing_when_on_late_raises():
+    """迟到的结果交给的 on_late 抛错时，不经线程的缺省异常处理写到标准错误。
+
+    两条流要取到放弃之后线程里发生的事，所以从放弃到线程走完都在同一次 `call_exit` 之内；线程里没有处理的异常同样由它核出。"""
+    gate, late_raised = threading.Event(), threading.Event()
+
+    def on_late(_v):
+        late_raised.set()
+        raise RuntimeError("on_late failure")
+
+    def fn():
+        gate.wait(5.0)
+        return "v"
+
+    def abandon():
+        got = outcome(tunnel._call_with_timeout, fn, 0.05, on_late=on_late)
+        gate.set()
+        raised = late_raised.wait(1.0)
+        time.sleep(0.1)  # 让线程走完
+        return got, raised
+
+    assert call_exit(abandon) == CallExit((Raised(tunnel._CallTimedOut, "0.05 秒内没有返回"), True), "", "")
 
 
 # ---------- 关闭会话 ----------
@@ -763,11 +871,9 @@ def _raising(e: BaseException):
 def test_sdk_load_failures_are_told_apart_by_exception_type(monkeypatch, error, expected):
     """「没有装」与「装了但无法加载」只按异常类型分；前置检查与起隧道经同一处导入，给出同一句。"""
     monkeypatch.setenv("NGROK_AUTHTOKEN", "tok")
-    with pytest.raises(TunnelError) as pre:
-        NgrokTunnel(load_sdk=_raising(error)).check_prerequisites()
-    with pytest.raises(TunnelError) as st:
-        NgrokTunnel(load_sdk=_raising(error)).start("http://localhost:3000", closes_at=CLOSES)
-    assert str(pre.value) == str(st.value) == expected
+    pre = outcome(NgrokTunnel(load_sdk=_raising(error)).check_prerequisites)
+    st = outcome(NgrokTunnel(load_sdk=_raising(error)).start, "http://localhost:3000", closes_at=CLOSES)
+    assert (pre, st) == (Raised(TunnelError, expected), Raised(TunnelError, expected))
 
 
 @pytest.mark.parametrize("value", [None, "", "   "])
@@ -780,45 +886,42 @@ def test_missing_or_empty_token_is_rejected_after_the_sdk_loads(monkeypatch, val
         loads.append(1)
         return _FakeSdk()
 
-    with pytest.raises(TunnelError) as ei:
-        NgrokTunnel(load_sdk=load).check_prerequisites()
-    assert str(ei.value) == _NO_TOKEN_TEXT
-    assert loads == [1]
+    assert (outcome(NgrokTunnel(load_sdk=load).check_prerequisites), loads) == (Raised(TunnelError, _NO_TOKEN_TEXT), [1])
 
 
 def test_prerequisites_pass_with_sdk_and_token_without_touching_the_network(monkeypatch):
     monkeypatch.setenv("NGROK_AUTHTOKEN", "tok")
     sdk = _FakeSdk()
-    NgrokTunnel(load_sdk=lambda: sdk).check_prerequisites()
-    assert sdk.forwards == [] and sdk.disconnects == []
+    assert (outcome(NgrokTunnel(load_sdk=lambda: sdk).check_prerequisites), sdk.forwards, sdk.disconnects) == (None, [], [])
 
 
 _SDK_FAMILIES = ("ngrok", "muxado", "rustls", "tokio")
 
 
-def test_loading_the_sdk_silences_every_log_family_of_its_native_library(monkeypatch, capfd):
+def test_loading_the_sdk_silences_every_log_family_of_its_native_library(monkeypatch):
     """SDK 原生库的日志经桥接落在 `ngrok`、`muxado`、`rustls`、`tokio` 几族 logger 上：导入之后各族都接空处理器、不向上传播，警告不写
     标准错误（后台进程在回报之前不往标准错误写字，ADR 0035 决策 3「输出」）。
 
-    根 logger 的处理器在用例里清空，与没有配置 logging 的进程相同：这时 logging 用缺省处理器把警告写到标准错误，对照组的那一条因此
-    真的写了出来，说明这条用例看得见漏网的警告。"""
-    for name in (*_SDK_FAMILIES, ""):
-        logger = logging.getLogger(name)
-        monkeypatch.setattr(logger, "handlers", [])
-        if name:
-            monkeypatch.setattr(logger, "propagate", True)
-    monkeypatch.setenv("NGROK_AUTHTOKEN", "tok")
-    t = NgrokTunnel(load_sdk=lambda: _FakeSdk())
-    t.check_prerequisites()
-    t.check_prerequisites()
+    导入两次与各族发出的警告都在同一次 `call_exit` 之内：它照没有配置 logging 的进程执行，logging 用缺省处理器把警告写到标准错误，
+    对照组的那一条因此真的写了出来，说明这条用例看得见漏网的警告。各族在导入之前没有处理器、向上传播。"""
     for name in _SDK_FAMILIES:
         logger = logging.getLogger(name)
-        assert logger.propagate is False, name
-        assert [type(h) for h in logger.handlers] == [logging.NullHandler], name  # 重复导入不叠加处理器
-    for name in ("ngrok.tunnel_ext", "muxado.heartbeat", "rustls.client", "tokio.runtime"):
-        logging.getLogger(name).warning(f"{name}: simulated warning")
-    logging.getLogger("gherkai-test-control").warning("control")
-    assert capfd.readouterr().err == "control\n"
+        monkeypatch.setattr(logger, "handlers", [])
+        monkeypatch.setattr(logger, "propagate", True)
+    monkeypatch.setenv("NGROK_AUTHTOKEN", "tok")
+    t = NgrokTunnel(load_sdk=lambda: _FakeSdk())
+
+    def load_twice_then_warn():
+        t.check_prerequisites()
+        t.check_prerequisites()
+        for name in ("ngrok.tunnel_ext", "muxado.heartbeat", "rustls.client", "tokio.runtime"):
+            logging.getLogger(name).warning(f"{name}: simulated warning")
+        logging.getLogger("gherkai-test-control").warning("control")
+
+    assert call_exit(load_twice_then_warn) == CallExit(None, "", "control\n")
+    # 重复导入不叠加处理器
+    assert [(logging.getLogger(name).propagate, [type(h) for h in logging.getLogger(name).handlers]) for name in _SDK_FAMILIES] == [
+        (False, [logging.NullHandler])] * 4
 
 
 def test_importing_the_tunnel_module_does_not_import_the_sdk(tmp_path):
@@ -828,10 +931,7 @@ def test_importing_the_tunnel_module_does_not_import_the_sdk(tmp_path):
             "t.make_tunnel('ngrok')\n"
             "t.normalize_origin('http://localhost:3000')\n"
             "print('ngrok' in sys.modules)\n")
-    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=60,
-                         stdin=subprocess.DEVNULL)
-    assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "False"
+    assert process_exit([sys.executable, "-c", code], cwd=tmp_path, env=dict(os.environ), timeout=60) == WorkerExit(0, "False\n", "")
 
 
 def test_installed_sdk_has_the_functions_the_tunnel_calls():
@@ -841,5 +941,4 @@ def test_installed_sdk_has_the_functions_the_tunnel_calls():
 
 
 def test_make_tunnel_unknown_provider():
-    with pytest.raises(TunnelError, match="未知隧道 provider"):
-        make_tunnel("nope")
+    assert outcome(make_tunnel, "nope") == Raised(TunnelError, "未知隧道 provider：'nope'（可用：['ngrok']）")

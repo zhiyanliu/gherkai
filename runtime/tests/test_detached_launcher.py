@@ -21,13 +21,13 @@ from pathlib import Path
 import pytest
 
 from gherkai_core.adapters.event_log import SqliteEventLog
-from gherkai_core.errors import EventRecordWriteFailed
 from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.subprocess_engine import SubprocessEngine
-from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.model import (Job, JobResult, JobState, RunMeta, RunState, Scenario, ScenarioResult, ScopeStarted, Status, Step,
+                                StepResult, Votes)
 from gherkai_core.persist import result_without_record
-from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE, TRUNCATION_CHECK_HINT
+from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE, TRUNCATION_CHECK_HINT, EventRecord, TaskExited
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.serialize import instant_from_iso, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
@@ -35,7 +35,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime.detached import SubprocessLauncher, run_reconcile_loop
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import spawns  # noqa: E402
+from _exits import Raised, json_doc, matching, matching_text, outcome, spawns, tree, typed  # noqa: E402
 
 # 运行期限规则不介入的用例统一用的期限：远在任何真实时刻与假墙钟之后
 _FAR = "2999-01-01T00:00:00+00:00"
@@ -516,9 +516,8 @@ def test_the_assembled_run_store_cannot_create_a_run(tmp_path, lock_holder):
 
     parts = _assembled(lock_holder, tmp_path, _def("run-a"), region="us-east-1")
     other = _def("run-b")
-    with pytest.raises(RuntimeError):
-        parts.run_store.create_run(other, initial_run_state(other, started_at="t0"))
-    assert os.listdir(tmp_path) == ["run-a"]
+    assert (outcome(parts.run_store.create_run, other, initial_run_state(other, started_at="t0")), os.listdir(tmp_path)) == (
+        Raised(RuntimeError, "这个 LocalRunStore 没有注入锁的持有者，不能建 run：只有推进 run 的进程构造带持有者的 store"), ["run-a"])
     assert parts.run_store.try_claim_job("run-a", "a", claimed_at="2026-07-19T00:00:00+00:00") is True
 
 
@@ -575,11 +574,12 @@ def test_advance_local_run_uses_the_definition_it_is_given_not_the_record(tmp_pa
     from gherkai_runtime import compose, detached
 
     meta = _def("run-mem", max_concurrency=1)
+    started_at = compose.now_iso()
     LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder).create_run(
-        meta, initial_run_state(meta, started_at=compose.now_iso()))
+        meta, initial_run_state(meta, started_at=started_at))
     (tmp_path / "run-mem" / "run_meta.json").write_text("{写坏了", encoding="utf-8")
-    with pytest.raises(DefinitionContractError):  # 前提：此后从记录读回必然失败
-        LocalRunStore(tmp_path).load_run_meta("run-mem")
+    # 前提：此后从记录读回必然失败
+    assert outcome(LocalRunStore(tmp_path).load_run_meta, "run-mem") == Raised(DefinitionContractError, "definition 不是合法的 JSON")
     monkeypatch.setenv("AWS_REGION", "us-test-9")
     env = {**os.environ, "WORKER_MODE": "pass"}
     monkeypatch.setattr(compose, "build_engines",
@@ -590,9 +590,28 @@ def test_advance_local_run_uses_the_definition_it_is_given_not_the_record(tmp_pa
     detached.advance_local_run(parts, meta, poll_interval_s=0.01)
 
     state = LocalRunStore(tmp_path).load_run_state("run-mem")
-    assert (state.status, state.jobs["a"].status) == (Status.PASSED, Status.PASSED)
-    assert LocalResultStore(tmp_path).load_job_result("run-mem", state.jobs["a"].result_id).status == Status.PASSED
-    assert (tmp_path / "run-mem" / "manifest.json").exists() and (tmp_path / "run-mem" / "index.html").exists()
+    # 认领与结束的时刻取自真实的钟：只核它们是建 run 之后的时刻；点名的标识每次保存新生成，按它的形态比；已处理到的序号 7 是
+    # echo_worker 在 pass 模式下的最后一个事件
+    after_start = matching("<建 run 之后的时刻>", lambda t: datetime.fromisoformat(t) >= datetime.fromisoformat(started_at))
+    assert typed(state) == RunState(
+        run_id="run-mem", status=Status.PASSED,
+        jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id="echo-sess", claimed_at=after_start,
+                            result_id=matching_text("[0-9a-f]{16}"), message=None)},
+        started_at=started_at, ended_at=after_start, high_water_mark=7, message=None, claim_count=1)
+    # 终态点名的明细：job 是运行定义里的那一个；耗时是真实的，只核它是非负的毫秒数
+    elapsed = matching("<非负的耗时（毫秒）>", lambda ms: isinstance(ms, float) and ms >= 0)
+    passed = [StepResult(index=i, status=Status.PASSED, duration_ms=None, votes=votes, error_type=None, message=None,
+                         report_refs=(), shortcircuited=False)
+              for i, votes in ((0, None), (1, None), (2, Votes(yes=3, total=3)))]
+    assert typed(LocalResultStore(tmp_path).load_job_result("run-mem", state.jobs["a"].result_id)) == JobResult(
+        job=meta.jobs[0], status=Status.PASSED,
+        scenarios=[ScenarioResult(scenario_id="a:0", status=Status.PASSED, steps=passed, duration_ms=elapsed, report_refs=())],
+        session_id="echo-sess", total_tokens=None, total_time_worked_s=None, duration_ms=elapsed, report_refs=(), error_type=None,
+        message=None, sessions=[], device_observed_s=None, device_observed_missing=None)
+    # 报告与清单照常生成（内容由报告模块的用例核）
+    assert sorted(tree(tmp_path / "run-mem")) == [
+        ".", ".runstate.lock", "events.db", "index.html", "jobs", f"jobs/{state.jobs['a'].result_id}.json", "manifest.json",
+        "run_meta.json", "run_state.json"]
 
 
 @pytest.mark.parametrize("max_concurrency", [1, 2])
@@ -637,15 +656,14 @@ def test_advance_local_run_refuses_a_definition_without_concurrency(tmp_path, mo
     monkeypatch.setattr(compose, "build_engines", lambda **kw: {"novaact": object()})
     parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
-    with pytest.raises(ValueError, match="并发上限"):
-        detached.advance_local_run(parts, meta, poll_interval_s=0.01)
+    assert outcome(detached.advance_local_run, parts, meta, poll_interval_s=0.01) == Raised(
+        ValueError, "run run-nc 的运行定义没有并发上限，无法推进")
     assert LocalRunStore(tmp_path).load_run_state("run-nc") == before
 
 
 def test_the_loop_claims_and_commits_alike_with_or_without_the_high_water_mark(tmp_path, lock_holder):
     """`initial_run_state` 建出的运行态不带 high_water_mark（run_state.json 里没有这个键），推进循环对它的认领、投影与终态写与
     带 0 时相同：同一个 run 分别以两种初始运行态建成，推进到终态之后两份运行态除各 job 点名的标识（每次保存新生成）之外逐项相同。"""
-    import json
     from dataclasses import replace
 
     from gherkai_core.persist import initial_run_state
@@ -657,18 +675,25 @@ def test_the_loop_claims_and_commits_alike_with_or_without_the_high_water_mark(t
                        worker_protocol_version=WORKER_PROTOCOL_VERSION)
         store = LocalRunStore(root, detached=True, lock_holder=lock_holder)
         store.create_run(meta, replace(initial_run_state(meta, started_at="t0"), high_water_mark=hwm))
-        raw = json.loads((root / "run-1" / "run_state.json").read_text(encoding="utf-8"))
-        assert ("high_water_mark" in raw) is (hwm is not None)
+        raw = json_doc((root / "run-1" / "run_state.json").read_bytes().decode("utf-8"), end="")
+        assert raw == {"detached": True, "run_id": "run-1", "status": "pending", "started_at": "t0",
+                       **({} if hwm is None else {"high_water_mark": 0}), "claim_count": 0,
+                       "jobs": [{"scope_id": "a", "status": "pending", "session_id": None},
+                                {"scope_id": "b", "status": "pending", "session_id": None}]}
         log = SqliteEventLog(root / "events.db")
         launcher = SubprocessLauncher(_echo_resolver("pass"), log, min_grace_fn=lambda _engine: 1.0, clock=_now,
                                       run_id="run-1", report_dir=root)
         run_reconcile_loop("run-1", meta, log, store, launcher, max_concurrency=1,
                            poll_interval_s=0.05, clock=_now, result_store=LocalResultStore(root))
-        state = store.load_run_state("run-1")
-        assert state.status == Status.PASSED
-        assert all(js.claimed_at and js.result_id for js in state.jobs.values())
-        finals[name] = replace(state, jobs={sid: replace(js, result_id=None) for sid, js in state.jobs.items()})
-    assert finals["absent"] == finals["zero"]
+        finals[name] = store.load_run_state("run-1")
+    # 认领与结束的时刻取自固定的墙钟；点名的标识每次保存新生成，按它的形态比；已处理到的序号 7 是 echo_worker 在 pass 模式下的
+    # 最后一个事件
+    final = RunState(
+        run_id="run-1", status=Status.PASSED,
+        jobs={sid: JobState(scope_id=sid, status=Status.PASSED, session_id="echo-sess", claimed_at="2026-07-19T00:00:00+00:00",
+                            result_id=matching_text("[0-9a-f]{16}"), message=None) for sid in ("a", "b")},
+        started_at="t0", ended_at="2026-07-19T00:00:00+00:00", high_water_mark=7, message=None, claim_count=2)
+    assert typed(finals) == {"absent": final, "zero": final}
 
 
 # ---------- 后台推进的到期处理（ADR 0054 决策二后台推进条，实测项 2）----------
@@ -1014,12 +1039,13 @@ class _FullEventLog(_WriteRecordingEventLog):
 
 
 # 事件写不进时截断的那一句（退出记录的「事件流截断」一项），与这个 job 的说明：判定出自截断，那一句之后接核对提示
-_WRITE_FAILED = str(EventRecordWriteFailed("a", sqlite3.OperationalError("database or disk is full")))
+_WRITE_FAILED = ("这个 job 的事件记录写不进报告目录（database or disk is full），已停止这个 job；请检查报告目录所在磁盘的空间与读写权限之后"
+                 "重新执行")
 _WRITE_FAILED_MESSAGE = f"{_WRITE_FAILED}；{TRUNCATION_CHECK_HINT}"
 
 
 def _pids(pid_file: Path) -> list[int]:
-    return [int(p) for p in pid_file.read_text().split()] if pid_file.exists() else []
+    return [int(p) for p in pid_file.read_bytes().decode("utf-8").split()] if pid_file.exists() else []
 
 
 def _assert_dead_or_kill(pid_file: Path) -> None:
@@ -1075,14 +1101,19 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_ver
         assert not loop.is_alive(), "事件写不进之后后台推进没有停下 worker"
     finally:
         _assert_dead_or_kill(pid_file)
-    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
-    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.truncation) == (None, False, None, _WRITE_FAILED)
+    # 事件的发出时刻是 worker 写下的真实时刻，只核它是浮点数；退出时刻是固定的墙钟
+    emitted = matching("<worker 写下的发出时刻>", lambda ts: isinstance(ts, float))
+    assert typed(log.records()) == [
+        EventRecord(scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="echo-sess", type="scope_started"),
+                    emit_ts=emitted, exited=None, reason=None),
+        EventRecord(scope_id="a", kind="exit", seq=None, event=None, emit_ts=None,
+                    exited=TaskExited(scope_id="a", exit_code=None, timed_out=False, reason=None,
+                                      exited_at=datetime(2026, 7, 19, tzinfo=timezone.utc), truncation=_WRITE_FAILED),
+                    reason=None)]
     # 两组在一次 record_exit 里写全，不另写截断一组：分两次写时推进循环可能在两次之间投影出错误的终态
     assert (log.exit_writes, log.truncation_writes) == ([("a", None, False, None, _now(), _WRITE_FAILED)], [])
-    assert [r.event.type for r in log.records() if r.kind == "event"] == ["scope_started"]
     [background] = reports.results
     assert _verdict(background) == (Status.ERROR, None, [("a", Status.ERROR, None, ("engine_error", _WRITE_FAILED_MESSAGE))])
-    assert "database or disk is full" in _WRITE_FAILED
 
     fg_pids = tmp_path / "fg-pids"
     monkeypatch.setenv("WORKER_PID_FILE", str(fg_pids))
@@ -1098,8 +1129,12 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_with_the_foreground_ver
     finally:
         _assert_dead_or_kill(fg_pids)
     assert _verdict(_foreground_result(out["ex"])) == _verdict(background)
-    [fg_exit] = [r.exited for r in fg_log.records() if r.kind == "exit"]
-    assert (fg_exit.exit_code, fg_exit.timed_out, fg_exit.truncation) == (0, False, _WRITE_FAILED)
+    assert typed(fg_log.records()) == [
+        EventRecord(scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="echo-sess", type="scope_started"),
+                    emit_ts=emitted, exited=None, reason=None),
+        EventRecord(scope_id="a", kind="exit", seq=None, event=None, emit_ts=None,
+                    exited=TaskExited(scope_id="a", exit_code=0, timed_out=False, reason=None, exited_at=None, truncation=_WRITE_FAILED),
+                    reason=None)]
 
 
 def test_the_cutoff_is_compared_with_the_moment_the_stop_was_decided(tmp_path, monkeypatch, lock_holder):
@@ -1684,13 +1719,13 @@ def test_advance_local_run_stops_when_saves_keep_failing(tmp_path, monkeypatch, 
     入口，说明与退出码由调用方给出；这个 job 不写终态、在记录里仍为 running、不点名，run 没有结束，不生成报告。组合根照真实装配，只把
     引擎换成 echo_worker、把判定存储的装配入口换成「一直失败的本机文件存储外面套等待换成记录的重试」。"""
     from gherkai_core.adapters.result_store.retrying import RetryingResultStore
-    from gherkai_core.model import TERMINAL_STATUSES
     from gherkai_core.persist import initial_run_state
     from gherkai_runtime import compose, detached
 
     meta = _def("run-f", max_concurrency=1)
+    started_at = compose.now_iso()
     LocalRunStore(tmp_path, detached=True, lock_holder=lock_holder).create_run(
-        meta, initial_run_state(meta, started_at=compose.now_iso()))
+        meta, initial_run_state(meta, started_at=started_at))
     monkeypatch.setenv("AWS_REGION", "us-test-9")
     env = {**os.environ, "WORKER_MODE": "pass"}
     monkeypatch.setattr(compose, "build_engines",
@@ -1706,16 +1741,24 @@ def test_advance_local_run_stops_when_saves_keep_failing(tmp_path, monkeypatch, 
     monkeypatch.setattr(compose, "local_result_store", _always_failing)
     parts = detached.assemble_local_run(meta, str(tmp_path), region=None, profile=None, cli_version="1.5.0")
 
-    with pytest.raises(OSError, match="No space left on device"):
-        detached.advance_local_run(parts, meta, poll_interval_s=0.01)
+    assert outcome(detached.advance_local_run, parts, meta, poll_interval_s=0.01) == Raised(
+        OSError, "[Errno 28] No space left on device")
 
     [flaky] = stores
-    assert [outcome for _sid, _rid, outcome in flaky.saves] == ["failed"] * 4
-    assert len({rid for _sid, rid, _outcome in flaky.saves}) == 1 and sleeps == [1.0, 2.0, 4.0]
+    # 标识每次保存新生成：第一次的按它的形态比，其余三次须与它相同
+    rid = flaky.saves[0][1]
+    assert typed((rid, flaky.saves, sleeps)) == (matching_text("[0-9a-f]{16}"), [("a", rid, "failed")] * 4, [1.0, 2.0, 4.0])
     state = LocalRunStore(tmp_path).load_run_state("run-f")
-    assert state.status not in TERMINAL_STATUSES and state.ended_at is None
-    assert (state.jobs["a"].status, state.jobs["a"].result_id) == (Status.RUNNING, None)
-    assert not (tmp_path / "run-f" / "index.html").exists() and not (tmp_path / "run-f" / "manifest.json").exists()
+    # 认领时刻取自真实的钟：只核它是建 run 之后的带时区时刻；已处理到的序号 7 是 echo_worker 在 pass 模式下的最后一个事件
+    assert typed(state) == RunState(
+        run_id="run-f", status=Status.RUNNING,
+        jobs={"a": JobState(scope_id="a", status=Status.RUNNING, session_id="echo-sess",
+                            claimed_at=matching("<建 run 之后的认领时刻>",
+                                                lambda t: datetime.fromisoformat(t) >= datetime.fromisoformat(started_at)),
+                            result_id=None, message=None)},
+        started_at=started_at, ended_at=None, high_water_mark=7, message=None, claim_count=1)
+    # 没有存下判定明细，也没有报告与清单
+    assert sorted(tree(tmp_path / "run-f")) == [".", ".runstate.lock", "events.db", "run_meta.json", "run_state.json"]
 
 
 # ---------- 后台推进进程不读配置文件（ADR 0053 决策 1）----------

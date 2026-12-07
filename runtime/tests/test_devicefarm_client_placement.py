@@ -15,6 +15,9 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "cli" / "tests"))
+from _exits import WorkerExit, process_exit  # noqa: E402
+
 MODULE = "runtime/gherkai_runtime/devicefarm.py"
 LAMBDAS = "deploy_aws/gherkai_deploy_aws/lambdas/"
 
@@ -97,12 +100,16 @@ def test_client_region_is_the_device_farm_region_constant():
 def test_import_does_not_pull_boto3():
     """boto3 与 botocore 在函数内延迟导入：CLI 与 deploy 的 `--help` 不该为这个模块拉起 AWS SDK。
 
-    在子进程里往 `sys.modules` 放毒化条目（值为 None 时 import 立即失败），而不是事后断言「不在 sys.modules 里」——本会话的其他测试早已
-    import 过 boto3；放在子进程里也免得重新 import 出第二份模块对象、让别的测试按旧对象打的桩落空。
+    两个子进程，都不在测试进程里查——本会话的其他测试早已 import 过 boto3；放在子进程里也免得重新 import 出第二份模块对象、让别的
+    测试按旧对象打的桩落空。一个往 `sys.modules` 放毒化条目（值为 None 时 import 立即失败），顶层导入即以导入失败退出；另一个不放，
+    导入之后列出已加载的 boto3 与 botocore 模块，捕获 ImportError 的可选导入（毒化条目下导入失败被吞掉）在这里照得出。
     """
-    code = ("import sys\n"
-            "for m in ('boto3', 'botocore', 'botocore.exceptions'):\n"
-            "    sys.modules[m] = None\n"
-            "import gherkai_runtime.devicefarm\n")
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=REPO)
-    assert proc.returncode == 0, proc.stderr
+    poisoned = ("import sys\n"
+                "for m in ('boto3', 'botocore', 'botocore.exceptions'):\n"
+                "    sys.modules[m] = None\n"
+                "import gherkai_runtime.devicefarm\n")
+    plain = ("import json, sys\n"
+             "import gherkai_runtime.devicefarm\n"
+             "print(json.dumps(sorted(m for m in sys.modules if m.partition('.')[0] in ('boto3', 'botocore'))))\n")
+    assert (process_exit([sys.executable, "-c", poisoned], cwd=REPO), process_exit([sys.executable, "-c", plain], cwd=REPO)) == (
+        WorkerExit(0, "", ""), WorkerExit(0, "[]\n", ""))

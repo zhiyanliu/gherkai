@@ -34,12 +34,12 @@ import pytest
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.adapters.run_store.run_dir import Boundary, LockState
-from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Dir, File, tree  # noqa: E402
+from _exits import (Dir, File, Raised, WorkerExit, json_doc, matching, matching_text, outcome, process_exit, tree,  # noqa: E402
+                    typed)
 
 # conftest 的自动替身在用例开始时才换上，导入时取到的是真实的取法
 _REAL_FILESYSTEM_TYPE = run_dir.filesystem_type
@@ -70,6 +70,17 @@ def _try(path: Path) -> LockState:
 
 def _staging_names(root: Path) -> list[str]:
     return sorted(n for n in os.listdir(root) if n.startswith(run_dir.STAGING_PREFIX))
+
+
+def _inside(requested, checked) -> run_dir.BoundaryCheck:
+    """期望：边界之内的检查结果；类型是 conftest 换上的本平台清单的第一项。"""
+    return run_dir.BoundaryCheck(verdict=Boundary.INSIDE, requested=str(requested), checked=str(checked), fs_type=_ALLOWED[0],
+                                 unknown_reason=None)
+
+
+def _removed(name: str) -> run_dir.StagingSweep:
+    """期望：删去了名为 name 的暂存目录的那一次清理。"""
+    return run_dir.StagingSweep(name=name, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
 
 
 def _same_inode(fd: int, path: Path) -> bool:
@@ -112,7 +123,7 @@ def test_every_generated_staging_name_has_the_recognized_shape():
     names = {run_dir.staging_name() for _ in range(2000)}
     assert len(names) == 2000
     assert all(run_dir.is_staging_name(n) and not run_dir.is_run_name(n) for n in names)
-    assert {len(n) for n in names} == {len(run_dir.STAGING_PREFIX) + run_dir.STAGING_TAIL_HEX}
+    assert {len(n) for n in names} == {len(".gherkai-creating-") + 16}
 
 
 # ============================================================================
@@ -128,7 +139,7 @@ def test_check_fd_lets_through_every_listed_type(tmp_path, monkeypatch, fs_type)
         check = run_dir.check_fd(fd, requested="/r", checked="/c")
     finally:
         os.close(fd)
-    assert check == run_dir.BoundaryCheck(Boundary.INSIDE, "/r", "/c", fs_type, None)
+    assert check == run_dir.BoundaryCheck(verdict=Boundary.INSIDE, requested="/r", checked="/c", fs_type=fs_type, unknown_reason=None)
 
 
 @pytest.mark.parametrize("fs_type", ["nfs4", "nfs", "fuse.sshfs", "msdos", "hfs", "autofs", "fakeowner", "devfs", "APFS"])
@@ -141,7 +152,7 @@ def test_check_fd_rejects_types_outside_the_list(tmp_path, monkeypatch, fs_type)
         check = run_dir.check_fd(fd, requested="/r", checked="/c")
     finally:
         os.close(fd)
-    assert check == run_dir.BoundaryCheck(Boundary.OUTSIDE, "/r", "/c", fs_type, None)
+    assert check == run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested="/r", checked="/c", fs_type=fs_type, unknown_reason=None)
 
 
 def test_check_fd_is_unknown_with_the_reason_when_the_type_cannot_be_read(tmp_path, monkeypatch):
@@ -157,7 +168,8 @@ def test_check_fd_is_unknown_with_the_reason_when_the_type_cannot_be_read(tmp_pa
         check = run_dir.check_fd(fd, requested="/r", checked="/c")
     finally:
         os.close(fd)
-    assert check == run_dir.BoundaryCheck(Boundary.UNKNOWN, "/r", "/c", None, "读不到挂载信息：No such file or directory")
+    assert check == run_dir.BoundaryCheck(verdict=Boundary.UNKNOWN, requested="/r", checked="/c", fs_type=None,
+                                          unknown_reason="读不到挂载信息：No such file or directory")
 
 
 def test_other_platforms_cannot_be_judged(tmp_path, monkeypatch):
@@ -166,12 +178,13 @@ def test_other_platforms_cannot_be_judged(tmp_path, monkeypatch):
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         check = run_dir.check_fd(fd, requested="/r", checked="/c")
-        with pytest.raises(run_dir.FilesystemUnknown) as exc:
-            _REAL_FILESYSTEM_TYPE(fd)
+        real = outcome(_REAL_FILESYSTEM_TYPE, fd)
     finally:
         os.close(fd)
-    assert check == run_dir.BoundaryCheck(Boundary.UNKNOWN, "/r", "/c", None, "这个平台不是 macOS 或 Linux")
-    assert str(exc.value) == "这个平台不是 macOS 或 Linux"
+    assert (check, real) == (
+        run_dir.BoundaryCheck(verdict=Boundary.UNKNOWN, requested="/r", checked="/c", fs_type=None,
+                              unknown_reason="这个平台不是 macOS 或 Linux"),
+        Raised(run_dir.FilesystemUnknown, "这个平台不是 macOS 或 Linux"))
 
 
 def test_check_report_dir_climbs_only_past_missing_levels_and_creates_nothing(tmp_path):
@@ -181,11 +194,9 @@ def test_check_report_dir_climbs_only_past_missing_levels_and_creates_nothing(tm
     before = tree(tmp_path)
     for requested in (tmp_path / "a" / "b" / "c", tmp_path / "dangling", tmp_path / "dangling" / "sub",
                       tmp_path / "exists" / "x" / "y"):
-        check = run_dir.check_report_dir(requested)
         expected_checked = tmp_path / "exists" if "exists" in requested.parts else tmp_path
-        assert (check.verdict, check.requested, check.checked) == (Boundary.INSIDE, str(requested), str(expected_checked))
-    check = run_dir.check_report_dir(tmp_path / "exists")
-    assert (check.requested, check.checked) == (str(tmp_path / "exists"),) * 2
+        assert run_dir.check_report_dir(requested) == _inside(requested, expected_checked), requested
+    assert run_dir.check_report_dir(tmp_path / "exists") == _inside(tmp_path / "exists", tmp_path / "exists")
     assert tree(tmp_path) == before
 
 
@@ -201,13 +212,13 @@ def test_check_report_dir_raises_other_open_failures_as_they_are(tmp_path):
     (no_exec / "child").mkdir(parents=True)
     no_exec.chmod(0o600)
     try:
-        cases = [(tmp_path / "file", errno.ENOTDIR), (tmp_path / "file" / "sub", errno.ENOTDIR),
-                 (tmp_path / "loop-a", errno.ELOOP), (tmp_path / "loop-a" / "sub", errno.ELOOP),
-                 (unreadable, errno.EACCES), (no_exec / "child", errno.EACCES), (no_exec / "child" / "x", errno.EACCES)]
-        for path, code in cases:
-            with pytest.raises(OSError) as exc:
-                run_dir.check_report_dir(path)
-            assert exc.value.errno == code, (path, exc.value)
+        cases = [(tmp_path / "file", NotADirectoryError, errno.ENOTDIR), (tmp_path / "file" / "sub", NotADirectoryError, errno.ENOTDIR),
+                 (tmp_path / "loop-a", OSError, errno.ELOOP), (tmp_path / "loop-a" / "sub", OSError, errno.ELOOP),
+                 (unreadable, PermissionError, errno.EACCES), (no_exec / "child", PermissionError, errno.EACCES),
+                 (no_exec / "child" / "x", PermissionError, errno.EACCES)]
+        for path, kind, code in cases:
+            # 错误码与它的说明按本平台取：ELOOP 在 macOS 与 Linux 上的号不同
+            assert outcome(run_dir.check_report_dir, path) == Raised(kind, f"[Errno {code}] {os.strerror(code)}: '{path}'"), path
     finally:
         unreadable.chmod(0o700)
         no_exec.chmod(0o700)
@@ -219,12 +230,13 @@ def test_check_existing_dir_judges_the_directory_itself_and_reads_a_missing_one_
     (tmp_path / "exists").mkdir()
     (tmp_path / "dangling").symlink_to(tmp_path / "nowhere")
     before = tree(tmp_path)
-    check = run_dir.check_existing_dir(tmp_path / "exists")
-    assert (check.verdict, check.requested, check.checked) == (Boundary.INSIDE, str(tmp_path / "exists"), str(tmp_path / "exists"))
+    assert run_dir.check_existing_dir(tmp_path / "exists") == _inside(tmp_path / "exists", tmp_path / "exists")
     assert run_dir.check_existing_dir(tmp_path / "missing" / "deeper") is None
     assert run_dir.check_existing_dir(tmp_path / "dangling") is None
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: "nfs4")
-    assert run_dir.check_existing_dir(tmp_path / "exists").verdict is Boundary.OUTSIDE
+    assert run_dir.check_existing_dir(tmp_path / "exists") == run_dir.BoundaryCheck(
+        verdict=Boundary.OUTSIDE, requested=str(tmp_path / "exists"), checked=str(tmp_path / "exists"), fs_type="nfs4",
+        unknown_reason=None)
     assert tree(tmp_path) == before
 
 
@@ -235,11 +247,10 @@ def test_check_existing_dir_raises_other_open_failures_as_they_are(tmp_path):
     unreadable = tmp_path / "unreadable"
     unreadable.mkdir(mode=0o000)
     try:
-        for path, code in [(tmp_path / "file", errno.ENOTDIR), (tmp_path / "file" / "sub", errno.ENOTDIR),
-                           (unreadable, errno.EACCES)]:
-            with pytest.raises(OSError) as exc:
-                run_dir.check_existing_dir(path)
-            assert exc.value.errno == code, (path, exc.value)
+        for path, kind, code in [(tmp_path / "file", NotADirectoryError, errno.ENOTDIR),
+                                 (tmp_path / "file" / "sub", NotADirectoryError, errno.ENOTDIR),
+                                 (unreadable, PermissionError, errno.EACCES)]:
+            assert outcome(run_dir.check_existing_dir, path) == Raised(kind, f"[Errno {code}] {os.strerror(code)}: '{path}'"), path
     finally:
         unreadable.chmod(0o700)
 
@@ -273,20 +284,17 @@ def test_linux_type_is_the_field_after_the_separator_on_the_line_of_the_mount_id
     (_FDINFO.format("70"), "系统返回的文件系统信息不完整"),            # 那一行没有分隔字段
 ])
 def test_linux_type_cannot_be_judged_without_a_matching_complete_line(fdinfo, reason):
-    with pytest.raises(run_dir.FilesystemUnknown) as exc:
-        run_dir._fs_type_from_proc(fdinfo, _MOUNTINFO)
-    assert str(exc.value) == reason
+    assert outcome(run_dir._fs_type_from_proc, fdinfo, _MOUNTINFO) == Raised(run_dir.FilesystemUnknown, reason)
 
 
 @pytest.mark.skipif(os.path.exists("/proc/self/mountinfo"), reason="这台机器有 /proc")
 def test_linux_reading_without_proc_cannot_be_judged(tmp_path):
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        with pytest.raises(run_dir.FilesystemUnknown) as exc:
-            run_dir._linux_fs_type(fd)
+        got = outcome(run_dir._linux_fs_type, fd)
     finally:
         os.close(fd)
-    assert str(exc.value).startswith("读不到挂载信息：")
+    assert got == Raised(run_dir.FilesystemUnknown, f"读不到挂载信息：{os.strerror(errno.ENOENT)}")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="只在 macOS 上")
@@ -295,9 +303,7 @@ def test_darwin_query_failure_cannot_be_judged():
     r, w = os.pipe()
     os.close(r)
     os.close(w)
-    with pytest.raises(run_dir.FilesystemUnknown) as exc:
-        run_dir._darwin_fs_type(r)
-    assert str(exc.value) == f"查询文件系统失败：{os.strerror(errno.EBADF)}"
+    assert outcome(run_dir._darwin_fs_type, r) == Raised(run_dir.FilesystemUnknown, f"查询文件系统失败：{os.strerror(errno.EBADF)}")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="只在 macOS 上")
@@ -310,9 +316,7 @@ def test_darwin_read_back_that_fails_the_sanity_check_cannot_be_judged(monkeypat
         return 0
 
     monkeypatch.setattr(run_dir, "_darwin_fstatfs", lambda: fake_fstatfs)
-    with pytest.raises(run_dir.FilesystemUnknown) as exc:
-        run_dir._darwin_fs_type(0)
-    assert str(exc.value) == "系统返回的文件系统信息不完整"
+    assert outcome(run_dir._darwin_fs_type, 0) == Raised(run_dir.FilesystemUnknown, "系统返回的文件系统信息不完整")
 
 
 @pytest.mark.real_filesystem
@@ -327,15 +331,15 @@ def test_the_detected_type_matches_an_independent_tool(tmp_path):
     finally:
         os.close(fd)
     if sys.platform == "darwin":
-        df = subprocess.run(["df", "-P", str(tmp_path)], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
-        mount_point = df.stdout.splitlines()[1].split(None, 5)[5]
-        mounts = subprocess.run(["mount"], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout
-        types = [m.group(2) for m in re.finditer(r"^.* on (.*) \(([^,)]+)", mounts, re.M) if m.group(1) == mount_point]
+        # df 与 mount 的输出是宿主的挂载表，随机器而变、写不成整份的期望：先核两者干净地结束，再从中取出对照值
+        df, mounts = process_exit(["df", "-P", str(tmp_path)]), process_exit(["mount"])
+        assert (df.code, df.err, mounts.code, mounts.err) == (0, "", 0, ""), (df, mounts)
+        mount_point = df.out.splitlines()[1].split(None, 5)[5]
+        types = [m.group(2) for m in re.finditer(r"^.* on (.*) \(([^,)]+)", mounts.out, re.M) if m.group(1) == mount_point]
         assert types == [detected], (mount_point, types)
     elif sys.platform == "linux":
-        out = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", str(tmp_path)],
-                             capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
-        assert out.stdout.strip() == detected
+        assert process_exit(["findmnt", "-n", "-o", "FSTYPE", "--target", str(tmp_path)]) == WorkerExit(
+            code=0, out=f"{detected}\n", err="")
     else:
         pytest.skip("只核 macOS 与 Linux")
 
@@ -356,7 +360,8 @@ def test_the_real_detection_rejects_a_pseudo_filesystem_of_the_kernel():
         assert _REAL_FILESYSTEM_TYPE(fd) == expected
     finally:
         os.close(fd)
-    assert run_dir.check_report_dir(Path(path)) == run_dir.BoundaryCheck(Boundary.OUTSIDE, path, path, expected, None)
+    assert run_dir.check_report_dir(Path(path)) == run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested=path, checked=path,
+                                                                         fs_type=expected, unknown_reason=None)
 
 
 # ============================================================================
@@ -369,11 +374,11 @@ def test_try_lock_on_real_descriptors(tmp_path):
     first = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     second = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        assert run_dir.try_lock(first) == run_dir.LockAttempt(LockState.ACQUIRED, None)
-        assert run_dir.try_lock(second) == run_dir.LockAttempt(LockState.HELD, None)
+        assert run_dir.try_lock(first) == run_dir.LockAttempt(state=LockState.ACQUIRED, error=None)
+        assert run_dir.try_lock(second) == run_dir.LockAttempt(state=LockState.HELD, error=None)
         os.close(first)
         first = None
-        assert run_dir.try_lock(second).state is LockState.ACQUIRED
+        assert run_dir.try_lock(second) == run_dir.LockAttempt(state=LockState.ACQUIRED, error=None)
     finally:
         for fd in (first, second):
             if fd is not None:
@@ -390,7 +395,8 @@ def test_try_lock_reports_other_errors_as_unavailable_with_the_original_error(tm
         attempt = run_dir.try_lock(fd)
     finally:
         os.close(fd)
-    assert attempt.state is LockState.UNAVAILABLE and attempt.error.errno == errno.ENOLCK
+    assert (attempt.state, Raised.of(attempt.error)) == (
+        LockState.UNAVAILABLE, Raised(OSError, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"))
 
 
 def test_same_dir_is_true_only_while_the_name_itself_is_the_opened_directory(tmp_path):
@@ -430,8 +436,10 @@ def test_create_run_leaves_only_the_complete_run_directory_locked_by_the_holder(
     assert _try(root / "r") is LockState.HELD
     assert store.load_run_meta("r") == _meta("r", ("a", "b"))
     assert store.load_run_state("r") == _pending("r", ("a", "b"))
-    raw = json.loads((root / "r" / "run_state.json").read_text(encoding="utf-8"))
-    assert raw.get("detached") is (True if detached else None)
+    pending = {"status": "pending", "session_id": None}
+    assert json_doc((root / "r" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        **({"detached": True} if detached else {}), "run_id": "r", "status": "pending", "started_at": "2026-11-21T00:00:00Z",
+        "claim_count": 0, "jobs": [{"scope_id": "a", **pending}, {"scope_id": "b", **pending}]}
     # 建 run 之后的写入口照常取短锁：与生命期锁是两个对象，互不阻挡
     assert store.try_claim_job("r", "a", claimed_at="t") is True
     assert ".runstate.lock" in os.listdir(root / "r")
@@ -451,13 +459,13 @@ def test_a_rejected_report_directory_creates_nothing(tmp_path, monkeypatch, lock
     root = tmp_path / "runs"
     if not missing:
         root.mkdir()
-    with pytest.raises(run_dir.RunDirRejected) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-    assert not isinstance(exc.value, OSError)
-    assert exc.value.check == run_dir.BoundaryCheck(Boundary.OUTSIDE, str(root), str(tmp_path if missing else root), "nfs4", None)
-    assert os.listdir(tmp_path) == ([] if missing else ["runs"])
-    if not missing:
-        assert os.listdir(root) == []
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    assert (got, got.error.check) == (
+        Raised(run_dir.RunDirRejected, f"报告目录 {root} 所在的文件系统是 nfs4，本机后端不支持，没有建立 run"),
+        run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested=str(root), checked=str(tmp_path if missing else root),
+                              fs_type="nfs4", unknown_reason=None))
+    assert run_dir.RunDirRejected.__mro__ == (run_dir.RunDirRejected, Exception, BaseException, object)  # 不是 OSError
+    assert tree(tmp_path) == ({".": Dir()} if missing else {".": Dir(), "runs": Dir()})
     assert lock_holder.fds == []
 
 
@@ -478,11 +486,18 @@ def test_a_rejected_staging_descriptor_removes_the_staging_directory(tmp_path, m
         raise run_dir.FilesystemUnknown("读不到挂载信息：Permission denied")
 
     monkeypatch.setattr(run_dir, "filesystem_type", by_directory)
-    with pytest.raises(run_dir.RunDirRejected) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-    expected = (Boundary.OUTSIDE, "nfs4", None) if second == "outside" else (Boundary.UNKNOWN, None, "读不到挂载信息：Permission denied")
-    assert (exc.value.check.verdict, exc.value.check.fs_type, exc.value.check.unknown_reason) == expected
-    assert os.listdir(root) == []
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    if second == "outside":
+        expected = (Raised(run_dir.RunDirRejected, f"报告目录 {root} 所在的文件系统是 nfs4，本机后端不支持，没有建立 run"),
+                    run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested=str(root), checked=str(root), fs_type="nfs4",
+                                          unknown_reason=None))
+    else:
+        expected = (Raised(run_dir.RunDirRejected,
+                           f"无法判断报告目录 {root} 所在的文件系统（读不到挂载信息：Permission denied），没有建立 run"),
+                    run_dir.BoundaryCheck(verdict=Boundary.UNKNOWN, requested=str(root), checked=str(root), fs_type=None,
+                                          unknown_reason="读不到挂载信息：Permission denied"))
+    assert (got, got.error.check) == expected
+    assert tree(root) == {".": Dir()}
     assert lock_holder.fds == []
 
 
@@ -493,11 +508,12 @@ def test_a_lock_error_other_than_held_removes_the_staging_directory(tmp_path, mo
 
     monkeypatch.setattr(fcntl, "flock", flock)
     root = tmp_path / "runs"
-    with pytest.raises(run_dir.LifetimeLockUnavailable) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-    assert isinstance(exc.value, OSError)
-    assert (exc.value.errno, exc.value.strerror, exc.value.filename) == (errno.ENOLCK, os.strerror(errno.ENOLCK), str(root))
-    assert os.listdir(root) == []
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    assert (got, (got.error.errno, got.error.strerror, got.error.filename)) == (
+        Raised(run_dir.LifetimeLockUnavailable, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}: '{root}'"),
+        (errno.ENOLCK, os.strerror(errno.ENOLCK), str(root)))
+    assert run_dir.LifetimeLockUnavailable.__mro__ == (run_dir.LifetimeLockUnavailable, OSError, Exception, BaseException, object)
+    assert tree(root) == {".": Dir()}
     assert lock_holder.fds == []
 
 
@@ -572,9 +588,11 @@ def test_three_held_staging_directories_end_in_contention(tmp_path, monkeypatch,
     monkeypatch.setattr(os, "mkdir", mkdir)
     root = tmp_path / "runs"
     try:
-        with pytest.raises(run_dir.StagingContended) as exc:
-            LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-        assert (exc.value.root, exc.value.attempts) == (str(root), run_dir.STAGING_ATTEMPTS) == (str(root), 3)
+        got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+        assert (got, got.error.root, got.error.attempts) == (
+            Raised(run_dir.StagingContended, f"在报告目录 {root} 里准备 run 的目录时，连续 3 次遇到另一个进程同时在处理同一个暂存目录"),
+            str(root), 3)
+        assert run_dir.STAGING_ATTEMPTS == 3
         assert len(held) == 3 and len(_staging_names(root)) == 3 and "r" not in os.listdir(root)
         # 建 run 的一方生成的名字正是清理方认的形态：三个都列得出
         assert run_dir.staging_names(root) == _staging_names(root)
@@ -640,10 +658,10 @@ def test_a_failure_to_make_the_staging_directory_other_than_a_taken_name_is_rais
     monkeypatch.setattr(os, "mkdir", mkdir)
     root = tmp_path / "runs"
     root.mkdir()
-    with pytest.raises(PermissionError) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-    assert exc.value is injected and len(calls) == 1
-    assert os.listdir(root) == []
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    assert (got, got.error is injected, len(calls)) == (
+        Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}"), True, 1)
+    assert tree(root) == {".": Dir()}
     assert lock_holder.fds == []
 
 
@@ -678,11 +696,10 @@ def test_a_failed_open_of_the_staging_directory_is_raised_and_the_directory_is_l
     root = tmp_path / "runs"
     root.mkdir()
     injected, seen = _fail_opening_the_staging_directory(monkeypatch, replace_first=False)
-    with pytest.raises(PermissionError) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
     [(name, _)] = seen
-    assert exc.value is injected
-    assert os.listdir(root) == [name] and os.listdir(root / name) == []
+    assert (got, got.error is injected) == (Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}"), True)
+    assert tree(root) == {".": Dir(), name: Dir()}
     assert lock_holder.fds == []
 
 
@@ -692,12 +709,10 @@ def test_a_directory_put_in_place_of_the_staging_directory_before_a_failed_open_
     root = tmp_path / "runs"
     root.mkdir()
     injected, seen = _fail_opening_the_staging_directory(monkeypatch, replace_first=True)
-    with pytest.raises(PermissionError) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
     [(name, ino)] = seen
-    assert exc.value is injected
-    assert os.listdir(root) == [name]
-    assert os.stat(root / name).st_ino == ino and tree(root / name) == {".": Dir(), "theirs": File(b"x")}
+    assert (got, got.error is injected) == (Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}"), True)
+    assert os.stat(root / name).st_ino == ino and tree(root) == {".": Dir(), name: Dir(), f"{name}/theirs": File(b"x")}
     assert lock_holder.fds == []
 
 
@@ -737,12 +752,13 @@ def test_without_the_lock_a_name_that_no_longer_points_to_the_opened_directory_i
     monkeypatch.setattr(run_dir, "filesystem_type", by_directory)
     if exit_ == "lock-error":
         monkeypatch.setattr(fcntl, "flock", flock)
-    expected = run_dir.RunDirRejected if exit_ == "rejected-descriptor" else run_dir.LifetimeLockUnavailable
-    with pytest.raises(expected):
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    assert got == {
+        "rejected-descriptor": Raised(run_dir.RunDirRejected, f"报告目录 {root} 所在的文件系统是 nfs4，本机后端不支持，没有建立 run"),
+        "lock-error": Raised(run_dir.LifetimeLockUnavailable, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}: '{root}'"),
+    }[exit_]
     [(name, ino)] = swapped
-    assert sorted(os.listdir(root)) == sorted([name, "moved-away"])
-    assert os.stat(root / name).st_ino == ino and os.listdir(root / name) == []
+    assert os.stat(root / name).st_ino == ino and tree(root) == {".": Dir(), name: Dir(), "moved-away": Dir()}
     assert lock_holder.fds == []
 
 
@@ -757,10 +773,12 @@ def test_a_write_failure_removes_the_staging_directory_and_raises_as_it_is(tmp_p
 
     monkeypatch.setattr(os, "replace", replace)
     root = tmp_path / "runs"
-    with pytest.raises(OSError) as exc:
-        LocalRunStore(root, lock_holder=lock_holder).create_run(_meta("r"), _pending("r"))
-    assert exc.value.errno == errno.ENOSPC and not isinstance(exc.value, RunAlreadyExists)
-    assert os.listdir(root) == []
+    got = outcome(LocalRunStore(root, lock_holder=lock_holder).create_run, _meta("r"), _pending("r"))
+    # 整句里有暂存目录的名字，其中 16 位十六进制是随机取的、用例固定不了：只这一段按要素比
+    assert typed(got) == Raised(OSError, matching_text(
+        re.escape(f"[Errno {errno.ENOSPC}] {os.strerror(errno.ENOSPC)}: '{root}/.gherkai-creating-") + "[0-9a-f]{16}"
+        + re.escape("/run_state.json'")))
+    assert tree(root) == {".": Dir()}
     assert lock_holder.fds == []
 
 
@@ -820,7 +838,7 @@ def _start_creator(tmp_path: Path, mode: str) -> tuple[subprocess.Popen, dict]:
             raise AssertionError(proc.stderr.read())
         assert time.monotonic() < deadline, "建 run 的子进程没有在时限内就绪"
         time.sleep(0.01)
-    return proc, json.loads(ready.read_text(encoding="utf-8"))
+    return proc, json_doc(ready.read_bytes().decode("utf-8"), end="").value
 
 
 def _stop(proc: subprocess.Popen) -> None:
@@ -996,10 +1014,10 @@ class _ForkingCreator:
         deadline = time.monotonic() + _TIMEOUT_S
         try:
             while not ready.exists():
-                assert self.proc.poll() is None, self._stderr.read_text(encoding="utf-8")
+                assert self.proc.poll() is None, self._stderr.read_bytes().decode("utf-8")
                 assert time.monotonic() < deadline, "持有方子进程没有在时限内就绪"
                 time.sleep(0.01)
-            self.msg = json.loads(ready.read_text(encoding="utf-8"))
+            self.msg = json_doc(ready.read_bytes().decode("utf-8"), end="").value
         except BaseException:
             self.end()
             raise
@@ -1051,7 +1069,7 @@ def test_closing_the_copy_in_the_forked_child_does_not_release_the_lock(tmp_path
         assert creator.msg["view"] == "closed"
         assert creator.child_alive()
         assert _try(tmp_path / "runs" / "r") is LockState.HELD
-        assert _try_in_another_process(tmp_path / "runs" / "r") == "held"
+        assert _try_in_another_process(tmp_path / "runs" / "r") == _HELD_IN_ANOTHER_PROCESS
     finally:
         creator.end()
 
@@ -1099,16 +1117,26 @@ except OSError as e:
 """
 
 
-def _try_in_another_process(path: Path) -> str:
-    out = subprocess.run([sys.executable, "-I", "-c", _TRY_IN_ANOTHER_PROCESS, str(path)], capture_output=True, text=True,
-                         check=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT_S)
-    return out.stdout.strip()
+def _try_in_another_process(path: Path) -> WorkerExit:
+    return process_exit([sys.executable, "-I", "-c", _TRY_IN_ANOTHER_PROCESS, str(path)], timeout=_TIMEOUT_S)
 
 
-def _probe_state(path: Path) -> LockState:
+_HELD_IN_ANOTHER_PROCESS = WorkerExit(code=0, out="held\n", err="")
+_ACQUIRED_IN_ANOTHER_PROCESS = WorkerExit(code=0, out="acquired\n", err="")
+
+
+def _probe(path: Path) -> run_dir.RunDirProbe:
+    """对 path 做一次试拿，返回整个探查结果（块结束时锁已放开）。"""
     with run_dir.probe_run_dir(path) as probe:
-        assert probe.boundary.verdict is Boundary.INSIDE
-        return probe.lock.state
+        return probe
+
+
+def _real_probe(path: Path, state: LockState) -> run_dir.RunDirProbe:
+    """期望：在真实文件系统上对 path 的试拿得到 state。类型是宿主真实的类型，随机器而变：只核它在本平台的清单里。"""
+    return run_dir.RunDirProbe(
+        boundary=run_dir.BoundaryCheck(verdict=Boundary.INSIDE, requested=str(path), checked=str(path),
+                                       fs_type=matching("本平台清单里的一种类型", lambda t: t in _ALLOWED), unknown_reason=None),
+        lock=run_dir.LockAttempt(state=state, error=None))
 
 
 @pytest.mark.real_filesystem
@@ -1117,19 +1145,18 @@ def test_probe_sees_the_creating_process_hold_the_lock_until_it_is_killed(tmp_pa
     proc, _ = _start_creator(tmp_path, "hold")
     run = tmp_path / "runs" / "r"
     try:
-        with run_dir.probe_run_dir(run) as probe:
-            assert probe.boundary == run_dir.BoundaryCheck(Boundary.INSIDE, str(run), str(run), probe.boundary.fs_type, None)
-            assert probe.lock == run_dir.LockAttempt(LockState.HELD, None)
+        assert typed(_probe(run)) == _real_probe(run, LockState.HELD)
         os.kill(proc.pid, signal.SIGSTOP)
         _, status = os.waitpid(proc.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)
-        assert _probe_state(run) is LockState.HELD
+        assert typed(_probe(run)) == _real_probe(run, LockState.HELD)
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=_TIMEOUT_S)
         deadline = time.monotonic() + 2.0
-        while _probe_state(run) is not LockState.ACQUIRED:
+        while (probe := _probe(run)).lock.state is LockState.HELD:
             assert time.monotonic() < deadline, "建 run 的进程被杀之后两秒内仍拿不到锁"
             time.sleep(0.01)
+        assert typed(probe) == _real_probe(run, LockState.ACQUIRED)
     finally:
         _stop(proc)
 
@@ -1143,10 +1170,10 @@ def test_a_probe_holds_the_lock_until_its_block_ends(tmp_path, lock_holder):
     lock_holder.close_all()  # 建 run 的一方已不在
     run = tmp_path / "runs" / "r"
     with store.probe_run_dir("r") as probe:
-        assert probe.lock.state is LockState.ACQUIRED
+        assert typed(probe) == _real_probe(run, LockState.ACQUIRED)
         assert _try(run) is LockState.HELD
-        assert _try_in_another_process(run) == "held"
-    assert _try_in_another_process(run) == "acquired"
+        assert _try_in_another_process(run) == _HELD_IN_ANOTHER_PROCESS
+    assert _try_in_another_process(run) == _ACQUIRED_IN_ANOTHER_PROCESS
     assert _try(run) is LockState.ACQUIRED
 
 
@@ -1160,13 +1187,15 @@ def test_probe_reads_a_name_without_a_directory_as_gone(tmp_path, occupant):
     elif occupant == "dangling-symlink":
         (root / "r").symlink_to(tmp_path / "nowhere")
     before = tree(tmp_path)
-    with pytest.raises(run_dir.RunDirGone) as exc:
-        with run_dir.probe_run_dir(root / "r"):
+
+    def enter(probe) -> None:
+        with probe:
             pass
-    assert not isinstance(exc.value, OSError)
-    with pytest.raises(run_dir.RunDirGone):
-        with LocalRunStore(root).probe_run_dir("r"):
-            pass
+
+    gone = Raised(run_dir.RunDirGone, str(root / "r"))  # 整句即那个名字的路径
+    assert outcome(enter, run_dir.probe_run_dir(root / "r")) == gone
+    assert run_dir.RunDirGone.__mro__ == (run_dir.RunDirGone, Exception, BaseException, object)  # 不是 OSError
+    assert outcome(enter, LocalRunStore(root).probe_run_dir("r")) == gone
     assert tree(tmp_path) == before
 
 
@@ -1182,10 +1211,12 @@ def test_probe_raises_other_open_failures_as_they_are_and_changes_nothing(tmp_pa
     run.chmod(0o300)
     try:
         assert store.load_run_state("r") == _pending("r")  # 前提：运行态照样读得出
-        with pytest.raises(PermissionError) as exc:
+
+        def enter() -> None:
             with store.probe_run_dir("r"):
                 pass
-        assert exc.value.errno == errno.EACCES
+
+        assert outcome(enter) == Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{run}'")
     finally:
         run.chmod(0o700)
     assert {n: (run / n).read_bytes() for n in before} == before
@@ -1199,7 +1230,10 @@ def test_probe_does_not_try_the_lock_when_the_boundary_check_fails(tmp_path, mon
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: "nfs4")
     run = tmp_path / "runs" / "r"
     with store.probe_run_dir("r") as probe:
-        assert probe == run_dir.RunDirProbe(run_dir.BoundaryCheck(Boundary.OUTSIDE, str(run), str(run), "nfs4", None), None)
+        assert probe == run_dir.RunDirProbe(
+            boundary=run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested=str(run), checked=str(run), fs_type="nfs4",
+                                           unknown_reason=None),
+            lock=None)
         assert _try(run) is LockState.ACQUIRED
 
 
@@ -1212,8 +1246,10 @@ def test_probe_reports_a_lock_error_other_than_held_as_unavailable(tmp_path, mon
         raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
 
     monkeypatch.setattr(fcntl, "flock", flock)
+    run = tmp_path / "runs" / "r"
     with store.probe_run_dir("r") as probe:
-        assert probe.lock.state is LockState.UNAVAILABLE and probe.lock.error.errno == errno.ENOLCK
+        assert (probe.boundary, probe.lock.state, Raised.of(probe.lock.error)) == (
+            _inside(run, run), LockState.UNAVAILABLE, Raised(OSError, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"))
 
 
 def test_probe_follows_a_symlinked_run_directory_to_the_directory_it_writes(tmp_path, lock_holder):
@@ -1225,7 +1261,8 @@ def test_probe_follows_a_symlinked_run_directory_to_the_directory_it_writes(tmp_
     root.mkdir()
     (root / "r").symlink_to(elsewhere / "r")
     with LocalRunStore(root).probe_run_dir("r") as probe:
-        assert probe.lock.state is LockState.ACQUIRED
+        assert probe == run_dir.RunDirProbe(boundary=_inside(root / "r", root / "r"),
+                                            lock=run_dir.LockAttempt(state=LockState.ACQUIRED, error=None))
         assert _try(elsewhere / "r") is LockState.HELD
 
 
@@ -1253,16 +1290,16 @@ def test_staging_names_lists_only_the_shape_and_reads_a_missing_root_as_empty(tm
     assert run_dir.staging_names(root) == [".gherkai-creating-0123456789abcdef", ".gherkai-creating-ffffffffffffffff"]
     assert LocalRunStore(root).staging_names() == run_dir.staging_names(root)
     (tmp_path / "file").write_text("x", encoding="utf-8")
-    with pytest.raises(NotADirectoryError):
-        run_dir.staging_names(tmp_path / "file")
+    assert outcome(run_dir.staging_names, tmp_path / "file") == Raised(
+        NotADirectoryError, f"[Errno {errno.ENOTDIR}] {os.strerror(errno.ENOTDIR)}: '{tmp_path / 'file'}'")
 
 
 def test_sweep_removes_an_unheld_staging_directory_with_its_contents(tmp_path):
     root = tmp_path / "runs"
     path = _make_staging(root, files=3)
     swept = LocalRunStore(root).sweep_staging_dir(path.name, dry_run=False)
-    assert swept == run_dir.StagingSweep(path.name, run_dir.StagingOutcome.REMOVED)
-    assert os.listdir(root) == []
+    assert swept == run_dir.StagingSweep(name=path.name, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
+    assert tree(root) == {".": Dir()}
 
 
 def test_a_dry_run_sweep_removes_nothing_and_lets_the_lock_go(tmp_path):
@@ -1271,7 +1308,8 @@ def test_a_dry_run_sweep_removes_nothing_and_lets_the_lock_go(tmp_path):
     path = _make_staging(root, files=3)
     before = tree(root)
     swept = run_dir.sweep_staging_dir(root, path.name, dry_run=True)
-    assert swept == run_dir.StagingSweep(path.name, run_dir.StagingOutcome.WOULD_REMOVE)
+    assert swept == run_dir.StagingSweep(name=path.name, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None,
+                                         error=None)
     assert tree(root) == before
     assert _try(path) is LockState.ACQUIRED
 
@@ -1285,12 +1323,13 @@ def test_a_held_staging_directory_is_skipped_and_removed_once_released(tmp_path)
     try:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == run_dir.StagingSweep(
-            path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.HELD)
+            name=path.name, outcome=run_dir.StagingOutcome.SKIPPED, skip=run_dir.StagingSkip.HELD, boundary=None, error=None)
         assert tree(root) == before
     finally:
         os.close(other)
-    assert run_dir.sweep_staging_dir(root, path.name, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
-    assert os.listdir(root) == []
+    assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == run_dir.StagingSweep(
+        name=path.name, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
+    assert tree(root) == {".": Dir()}
 
 
 def test_a_staging_directory_outside_the_boundary_is_skipped_before_trying_the_lock(tmp_path, monkeypatch):
@@ -1305,8 +1344,11 @@ def test_a_staging_directory_outside_the_boundary_is_skipped_before_trying_the_l
         swept = run_dir.sweep_staging_dir(root, path.name, dry_run=False)
     finally:
         os.close(other)
-    assert swept == run_dir.StagingSweep(path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.UNSUPPORTED_FILESYSTEM,
-                                         boundary=run_dir.BoundaryCheck(Boundary.OUTSIDE, str(path), str(path), "nfs4", None))
+    assert swept == run_dir.StagingSweep(
+        name=path.name, outcome=run_dir.StagingOutcome.SKIPPED, skip=run_dir.StagingSkip.UNSUPPORTED_FILESYSTEM,
+        boundary=run_dir.BoundaryCheck(verdict=Boundary.OUTSIDE, requested=str(path), checked=str(path), fs_type="nfs4",
+                                       unknown_reason=None),
+        error=None)
     assert tree(root) == before
 
 
@@ -1320,8 +1362,9 @@ def test_a_lock_error_other_than_held_skips_the_staging_directory(tmp_path, monk
 
     monkeypatch.setattr(fcntl, "flock", flock)
     swept = run_dir.sweep_staging_dir(root, path.name, dry_run=False)
-    assert (swept.outcome, swept.skip, swept.error.errno) == (
-        run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.LOCK_UNAVAILABLE, errno.ENOLCK)
+    assert ((swept.name, swept.outcome, swept.skip, swept.boundary), Raised.of(swept.error)) == (
+        (path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.LOCK_UNAVAILABLE, None),
+        Raised(OSError, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"))
     assert tree(root) == before
 
 
@@ -1362,8 +1405,9 @@ def test_an_unopenable_staging_directory_is_skipped_with_the_error(tmp_path):
         swept = run_dir.sweep_staging_dir(root, path.name, dry_run=False)
     finally:
         path.chmod(0o700)
-    assert (swept.outcome, swept.skip, swept.error.errno) == (
-        run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.UNOPENABLE, errno.EACCES)
+    assert ((swept.name, swept.outcome, swept.skip, swept.boundary), Raised.of(swept.error)) == (
+        (path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.UNOPENABLE, None),
+        Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{path}'"))
     assert sorted(os.listdir(path)) == ["f0000", "f0001"]
 
 
@@ -1379,14 +1423,15 @@ def test_a_removal_that_fails_midway_is_skipped_and_the_next_sweep_finishes_it(t
     sub.chmod(0o500)
     try:
         swept = run_dir.sweep_staging_dir(root, path.name, dry_run=False)
-        assert (swept.outcome, swept.skip) == (run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.REMOVE_FAILED)
-        assert isinstance(swept.error, PermissionError) and swept.error.errno == errno.EACCES
+        assert ((swept.name, swept.outcome, swept.skip, swept.boundary), Raised.of(swept.error)) == (
+            (path.name, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.REMOVE_FAILED, None),
+            Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{sub}'"))  # shutil.rmtree 报出所在的子目录
         assert os.listdir(sub) == ["inner"]
         assert _try(path) is LockState.ACQUIRED
     finally:
         sub.chmod(0o700)
-    assert run_dir.sweep_staging_dir(root, path.name, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
-    assert os.listdir(root) == []
+    assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == _removed(path.name)
+    assert tree(root) == {".": Dir()}
 
 
 # ---- 清理方与创建者的交错：创建者是真实进程，执行生产的 create_run_dir，在第一个暂存目录的指定几步停下 ----
@@ -1524,7 +1569,8 @@ def test_a_sweep_between_the_creators_mkdir_and_open_makes_the_creator_retry_und
     creator = _StagedCreator(tmp_path, ["after-mkdir"])
     try:
         first = creator.next()["name"]
-        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(first, run_dir.StagingOutcome.REMOVED)
+        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
+            name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
         creator.go()
         steps = creator.next()["done"]
         second = steps[2][1]
@@ -1543,7 +1589,7 @@ def test_a_sweep_between_the_creators_open_and_lock_makes_the_creator_retry_unde
     creator = _StagedCreator(tmp_path, ["after-open"])
     try:
         first = creator.next()["name"]
-        assert run_dir.sweep_staging_dir(root, first, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
+        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == _removed(first)
         creator.go()
         steps = creator.next()["done"]
         second = steps[3][1]
@@ -1582,11 +1628,14 @@ def test_a_creator_that_meets_the_sweepers_lock_gets_held_and_retries_under_a_ne
         assert steps == [["mkdir", first], ["open", "ok"], ["flock", "held"],
                          ["mkdir", second], ["open", "ok"], ["flock", "ok"], ["hold"]]
         if dry_run:
-            assert swept == run_dir.StagingSweep(first, run_dir.StagingOutcome.WOULD_REMOVE)
+            assert swept == run_dir.StagingSweep(name=first, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None,
+                                                 error=None)
             assert sorted(os.listdir(root)) == sorted([first, "r"]) and os.listdir(root / first) == []
-            assert run_dir.sweep_staging_dir(root, first, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
+            assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
+                name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
         else:
-            assert swept == run_dir.StagingSweep(first, run_dir.StagingOutcome.REMOVED)
+            assert swept == run_dir.StagingSweep(name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None,
+                                                 error=None)
         _built_run(root)
         assert _try(root / "r") is LockState.HELD
     finally:
@@ -1602,7 +1651,7 @@ def test_a_staging_directory_whose_creator_is_writing_is_skipped_as_held(tmp_pat
         first = creator.next()["name"]
         before = tree(root)
         assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
-            first, run_dir.StagingOutcome.SKIPPED, run_dir.StagingSkip.HELD)
+            name=first, outcome=run_dir.StagingOutcome.SKIPPED, skip=run_dir.StagingSkip.HELD, boundary=None, error=None)
         assert tree(root) == before
         creator.go()
         assert creator.next()["done"][-1] == ["hold"]
@@ -1646,10 +1695,11 @@ def test_a_staging_directory_left_by_a_killed_creator_is_cleared_and_a_dry_run_l
         before = tree(root)
         assert before == {".": Dir(), first: Dir(), f"{first}/run_meta.json": File(b"meta"), f"{first}/run_state.json": File(b"state")}
         assert run_dir.sweep_staging_dir(root, first, dry_run=True) == run_dir.StagingSweep(
-            first, run_dir.StagingOutcome.WOULD_REMOVE)
+            name=first, outcome=run_dir.StagingOutcome.WOULD_REMOVE, skip=None, boundary=None, error=None)
         assert tree(root) == before
-        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(first, run_dir.StagingOutcome.REMOVED)
-        assert os.listdir(root) == []
+        assert run_dir.sweep_staging_dir(root, first, dry_run=False) == run_dir.StagingSweep(
+            name=first, outcome=run_dir.StagingOutcome.REMOVED, skip=None, boundary=None, error=None)
+        assert tree(root) == {".": Dir()}
     finally:
         creator.close()
 
@@ -1691,8 +1741,8 @@ def test_a_sweeper_killed_midway_leaves_the_rest_unlocked_and_the_next_sweep_rem
         proc.wait(timeout=_TIMEOUT_S)
         assert len(os.listdir(path)) == 200
         assert _try(path) is LockState.ACQUIRED
-        assert run_dir.sweep_staging_dir(root, path.name, dry_run=False).outcome is run_dir.StagingOutcome.REMOVED
-        assert os.listdir(root) == []
+        assert run_dir.sweep_staging_dir(root, path.name, dry_run=False) == _removed(path.name)
+        assert tree(root) == {".": Dir()}
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1751,11 +1801,10 @@ def test_a_failed_creation_removes_its_staging_directory_with_only_two_descripto
     root = tmp_path / "runs"
     (root / "r").mkdir(parents=True)
     (root / "r" / "kept").write_text("kept", encoding="utf-8")
-    out = subprocess.run([sys.executable, "-I", "-c", _FEW_DESCRIPTORS_DRIVER, str(root)], capture_output=True, text=True,
-                         stdin=subprocess.DEVNULL, timeout=120)
-    assert out.returncode == 0, out.stderr
-    got = json.loads(out.stdout)
-    assert got["filled"] > 2 and (got["result"], got["left"]) == ("exists", [])
+    got = process_exit([sys.executable, "-I", "-c", _FEW_DESCRIPTORS_DRIVER, str(root)], timeout=120)
+    # 占满的描述符个数随宿主进程已经打开的描述符而变：只核它多于两个
+    assert (got.code, json_doc(got.out), got.err) == (
+        0, {"result": "exists", "left": [], "filled": matching("多于 2 的整数", lambda n: type(n) is int and n > 2)}, "")
     assert sorted(os.listdir(root)) == ["r", "warm"] and os.listdir(root / "r") == ["kept"]
 
 

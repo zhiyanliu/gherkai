@@ -24,6 +24,8 @@ moto 的条件表达式是模拟实现：以序号为条件的整体替换在真
 from __future__ import annotations
 
 import random
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -31,6 +33,10 @@ from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Statu
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
 
 _T0 = "2026-11-19T00:00:00Z"
 _CLAIMED = "2026-11-19T00:01:00Z"
@@ -55,7 +61,18 @@ def _create(store, scope_ids=("a", "b", "c"), *, run_id="run-1", hwm=0) -> RunMe
 
 
 def _done(scope_id, status, *, session=None) -> JobState:
-    return JobState(scope_id, status, session_id=session, claimed_at=_CLAIMED)
+    return JobState(scope_id=scope_id, status=status, session_id=session, claimed_at=_CLAIMED, result_id=None, message=None)
+
+
+def _job_state(scope_id, status, *, session_id=None, claimed_at=None, message=None) -> JobState:
+    """期望里的一个 job：每个字段都写出，没有给出的为 None（这里的写入口都不点名明细）。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=claimed_at, result_id=None, message=message)
+
+
+def _state(status, jobs, *, claim_count, high_water_mark=0, ended_at=None, message=None) -> RunState:
+    """期望读回的 run-1 的运行态，每个字段都写出：开始时刻是建 run 时的 _T0。"""
+    return RunState(run_id="run-1", status=status, jobs=jobs, started_at=_T0, ended_at=ended_at, high_water_mark=high_water_mark,
+                    message=message, claim_count=claim_count)
 
 
 @pytest.fixture
@@ -312,7 +329,8 @@ def test_projection_bringing_a_missing_session_or_claim_time_lands_once_then_not
 
     assert store.project_state("run-1", projected) is True
     assert log == ["write-hwm", "write-ok"] and _seq(table) == seq + 1
-    assert store.load_run_state("run-1").jobs["a"] == JobState("a", Status.RUNNING, session_id="sess-a", claimed_at=_CLAIMED)
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.RUNNING, session_id="sess-a", claimed_at=_CLAIMED)}, high_water_mark=1, claim_count=1)
 
     log.clear()
     assert store.project_state("run-1", projected) is True
@@ -391,10 +409,10 @@ def test_commit_rewrites_after_a_claim_landing_between_its_read_and_write(table,
     assert store.commit_job_states("run-1", [_done("a", Status.PASSED)], ended_at=_ENDED) is CommitOutcome.OPEN
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
-    got = store.load_run_state("run-1")
-    assert got.jobs["a"] == _done("a", Status.PASSED)
-    assert got.jobs["b"] == JobState("b", Status.RUNNING, claimed_at="2026-11-19T00:02:00Z")
-    assert (got.status, got.claim_count) == (Status.RUNNING, 2)
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.PASSED, claimed_at=_CLAIMED),
+        "b": _job_state("b", Status.RUNNING, claimed_at="2026-11-19T00:02:00Z"), "c": _job_state("c", Status.PENDING)},
+        claim_count=2)
 
 
 def test_commit_keeps_a_session_written_by_a_projection_between_its_read_and_write(table, store, other, monkeypatch):
@@ -409,10 +427,11 @@ def test_commit_keeps_a_session_written_by_a_projection_between_its_read_and_wri
 
     assert store.commit_job_states("run-1", [_done("a", Status.FAILED)], ended_at=_ENDED) is CommitOutcome.OPEN
 
-    assert log.count("write-rejected") == 1 and log[-1] == "write-ok"
-    got = store.load_run_state("run-1")
-    assert got.jobs["b"] == JobState("b", Status.RUNNING, session_id="sess-b", claimed_at=_CLAIMED)
-    assert (got.jobs["a"].status, got.high_water_mark) == (Status.FAILED, 7)
+    assert log == ["read", "other", "write-rejected", "read", "write-ok"]
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.FAILED, claimed_at=_CLAIMED),
+        "b": _job_state("b", Status.RUNNING, session_id="sess-b", claimed_at=_CLAIMED), "c": _job_state("c", Status.PENDING)},
+        high_water_mark=7, claim_count=2)
 
 
 def _session_by_job_write(other):
@@ -427,10 +446,10 @@ def _session_by_projection(other):
     assert other.project_state("run-1", projected) is True
 
 
-@pytest.mark.parametrize("other_write", [_session_by_job_write, _session_by_projection],
+@pytest.mark.parametrize("other_write, high_water_mark", [(_session_by_job_write, 0), (_session_by_projection, 3)],
                          ids=["update_job_state", "project_state"])
 def test_commit_keeps_a_session_of_its_own_job_written_between_its_read_and_write(table, store, other, monkeypatch,
-                                                                                   other_write):
+                                                                                   other_write, high_water_mark):
     """终态写读到 a 还没有会话之后，另一方为 a 写下会话（执行中的写，或投影）：被测的写被序号的条件挡下，重读之后按库中的条目合并，
     a 是给出的终态、带着另一方写下的会话；给出的参数没有会话，不以空值覆盖它。"""
     meta = _create(store)
@@ -441,8 +460,9 @@ def test_commit_keeps_a_session_of_its_own_job_written_between_its_read_and_writ
                                    ended_at=_ENDED) is CommitOutcome.OPEN
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
-    assert store.load_run_state("run-1").jobs["a"] == JobState("a", Status.PASSED, session_id="new-session",
-                                                               claimed_at=_CLAIMED)
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.PASSED, session_id="new-session", claimed_at=_CLAIMED), "b": _job_state("b", Status.PENDING),
+        "c": _job_state("c", Status.PENDING)}, high_water_mark=high_water_mark, claim_count=1)
 
 
 def test_commit_keeps_a_claim_time_of_its_own_job_written_between_its_read_and_write(table, store, other, monkeypatch):
@@ -455,9 +475,9 @@ def test_commit_keeps_a_claim_time_of_its_own_job_written_between_its_read_and_w
     assert store.commit_job_states("run-1", [JobState("a", Status.ERROR)], ended_at=_ENDED) is CommitOutcome.OPEN
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
-    got = store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.ERROR, claimed_at="2026-11-19T00:02:00Z")
-    assert got.claim_count == 1
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.ERROR, claimed_at="2026-11-19T00:02:00Z"), "b": _job_state("b", Status.PENDING),
+        "c": _job_state("c", Status.PENDING)}, claim_count=1)
 
 
 def test_commit_keeps_the_claim_token_of_a_job_claimed_between_its_read_and_write(table, store, other, monkeypatch):
@@ -500,9 +520,9 @@ def test_commit_after_a_rejection_takes_its_own_session_and_the_recorded_claim_t
                                    ended_at=_ENDED) is CommitOutcome.OPEN
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
-    got = store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.PASSED, session_id="sess-result", claimed_at=claimed)
-    assert got.claim_count == 1
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.PASSED, session_id="sess-result", claimed_at=claimed), "b": _job_state("b", Status.PENDING),
+        "c": _job_state("c", Status.PENDING)}, claim_count=1)
 
 
 def test_two_commits_each_reading_the_other_job_unfinished_end_the_run_once(table, store, other, monkeypatch):
@@ -565,7 +585,6 @@ def test_end_run_by_deadline_lands_after_a_claim_and_its_result_both_land_betwee
     running 的 job，结束写成立、写成；a 记 skipped，b 保留另一方写下的 error。序号只保证判断按最新的运行态，「没有执行中的 job」这一
     条件是结束写自带的。"""
     meta = _create(store, ("a", "b"))
-    ending = RUN_ENDINGS["deadline"]
 
     def claim_and_fail_to_launch():
         assert other.try_claim_job("run-1", "b", claimed_at=_CLAIMED) is True
@@ -573,27 +592,26 @@ def test_end_run_by_deadline_lands_after_a_claim_and_its_result_both_land_betwee
 
     log = _record(table, monkeypatch, before_write=[claim_and_fail_to_launch])
 
-    assert store.end_run("run-1", ending, ended_at=_ENDED) is True
+    assert store.end_run("run-1", RUN_ENDINGS["deadline"], ended_at=_ENDED) is True
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
-    got = store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.SKIPPED, message=ending.skipped_message)
-    assert got.jobs["b"] == _done("b", Status.ERROR)
-    assert (got.status, got.message, got.ended_at) == (Status.ERROR, ending.run_message, _ENDED)
+    assert store.load_run_state("run-1") == _state(Status.ERROR, {
+        "a": _job_state("a", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动"),
+        "b": _job_state("b", Status.ERROR, claimed_at=_CLAIMED)}, ended_at=_ENDED, message="已超过允许运行的时间", claim_count=1)
 
 
 def test_settling_end_run_records_a_job_claimed_between_its_read_and_write_as_aborted(table, store, other, monkeypatch):
     """处置的结束写读到之后另一方认领 b：重读之后再写，b 按运行态里的 running 记 aborted、带认领时刻，a 记 skipped。"""
     meta = _create(store, ("a", "b"))
-    ending = RUN_ENDINGS["settle-past-deadline"]
-    _record(table, monkeypatch, before_write=[lambda: other.try_claim_job("run-1", "b", claimed_at=_CLAIMED)])
+    log = _record(table, monkeypatch, before_write=[lambda: other.try_claim_job("run-1", "b", claimed_at=_CLAIMED)])
 
-    assert store.end_run("run-1", ending, ended_at=_ENDED) is True
+    assert store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at=_ENDED) is True
 
-    got = store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.SKIPPED, message=ending.skipped_message)
-    assert got.jobs["b"] == JobState("b", Status.ABORTED, claimed_at=_CLAIMED, message=ending.aborted_message)
-    assert (got.status, got.claim_count) == (Status.ABORTED, 1)
+    assert log == ["read", "other", "write-rejected", "read", "write-ok"]
+    assert store.load_run_state("run-1") == _state(Status.ABORTED, {
+        "a": _job_state("a", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）"),
+        "b": _job_state("b", Status.ABORTED, claimed_at=_CLAIMED, message="这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）")},
+        ended_at=_ENDED, message="已超过允许运行的时间（已记为已结束）", claim_count=1)
 
 
 def test_end_run_returns_false_when_the_last_commit_lands_between_its_read_and_write(table, store, other, monkeypatch):
@@ -690,9 +708,9 @@ def test_both_entries_write_once_without_contention_and_not_at_all_when_they_do_
     assert log == ["read", "write-ok"]
     log.clear()
     assert store.commit_job_states("run-1", [_done("a", Status.ERROR)], ended_at=_ENDED) is CommitOutcome.OPEN
-    with pytest.raises(ValueError):
-        store.commit_job_states("run-1", [_done("ghost", Status.PASSED)], ended_at=_ENDED)
-    assert "write-ok" not in log and "write-rejected" not in log
+    assert outcome(store.commit_job_states, "run-1", [_done("ghost", Status.PASSED)], ended_at=_ENDED) == Raised(
+        ValueError, "job ghost 不在 run run-1 的运行态里")
+    assert log == ["read", "read"]
 
     store.update_job_state("run-1", JobState("b", Status.RUNNING))  # 不经被测入口的前提写，下面清掉它的记录
     log.clear()
@@ -738,21 +756,22 @@ def test_exhausted_retries_raise_without_changing_the_record(table, store, other
     monkeypatch.setattr(ddb.time, "sleep", sleeps.append)
     meta = _create(store)
     _claim(store, meta)
-    attempts = ddb._REPLACE_MAX_RETRIES + 1
+    attempts = 11  # 首次加十次重试
     sessions = iter(range(attempts))
     log = _record(table, monkeypatch, before_write=[
         lambda: other.update_job_state("run-1", JobState("c", Status.RUNNING, session_id=f"s{next(sessions)}"))
     ] * attempts)
 
-    with pytest.raises(ddb.RunStateWriteContended) as raised:
-        _replace_via(store, entry)
+    got = outcome(_replace_via, store, entry)
 
-    assert raised.value.attempts == attempts and raised.value.run_id == "run-1"
-    assert log.count("write-rejected") == attempts and "write-ok" not in log
-    assert len(sleeps) == attempts - 1
-    got = store.load_run_state("run-1")
-    assert (got.status, got.jobs["a"].status) == (Status.RUNNING, Status.RUNNING)
-    assert got.jobs["c"] == JobState("c", Status.RUNNING, session_id=f"s{attempts - 1}")
+    assert (got, got.error.table, got.error.run_id, got.error.attempts) == (Raised(
+        ddb.RunStateWriteContended, "写入运行状态表 gherkai-runs 里 run run-1 的状态时，连续 11 次都有同时进行的其他写入先落下，"
+                                    "这次没有写成；请稍后重试。"), "gherkai-runs", "run-1", 11)
+    assert log == ["read", "other", "write-rejected"] * attempts
+    assert sleeps == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12]  # 第 k 次重试之前等 0.01 * 2 ** (k - 1) 秒
+    assert store.load_run_state("run-1") == _state(Status.RUNNING, {
+        "a": _job_state("a", Status.RUNNING, claimed_at=_CLAIMED), "b": _job_state("b", Status.PENDING),
+        "c": _job_state("c", Status.RUNNING, session_id="s10")}, claim_count=1)
 
 
 # ---------- 整体替换的条件里「run 未结束」一项（ADR 0030 决定六「两个写入口的步骤」）----------
@@ -784,7 +803,7 @@ def test_a_run_ended_without_a_write_seq_increment_between_read_and_write_is_not
 
     log = _record(table, monkeypatch, before_write=[end_without_increment])
 
-    assert _replace_via(store, entry) == _NOT_WRITTEN[entry]
+    assert typed(_replace_via(store, entry)) == _NOT_WRITTEN[entry]
 
     assert log == ["read", "other", "write-rejected", "read"]
     assert written[0].get("write_seq") == (1 if has_write_seq else None), "前提：对方的写没有改写入序号"
@@ -801,11 +820,8 @@ def test_a_state_deleted_between_read_and_write_is_not_recreated(table, store, r
     raw_table.update_item(Key=_STATE_KEY, UpdateExpression="REMOVE write_seq")
     log = _record(table, monkeypatch, before_write=[lambda: raw_table.delete_item(Key=_STATE_KEY)])
 
-    if entry == "commit_job_states":
-        with pytest.raises(FileNotFoundError):
-            _replace_via(store, entry)
-    else:
-        assert _replace_via(store, entry) is False
+    assert typed(outcome(_replace_via, store, entry)) == (
+        Raised(FileNotFoundError, "commit_job_states：STATE 不存在（须先 create_run）：run-1") if entry == "commit_job_states" else False)
 
     assert log == ["read", "other", "write-rejected", "read"]
     assert "Item" not in raw_table.get_item(Key=_STATE_KEY, ConsistentRead=True)
@@ -836,10 +852,11 @@ def test_an_error_other_than_a_failed_condition_is_raised_without_rereading(tabl
 
     monkeypatch.setattr(table, "update_item", update_item)
 
-    with pytest.raises(ClientError) as raised:
-        _replace_via(store, entry)
+    got = outcome(_replace_via, store, entry)
 
-    assert raised.value is too_large
+    assert (got, got.error is too_large) == (Raised(
+        ClientError, "An error occurred (ValidationException) when calling the UpdateItem operation: Item size has exceeded the "
+                     "maximum allowed size"), True)
     assert len(calls) == 1 and sleeps == []
     assert _raw(table) == before
 
@@ -852,7 +869,7 @@ def test_a_write_seq_that_is_not_an_integer_raises_unreadable_without_writing(ta
     入口抛的与 `load_run_state` 对同一条目抛出的相同（公共部分的 `CommonPartUnreadable`），处置与显示完整运行态的命令因而说同一句；
     只在 adapter 上、供闸用的 error 变体抛 `RunStateUnreadable`。"""
     from gherkai_core.adapters.run_store.ddb import RunStateUnreadable
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS, CommonPartUnreadable
+    from gherkai_core.serialize import CommonPartUnreadable
 
     meta = _create(store)
     _claim(store, meta)
@@ -860,18 +877,16 @@ def test_a_write_seq_that_is_not_an_integer_raises_unreadable_without_writing(ta
     before = _raw(table)
     log = _record(table, monkeypatch)
 
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        _replace_via(store, entry)
+    got = outcome(_replace_via, store, entry)
 
     assert log == ["read"]
     assert _raw(table) == before
     if entry == "end_run_as_error":
-        assert isinstance(raised.value, RunStateUnreadable)
+        assert got == Raised(RunStateUnreadable, "读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现写入序号不是整数，记录读不出，"
+                                                 "这次没有改写它。")
     else:
-        assert type(raised.value) is CommonPartUnreadable
-        with pytest.raises(CommonPartUnreadable) as loaded:
-            store.load_run_state("run-1")
-        assert str(raised.value) == str(loaded.value)
+        assert got == Raised(CommonPartUnreadable, "写入序号不是整数")
+        assert outcome(store.load_run_state, "run-1") == Raised(CommonPartUnreadable, "写入序号不是整数")
 
 
 # ---------- jobs Map 条目的 job 级说明 ----------

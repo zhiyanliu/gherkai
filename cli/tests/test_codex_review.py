@@ -7,15 +7,15 @@
 """
 from __future__ import annotations
 
-import json
+import errno
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from _doc_rules import REPO
+from _exits import WorkerExit, json_doc, process_exit
 
 TOOL = REPO / "tools" / "codex_review.py"
 METHOD_DOC = REPO / "docs" / "ai-eng" / "peer-review.md"
@@ -71,8 +71,11 @@ def env(tmp_path):
     fake = bin_dir / "codex"
     fake.write_text(f"#!{sys.executable}\n{FAKE_CODEX}", encoding="utf-8")
     fake.chmod(0o755)
-    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-            "FAKE_CODEX_RECORD": str(tmp_path / "record.json")}
+    # argparse 按 COLUMNS 折用法行：固定成 80 列，用法的整段与执行测试的终端无关。不带 PYTHONUNBUFFERED：替身的标准输出照解释器的
+    # 缺省整块缓冲，日志里两条流的先后因此固定（见 `_LOG`）
+    inherited = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    return {**inherited, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FAKE_CODEX_RECORD": str(tmp_path / "record.json"), "COLUMNS": "80"}
 
 
 def _brief(tmp_path: Path, text: str | bytes) -> Path:
@@ -84,75 +87,136 @@ def _brief(tmp_path: Path, text: str | bytes) -> Path:
     return path
 
 
-def _run(env: dict, *args: str, **extra) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, str(TOOL), *args], env={**env, **extra}, capture_output=True, text=True)
+def _run(env: dict, *args: str, **extra) -> WorkerExit:
+    return process_exit([sys.executable, str(TOOL), *args], env={**env, **extra})
 
 
 def _record(tmp_path: Path) -> dict | None:
+    """替身 codex 记下的参数与标准输入（字节按 latin-1 存成文字）；codex 没有被调用时为 None。"""
     path = tmp_path / "record.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    return json_doc(path.read_bytes().decode("utf-8"), end="") if path.exists() else None
 
 
-@pytest.mark.parametrize(("text", "mode", "passes"), [
+def _text(path: Path) -> str | None:
+    """工具或替身写下的文件的全文；文件不存在时为 None。"""
+    return path.read_bytes().decode("utf-8") if path.exists() else None
+
+
+# 缺少标记时提示里逐项列出的说明与指向方法文档的一句
+_NEED_BASELINE = ("基准段：一行顶格、以 # 加空格开头、含「基准」的标题（如「## 基准：受审对象要做到什么」；缩进的标题不算），"
+                  "标题下写受审对象必须成立的性质")
+_NEED_TREND = ("趋势：一行同时写出「趋势」与各轮基准之内的意见条数，括号里注当轮最重的后果"
+               "（如「趋势：基准之内 6（误处置活进程）→ 3（同上）→ 1（文档失真）」）")
+_NEED_DISPOSITION = ("上轮流程处置：一行写「上轮流程处置：」，冒号之后抄复核者上一轮的原判，取「已闭合」「继续修正」「待取证」"
+                     "「待裁定」「熔断」之一，名称不加粗、取值不加引号（如「上轮流程处置：继续修正」）")
+_GUIDE = ("细则见 docs/ai-eng/peer-review.md 第三、四节：各项标记的写法在第三节「固定标记」条，暂停的原因与解除依据在第四节"
+          "「停下来的原因」条，趋势怎么看在第四节「每轮送出下一轮之前看趋势」条；本会话上下文压缩之后没有读过它的，先读再送。")
+_KIND = {"first": "--round first", "fresh": "--round followup，不带 --resume", "resume": "--round followup，带 --resume"}
+
+
+def _need_release(value: str) -> str:
+    return (f"解除依据：上轮流程处置是「{value}」，要另有一行「解除依据：」（名称不加粗），冒号之后写明暂停的原因凭什么已经解除"
+            "（如取到的证据、owner 的答复）；还没有解除依据时不送")
+
+
+def _missing(brief: Path, mode: str, *items: str) -> WorkerExit:
+    """缺少标记时工具的整份出口：退出码 2，标准输出为空，标准错误点名简报与轮次、逐项列出缺的标记，再指向方法文档。"""
+    listed = "".join(f"\n  - {item}" for item in items)
+    return WorkerExit(2, "", f"codex_review: 简报 {brief}（{_KIND[mode]}）缺少下列标记，本轮没有送出，补上再送：{listed}\n{_GUIDE}\n")
+
+
+def _sent(out: Path, *, code: int = 0, session: bool = True) -> WorkerExit:
+    """codex 被调用之后工具的整份出口：codex 的退出码；标准输出是日志里 session id 的一行（替身打印了它时）与输出文件路径。"""
+    return WorkerExit(code, ("session id: 0199-abc\n" if session else "") + f"{out}\n", "")
+
+
+def _usage_error(message: str) -> WorkerExit:
+    """argparse 拒绝命令行时的整份出口：退出码 2，标准错误是用法与那一句报错。"""
+    return WorkerExit(2, "", ("usage: codex_review.py [-h] --round {first,followup} --brief BRIEF --out OUT\n"
+                              "                       [--resume 会话 id] [--log LOG] [--model MODEL]\n"
+                              "                       [--effort EFFORT]\n"
+                              f"codex_review.py: error: {message}\n"))
+
+
+def _call(out: Path, mode: str, sent: bytes, *options: str) -> dict:
+    """替身 codex 应记下的调用：按轮次的两种形态（options 是模型与推理强度的参数），标准输入是 sent 的字节。"""
+    head = ["exec", "resume", "sid", "-c", 'sandbox_mode="read-only"'] if mode == "resume" else ["exec", "-s", "read-only"]
+    return {"args": [*head, *options, "-o", str(out), "-"], "stdin": sent.decode("latin-1")}
+
+
+def _sent_stdin(text: str) -> bytes:
+    """简报原文的字节（不以 LF 结尾时补一个 LF）之后接附段。"""
+    raw = text.encode("utf-8")
+    return _stdin_for(raw if raw.endswith(b"\n") else raw + b"\n")
+
+
+# 替身 codex 的两条流都写进日志：标准输出写进文件时整块缓冲，到退出之前才冲出，所以标准错误的一行在前
+_LOG = "替身 codex 的 stderr\nsession id: 0199-abc\n"
+
+
+@pytest.mark.parametrize(("text", "mode", "missing"), [
     # 新对象的首轮：只查基准
-    (GOOD_FIRST, "first", True),
-    (BAD, "first", False),
-    (TREND + DISPOSITION, "first", False),                 # 后续轮的标记代替不了基准
+    (GOOD_FIRST, "first", ()),
+    (BAD, "first", (_NEED_BASELINE,)),
+    (TREND + DISPOSITION, "first", (_NEED_BASELINE,)),     # 后续轮的标记代替不了基准
     # 换了上下文的后续轮：基准加后续轮的标记
-    (GOOD_FOLLOWUP, "fresh", True),
-    (GOOD_FIRST, "fresh", False),                          # 只有基准
-    (TREND + DISPOSITION, "fresh", False),                 # 没有基准
-    (GOOD_FIRST + DISPOSITION, "fresh", False),            # 缺趋势
-    (GOOD_FIRST + TREND, "fresh", False),                  # 缺上轮流程处置
+    (GOOD_FOLLOWUP, "fresh", ()),
+    (GOOD_FIRST, "fresh", (_NEED_TREND, _NEED_DISPOSITION)),  # 只有基准
+    (TREND + DISPOSITION, "fresh", (_NEED_BASELINE,)),     # 没有基准
+    (GOOD_FIRST + DISPOSITION, "fresh", (_NEED_TREND,)),   # 缺趋势
+    (GOOD_FIRST + TREND, "fresh", (_NEED_DISPOSITION,)),   # 缺上轮流程处置
     # 续接的后续轮：只查后续轮的标记
-    (GOOD_RESUME, "resume", True),
-    (TREND + DISPOSITION, "resume", True),                 # 不要求基准
-    (GOOD_FOLLOWUP, "resume", True),
-    (BAD, "resume", False),
-    (GOOD_FIRST, "resume", False),                         # 只有基准
-    (DISPOSITION, "resume", False),                        # 缺趋势
-    (TREND, "resume", False),                              # 缺上轮流程处置
-    (TREND + "上轮流程处置：继续修正\n上轮流程处置：熔断\n", "resume", False),  # 任一行取暂停类的值即要解除依据
+    (GOOD_RESUME, "resume", ()),
+    (TREND + DISPOSITION, "resume", ()),                   # 不要求基准
+    (GOOD_FOLLOWUP, "resume", ()),
+    (BAD, "resume", (_NEED_TREND, _NEED_DISPOSITION)),
+    (GOOD_FIRST, "resume", (_NEED_TREND, _NEED_DISPOSITION)),  # 只有基准
+    (DISPOSITION, "resume", (_NEED_TREND,)),               # 缺趋势
+    (TREND, "resume", (_NEED_DISPOSITION,)),               # 缺上轮流程处置
+    (TREND + "上轮流程处置：继续修正\n上轮流程处置：熔断\n", "resume", (_need_release("熔断"),)),  # 任一行取暂停类的值即要解除依据
     # 基准标题的形态（首轮）
-    ("# 基准\n", "first", True),
-    ("###### 基准\n", "first", True),
-    ("####### 基准\n", "first", False),                    # 七个井号不是标题
-    ("##基准\n", "first", False),                          # 井号后没有空格
-    ("  ## 基准\n", "first", False),                       # 不在行首
-    ("基准：受审对象要做到什么\n", "first", False),        # 不是标题
-    ("## 受审对象\n\n正文提到基准\n", "first", False),
-    ("\ufeff## 基准\n", "first", True),                    # 文件开头的 BOM 不影响首行标题
-    ("复核简报\r## 基准\r", "first", True),                # 只用 CR 换行：标题在行首，算有
-    ("# 复核简报\r正文提到基准\r", "first", False),        # 只用 CR 换行：基准不在标题行里，算缺
-    ("# 复核简报\r\n## 基准\r\n", "first", True),          # CRLF 换行
-    ("## 基准\r" + TREND.replace("\n", "\r") + DISPOSITION.replace("\n", "\r"), "fresh", True),  # 后续轮的标记同样按行检查
+    ("# 基准\n", "first", ()),
+    ("###### 基准\n", "first", ()),
+    ("####### 基准\n", "first", (_NEED_BASELINE,)),        # 七个井号不是标题
+    ("##基准\n", "first", (_NEED_BASELINE,)),              # 井号后没有空格
+    ("  ## 基准\n", "first", (_NEED_BASELINE,)),           # 不在行首
+    ("基准：受审对象要做到什么\n", "first", (_NEED_BASELINE,)),  # 不是标题
+    ("## 受审对象\n\n正文提到基准\n", "first", (_NEED_BASELINE,)),
+    ("\ufeff## 基准\n", "first", ()),                      # 文件开头的 BOM 不影响首行标题
+    ("复核简报\r## 基准\r", "first", ()),                  # 只用 CR 换行：标题在行首，算有
+    ("# 复核简报\r正文提到基准\r", "first", (_NEED_BASELINE,)),  # 只用 CR 换行：基准不在标题行里，算缺
+    ("# 复核简报\r\n## 基准\r\n", "first", ()),            # CRLF 换行
+    ("## 基准\r" + TREND.replace("\n", "\r") + DISPOSITION.replace("\n", "\r"), "fresh", ()),  # 后续轮的标记同样按行检查
     # 趋势一行的形态（续接，上轮流程处置齐备）
-    ("趋势：意见逐轮变少\n" + DISPOSITION, "resume", False),            # 趋势一行没有数字
-    ("趋势：意见逐轮变少\n第 3 轮\n" + DISPOSITION, "resume", False),   # 数字不在同一行
-    ("上一轮 3 条意见，本轮 1 条：趋势收敛\n" + DISPOSITION, "resume", True),
+    ("趋势：意见逐轮变少\n" + DISPOSITION, "resume", (_NEED_TREND,)),            # 趋势一行没有数字
+    ("趋势：意见逐轮变少\n第 3 轮\n" + DISPOSITION, "resume", (_NEED_TREND,)),   # 数字不在同一行
+    ("上一轮 3 条意见，本轮 1 条：趋势收敛\n" + DISPOSITION, "resume", ()),
     # 条数没有下降照样放行：工具只查标记在不在，不按数字判断是否收敛
-    ("趋势：基准之内 3（错误处置活进程）→ 3（文档失真）\n" + DISPOSITION, "resume", True),
-    ("趋势：基准之内 2（文档失真）→ 3（错误处置活进程）\n" + DISPOSITION, "resume", True),
+    ("趋势：基准之内 3（错误处置活进程）→ 3（文档失真）\n" + DISPOSITION, "resume", ()),
+    ("趋势：基准之内 2（文档失真）→ 3（错误处置活进程）\n" + DISPOSITION, "resume", ()),
     # 解除依据冒号之后的内容不限写法，带引号也算有
-    (TREND + "上轮流程处置：熔断\n解除依据：「owner 已答复」\n", "resume", True),
-    ("普通任务，请写一个函数。\n", "first", False),        # 不判断是不是复核简报，一律检查
+    (TREND + "上轮流程处置：熔断\n解除依据：「owner 已答复」\n", "resume", ()),
+    ("普通任务，请写一个函数。\n", "first", (_NEED_BASELINE,)),  # 不判断是不是复核简报，一律检查
 ])
-def test_marks_by_round_decide_whether_codex_is_called(tmp_path, env, text, mode, passes):
+def test_marks_by_round_decide_whether_codex_is_called(tmp_path, env, text, mode, missing):
     brief = _brief(tmp_path, text)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(out))
-    assert proc.returncode == (0 if passes else 2), proc.stderr
-    assert (_record(tmp_path) is not None) == passes
-    assert Path(f"{out}.log").exists() == passes
+    got = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(out))
+    if missing:
+        assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (_missing(brief, mode, *missing), None, None)
+    else:
+        assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (
+            _sent(out), _call(out, mode, _sent_stdin(text)), _LOG)
 
 
 @pytest.mark.parametrize("value", ["已闭合", "继续修正", "待取证", "待裁定", "熔断"])
 @pytest.mark.parametrize("mode", ["fresh", "resume"])
 def test_each_of_the_five_dispositions_is_accepted(tmp_path, env, value, mode):
-    brief = _brief(tmp_path, GOOD_FIRST + TREND + f"上轮流程处置：{value}\n" + RELEASE)
-    proc = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 0, proc.stderr
-    assert _record(tmp_path) is not None
+    text = GOOD_FIRST + TREND + f"上轮流程处置：{value}\n" + RELEASE
+    brief = _brief(tmp_path, text)
+    out = tmp_path / "out.md"
+    got = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path)) == (_sent(out), _call(out, mode, _stdin_for(text.encode("utf-8"))))
 
 
 @pytest.mark.parametrize("line", [
@@ -170,9 +234,8 @@ def test_each_of_the_five_dispositions_is_accepted(tmp_path, env, value, mode):
 ])
 def test_disposition_line_is_the_name_a_colon_and_one_of_the_values(tmp_path, env, line):
     brief = _brief(tmp_path, TREND + line + "\n")
-    proc = _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 2 and _record(tmp_path) is None
-    assert "\n  - 上轮流程处置：" in proc.stderr and "名称不加粗、取值不加引号" in proc.stderr
+    got = _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
+    assert (got, _record(tmp_path)) == (_missing(brief, "resume", _NEED_DISPOSITION), None)
 
 
 @pytest.mark.parametrize(("value", "needs_release"), [
@@ -180,12 +243,14 @@ def test_disposition_line_is_the_name_a_colon_and_one_of_the_values(tmp_path, en
 ])
 @pytest.mark.parametrize("mode", ["fresh", "resume"])
 def test_paused_dispositions_need_a_release_line(tmp_path, env, value, needs_release, mode):
-    brief = _brief(tmp_path, GOOD_FIRST + TREND + f"上轮流程处置：{value}\n")
-    proc = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == (2 if needs_release else 0), proc.stderr
-    assert (_record(tmp_path) is None) == needs_release
+    text = GOOD_FIRST + TREND + f"上轮流程处置：{value}\n"
+    brief = _brief(tmp_path, text)
+    out = tmp_path / "out.md"
+    got = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(out))
     if needs_release:
-        assert f"\n  - 解除依据：上轮流程处置是「{value}」" in proc.stderr
+        assert (got, _record(tmp_path)) == (_missing(brief, mode, _need_release(value)), None)
+    else:
+        assert (got, _record(tmp_path)) == (_sent(out), _call(out, mode, _stdin_for(text.encode("utf-8"))))
 
 
 @pytest.mark.parametrize(("release", "passes"), [
@@ -202,52 +267,56 @@ def test_paused_dispositions_need_a_release_line(tmp_path, env, value, needs_rel
     ("**解除依据**：取到了真实进程的日志", False),         # 名称加粗，不认
 ])
 def test_release_line_needs_content_after_the_colon(tmp_path, env, release, passes):
-    brief = _brief(tmp_path, TREND + "上轮流程处置：熔断\n" + release + "\n")
-    proc = _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == (0 if passes else 2), proc.stderr
-    assert (_record(tmp_path) is not None) == passes
+    text = TREND + "上轮流程处置：熔断\n" + release + "\n"
+    brief = _brief(tmp_path, text)
+    out = tmp_path / "out.md"
+    got = _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(out))
+    if passes:
+        assert (got, _record(tmp_path)) == (_sent(out), _call(out, "resume", _stdin_for(text.encode("utf-8"))))
+    else:
+        assert (got, _record(tmp_path)) == (_missing(brief, "resume", _need_release("熔断")), None)
 
 
 @pytest.mark.parametrize("disposition_colon", ["：", ":", ": "])
 @pytest.mark.parametrize("release_colon", ["：", ":", ": "])
 def test_full_width_and_half_width_colons_are_both_accepted(tmp_path, env, disposition_colon, release_colon):
     brief = _brief(tmp_path, TREND + f"上轮流程处置{disposition_colon}熔断\n解除依据{release_colon}owner 已答复\n")
-    proc = _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out.md"
+    assert _run(env, *ROUND_ARGS["resume"], "--brief", str(brief), "--out", str(out)) == _sent(out)
 
 
 def test_resume_with_first_round_is_a_usage_error(tmp_path, env):
     brief = _brief(tmp_path, GOOD_FOLLOWUP)  # 标记齐备，拦下它的只是轮次与 --resume 不相容
     out = tmp_path / "out.md"
-    proc = _run(env, "--round", "first", "--resume", "sid", "--brief", str(brief), "--out", str(out))
-    assert proc.returncode == 2 and proc.stdout == ""
-    assert "--resume 只能与 --round followup 同用" in proc.stderr
-    assert _record(tmp_path) is None and not Path(f"{out}.log").exists()
+    got = _run(env, "--round", "first", "--resume", "sid", "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (_usage_error(
+        "--resume 只能与 --round followup 同用：续接的是同一受审对象上一轮的会话，新对象的首轮用全新会话"), None, None)
 
 
-@pytest.mark.parametrize("round_args", [(), ("--round", "second"), ("--round", "resume"), ("--round",)])
-def test_round_must_be_first_or_followup(tmp_path, env, round_args):
+@pytest.mark.parametrize(("round_args", "error"), [
+    ((), "the following arguments are required: --round"),
+    (("--round", "second"), "argument --round: invalid choice: 'second' (choose from 'first', 'followup')"),
+    (("--round", "resume"), "argument --round: invalid choice: 'resume' (choose from 'first', 'followup')"),
+    (("--round",), "argument --round: expected one argument"),
+])
+def test_round_must_be_first_or_followup(tmp_path, env, round_args, error):
     brief = _brief(tmp_path, GOOD_FOLLOWUP)
     out = tmp_path / "out.md"
-    proc = _run(env, *round_args, "--brief", str(brief), "--out", str(out))
-    assert proc.returncode == 2 and proc.stdout == "" and "--round" in proc.stderr
-    assert _record(tmp_path) is None and not Path(f"{out}.log").exists()
+    got = _run(env, *round_args, "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (_usage_error(error), None, None)
 
 
-@pytest.mark.parametrize(("text", "mode", "kind", "missing"), [
-    (BAD, "first", "（--round first）", ["基准段"]),
-    (BAD, "fresh", "（--round followup，不带 --resume）", ["基准段", "趋势", "上轮流程处置"]),
-    (BAD, "resume", "（--round followup，带 --resume）", ["趋势", "上轮流程处置"]),
-    (TREND + "上轮流程处置：待裁定\n", "resume", "（--round followup，带 --resume）", ["解除依据"]),
+@pytest.mark.parametrize(("text", "mode", "missing"), [
+    (BAD, "fresh", (_NEED_BASELINE, _NEED_TREND, _NEED_DISPOSITION)),
+    (TREND + "上轮流程处置：待裁定\n", "resume", (_need_release("待裁定"),)),
 ])
-def test_missing_mark_message_names_the_items_and_the_guide(tmp_path, env, text, mode, kind, missing):
+def test_missing_mark_message_names_the_items_and_the_guide(tmp_path, env, text, mode, missing):
+    """提示点名简报与轮次，按先后逐项列出缺的标记，再指向方法文档里写法所在的条目。BAD 在首轮与续接轮上的提示见
+    `test_marks_by_round_decide_whether_codex_is_called`。"""
     brief = _brief(tmp_path, text)
-    proc = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 2 and proc.stdout == ""
-    assert f"简报 {brief}{kind}缺少下列标记" in proc.stderr and "本轮没有送出" in proc.stderr
-    assert re.findall(r"^  - (基准段|趋势|上轮流程处置|解除依据)：", proc.stderr, flags=re.M) == missing
-    assert "docs/ai-eng/peer-review.md 第三、四节" in proc.stderr and "上下文压缩之后没有读过它的，先读再送" in proc.stderr
-    assert "第三节「固定标记」条" in proc.stderr and "第四节「停下来的原因」条" in proc.stderr
+    out = tmp_path / "out.md"
+    got = _run(env, *ROUND_ARGS[mode], "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (_missing(brief, mode, *missing), None, None)
 
 
 def test_entries_named_in_the_hints_exist_in_the_method_doc():
@@ -259,69 +328,60 @@ def test_entries_named_in_the_hints_exist_in_the_method_doc():
     assert "\n- **停下来的原因" in fourth and "\n- **每轮送出下一轮之前看趋势" in fourth and "\n- **熔断" in fourth
 
 
-@pytest.mark.parametrize("target", ["no-such-brief.md", "."])
-def test_unreadable_brief_is_a_usage_error(tmp_path, env, target):
+@pytest.mark.parametrize(("target", "error"), [("no-such-brief.md", errno.ENOENT), (".", errno.EISDIR)])
+def test_unreadable_brief_is_a_usage_error(tmp_path, env, target, error):
+    """读不到的原因取操作系统对那个错误号的说明。"""
     brief = tmp_path / target
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 2 and proc.stdout == ""
-    assert f"简报 {brief} 读不到" in proc.stderr and "本轮没有送出" in proc.stderr
-    assert _record(tmp_path) is None
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
+    assert (got, _record(tmp_path)) == (
+        WorkerExit(2, "", f"codex_review: 简报 {brief} 读不到（{os.strerror(error)}），本轮没有送出。\n"), None)
 
 
 def test_first_round_call_form_stdin_log_and_output(tmp_path, env):
     brief = _brief(tmp_path, GOOD_FIRST)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out))
-    assert proc.returncode == 0, proc.stderr
-    record = _record(tmp_path)
-    assert record["args"] == ["exec", "-s", "read-only", "-o", str(out), "-"]
-    assert record["stdin"].encode("latin-1") == _stdin_for(GOOD_FIRST.encode("utf-8"))
-    log = Path(f"{out}.log").read_text(encoding="utf-8")
-    assert "session id: 0199-abc" in log and "替身 codex 的 stderr" in log
-    assert proc.stdout == f"session id: 0199-abc\n{out}\n"
-    assert out.read_bytes().decode("utf-8") == "复核意见\n"
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path), _text(Path(f"{out}.log")), _text(out)) == (
+        _sent(out), {"args": ["exec", "-s", "read-only", "-o", str(out), "-"],
+                     "stdin": _stdin_for(GOOD_FIRST.encode("utf-8")).decode("latin-1")}, _LOG, "复核意见\n")
 
 
 def test_first_round_passes_model_and_effort(tmp_path, env):
     brief = _brief(tmp_path, GOOD_FIRST)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), "--model", "m1", "--effort", "ultra")
-    assert proc.returncode == 0, proc.stderr
-    assert _record(tmp_path)["args"] == ["exec", "-s", "read-only", "-m", "m1", "-c", 'model_reasoning_effort="ultra"',
-                                         "-o", str(out), "-"]
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), "--model", "m1", "--effort", "ultra")
+    assert (got, _record(tmp_path)) == (_sent(out), {
+        "args": ["exec", "-s", "read-only", "-m", "m1", "-c", 'model_reasoning_effort="ultra"', "-o", str(out), "-"],
+        "stdin": _stdin_for(GOOD_FIRST.encode("utf-8")).decode("latin-1")})
 
 
 def test_followup_without_resume_opens_a_new_session(tmp_path, env):
     brief = _brief(tmp_path, GOOD_FOLLOWUP)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["fresh"], "--brief", str(brief), "--out", str(out))
-    assert proc.returncode == 0, proc.stderr
-    record = _record(tmp_path)
-    assert record["args"] == ["exec", "-s", "read-only", "-o", str(out), "-"]
-    assert record["stdin"].encode("latin-1") == _stdin_for(GOOD_FOLLOWUP.encode("utf-8"))
+    got = _run(env, *ROUND_ARGS["fresh"], "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path)) == (_sent(out), {
+        "args": ["exec", "-s", "read-only", "-o", str(out), "-"],
+        "stdin": _stdin_for(GOOD_FOLLOWUP.encode("utf-8")).decode("latin-1")})
 
 
 def test_resume_call_form_and_explicit_log(tmp_path, env):
     brief = _brief(tmp_path, GOOD_RESUME)
     out, log = tmp_path / "out.md", tmp_path / "round-2.log"
-    proc = _run(env, "--round", "followup", "--brief", str(brief), "--out", str(out), "--resume", "0199-abc",
-                "--log", str(log), "--model", "m1", "--effort", "ultra")
-    assert proc.returncode == 0, proc.stderr
-    record = _record(tmp_path)
-    assert record["args"] == ["exec", "resume", "0199-abc", "-c", 'sandbox_mode="read-only"',
-                              "-m", "m1", "-c", 'model_reasoning_effort="ultra"', "-o", str(out), "-"]
-    assert record["stdin"].encode("latin-1") == _stdin_for(GOOD_RESUME.encode("utf-8"))
-    assert "替身 codex 的 stderr" in log.read_bytes().decode("utf-8")
-    assert not Path(f"{out}.log").exists()
+    got = _run(env, "--round", "followup", "--brief", str(brief), "--out", str(out), "--resume", "0199-abc",
+               "--log", str(log), "--model", "m1", "--effort", "ultra")
+    assert (got, _record(tmp_path), _text(log), _text(Path(f"{out}.log"))) == (_sent(out), {
+        "args": ["exec", "resume", "0199-abc", "-c", 'sandbox_mode="read-only"',
+                 "-m", "m1", "-c", 'model_reasoning_effort="ultra"', "-o", str(out), "-"],
+        "stdin": _stdin_for(GOOD_RESUME.encode("utf-8")).decode("latin-1")}, _LOG, None)
 
 
 def test_resume_without_model_and_effort(tmp_path, env):
     brief = _brief(tmp_path, GOOD_RESUME)
     out = tmp_path / "out.md"
-    proc = _run(env, "--round", "followup", "--brief", str(brief), "--out", str(out), "--resume", "0199-abc")
-    assert proc.returncode == 0, proc.stderr
-    assert _record(tmp_path)["args"] == ["exec", "resume", "0199-abc", "-c", 'sandbox_mode="read-only"',
-                                         "-o", str(out), "-"]
+    got = _run(env, "--round", "followup", "--brief", str(brief), "--out", str(out), "--resume", "0199-abc")
+    assert (got, _record(tmp_path)) == (_sent(out), {
+        "args": ["exec", "resume", "0199-abc", "-c", 'sandbox_mode="read-only"', "-o", str(out), "-"],
+        "stdin": _stdin_for(GOOD_RESUME.encode("utf-8")).decode("latin-1")})
 
 
 @pytest.mark.parametrize(("raw", "end"), [
@@ -333,14 +393,11 @@ def test_resume_without_model_and_effort(tmp_path, env):
     ("## 基准".encode("utf-8"), b"\n"),
 ])
 def test_appendix_follows_the_brief_bytes_and_the_brief_file_is_unchanged(tmp_path, env, raw, end):
+    """不论简报用哪种换行，附段之前都是一个空行、一行 `---`、一个空行（`_stdin_for` 的写法）。"""
     brief = _brief(tmp_path, raw)
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(tmp_path / "out.md"))
-    assert proc.returncode == 0, proc.stderr
-    stdin = _record(tmp_path)["stdin"].encode("latin-1")
-    assert stdin == _stdin_for(raw + end)
-    # 不论简报用哪种换行，附段之前都是一个空行、一行 `---`、一个空行
-    assert stdin.decode("utf-8", errors="replace").splitlines()[-4:] == ["", "---", "", APPENDIX]
-    assert brief.read_bytes() == raw
+    out = tmp_path / "out.md"
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out))
+    assert (got, _record(tmp_path), brief.read_bytes()) == (_sent(out), _call(out, "first", _stdin_for(raw + end)), raw)
 
 
 def _case_insensitive(directory: Path) -> bool:
@@ -350,6 +407,11 @@ def _case_insensitive(directory: Path) -> bool:
         return (directory / "CASE-PROBE").exists()
     finally:
         probe.unlink()
+
+
+def _is_the_brief(name: str, path: Path) -> WorkerExit:
+    """输出或日志就是简报文件时工具的整份出口。"""
+    return WorkerExit(2, "", f"codex_review: {name} {path} 就是简报文件，写入会覆盖简报，本轮没有送出。给{name}换一个路径。\n")
 
 
 @pytest.mark.parametrize("collide", ["log-is-brief", "default-log-is-brief", "out-is-brief", "log-symlinks-brief",
@@ -362,29 +424,33 @@ def test_output_and_log_may_not_be_the_brief_file(tmp_path, env, collide):
     brief = tmp_path / ("out.md.log" if collide == "default-log-is-brief" else "brief.md")
     brief.write_text(GOOD_FIRST, encoding="utf-8")
     args = ["--brief", str(brief), "--out", str(out)]
-    rejected = True
     if collide == "log-is-brief":
         args += ["--log", str(brief)]
+        expected = _is_the_brief("日志", brief)
+    elif collide == "default-log-is-brief":
+        expected = _is_the_brief("日志", brief)
     elif collide == "out-is-brief":
         args = ["--brief", str(brief), "--out", str(brief), "--log", str(tmp_path / "run.log")]
+        expected = _is_the_brief("输出", brief)
     elif collide == "log-symlinks-brief":
         link = tmp_path / "alias.log"
         link.symlink_to(brief)
         args += ["--log", str(link)]
+        expected = _is_the_brief("日志", link)
     elif collide == "out-hardlinks-brief":
         link = tmp_path / "alias.md"
         os.link(brief, link)
         args = ["--brief", str(brief), "--out", str(link), "--log", str(tmp_path / "run.log")]
-    elif collide == "log-differs-in-case":
-        rejected = _case_insensitive(tmp_path)
+        expected = _is_the_brief("输出", link)
+    else:
         args += ["--log", str(tmp_path / "BRIEF.MD")]
-    proc = _run(env, *ROUND_ARGS["first"], *args)
-    assert proc.returncode == (2 if rejected else 0), proc.stderr
-    assert (_record(tmp_path) is None) == rejected
-    if rejected:
-        assert "就是简报文件" in proc.stderr
-        assert not out.exists()
-    assert brief.read_text(encoding="utf-8") == GOOD_FIRST
+        expected = _is_the_brief("日志", tmp_path / "BRIEF.MD") if _case_insensitive(tmp_path) else None
+    got = _run(env, *ROUND_ARGS["first"], *args)
+    if expected is not None:
+        assert (got, _record(tmp_path), out.exists(), brief.read_bytes().decode("utf-8")) == (expected, None, False, GOOD_FIRST)
+    else:
+        assert (got, _record(tmp_path), brief.read_bytes().decode("utf-8")) == (
+            _sent(out), _call(out, "first", _stdin_for(GOOD_FIRST.encode("utf-8"))), GOOD_FIRST)
 
 
 @pytest.mark.parametrize(("extra", "rc"), [
@@ -395,16 +461,15 @@ def test_output_and_log_may_not_be_the_brief_file(tmp_path, env, collide):
 def test_exit_code_is_passed_through(tmp_path, env, extra, rc):
     brief = _brief(tmp_path, GOOD_FIRST)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), **extra)
-    assert proc.returncode == rc
-    assert _record(tmp_path) is not None and proc.stdout.endswith(f"{out}\n")
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), **extra)
+    assert (got, _record(tmp_path)) == (_sent(out, code=rc), _call(out, "first", _stdin_for(GOOD_FIRST.encode("utf-8"))))
 
 
 def test_without_session_line_only_the_output_path_is_printed(tmp_path, env):
     brief = _brief(tmp_path, GOOD_FIRST)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), FAKE_CODEX_SESSION="0")
-    assert proc.returncode == 0 and proc.stdout == f"{out}\n"
+    assert _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), FAKE_CODEX_SESSION="0") == _sent(
+        out, session=False)
 
 
 def test_missing_codex_is_a_usage_error(tmp_path, env):
@@ -412,15 +477,15 @@ def test_missing_codex_is_a_usage_error(tmp_path, env):
     empty.mkdir()
     brief = _brief(tmp_path, GOOD_FIRST)
     out = tmp_path / "out.md"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), PATH=str(empty))
-    assert proc.returncode == 2 and proc.stdout == ""
-    assert "PATH 里找不到 codex" in proc.stderr
-    assert not Path(f"{out}.log").exists()
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(out), PATH=str(empty))
+    assert (got, _text(Path(f"{out}.log"))) == (WorkerExit(
+        2, "", "codex_review: PATH 里找不到 codex，本轮没有送出。先安装 Codex CLI，或把它所在的目录加进 PATH。\n"), None)
 
 
 def test_unwritable_log_is_a_usage_error(tmp_path, env):
+    """无法写入的原因取操作系统对「没有这个文件或目录」的说明。"""
     brief = _brief(tmp_path, GOOD_FIRST)
     log = tmp_path / "no-such-dir" / "round.log"
-    proc = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(tmp_path / "out.md"), "--log", str(log))
-    assert proc.returncode == 2 and f"日志文件 {log} 无法写入" in proc.stderr
-    assert _record(tmp_path) is None
+    got = _run(env, *ROUND_ARGS["first"], "--brief", str(brief), "--out", str(tmp_path / "out.md"), "--log", str(log))
+    assert (got, _record(tmp_path)) == (
+        WorkerExit(2, "", f"codex_review: 日志文件 {log} 无法写入（{os.strerror(errno.ENOENT)}），本轮没有送出。\n"), None)

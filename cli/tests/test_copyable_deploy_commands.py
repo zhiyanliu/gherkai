@@ -36,7 +36,7 @@ from gherkai_runtime import compose
 from gherkai_runtime import data_versions as dv
 
 from _doctor_rows import doc as _doc
-from _exits import Exit, Raised, cli_exit, json_doc, outcome
+from _exits import Exit, Raised, cli_exit, installed_as, json_doc, outcome
 
 # 部署命令从命令行入口进入的装置在部署包的测试目录里（同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy_aws" / "tests"))
@@ -106,7 +106,7 @@ def _other_backend_in_env(monkeypatch, tmp_path):
         monkeypatch.setenv(var, value)
     for var in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(m, "_installed_version", lambda: RELEASE)
+    installed_as(monkeypatch, RELEASE)
 
 
 def _set_env(monkeypatch, env: dict) -> None:
@@ -330,7 +330,7 @@ def test_list_workers_without_variants_gives_deploy_and_push_commands_on_the_sam
     pushes = {engine: f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine {engine} --variant <名>"
               for engine in ("novaact", "midscene")}
     assert got == Exit(0, (
-        f"prefix {prefix}    后端的 worker 协议版本 {WORKER_PROTOCOL_VERSION}    后端没有记下发行版本    "
+        f"prefix {prefix}    后端的 worker 协议版本 2    后端没有记下发行版本    "
         f"默认 variant （未初始化——运行一次 {deploy}）\n"
         "\n"
         f"== novaact（family {prefix}novaact-worker，ECR repo {prefix}novaact-worker）==\n"
@@ -690,10 +690,10 @@ def test_cloud_submit_device_scope_messages_name_deploy_commands_on_the_same_bac
 
 # doctor 一行说明里请部署方执行的命令：`gherkai deploy` 之后以空格分隔的各段，每段是占位、省略号或一串 ASCII 字符
 _DOCTOR_COMMAND = r"gherkai deploy(?: (?:<[^>]+>|…|[!-~]+))+"
-_DOCTOR_DV = dv.local_data_versions()
-_DOCTOR_DV_DETAIL = ("本机与后端的数据版本都相同。run 记录格式版本 后端 {run_record_format}、本机 {run_record_format}；worker 协议版本 "
-                     "后端 {worker_protocol}、本机 {worker_protocol}；云端后端接口版本 后端 {backend_interface}、本机 {backend_interface}"
-                     "（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）").format(**_DOCTOR_DV)
+# 本机与后端读到的同一组数据版本（替身读到本方的三个值），与 doctor 那一行的说明
+_DOCTOR_DV = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
+_DOCTOR_DV_DETAIL = ("本机与后端的数据版本都相同。run 记录格式版本 后端 2、本机 2；worker 协议版本 后端 2、本机 2；云端后端接口版本 后端 1、"
+                     "本机 1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）")
 
 
 def _doctor_cloud_rows(tmp_path, config: str | None, backend: list) -> list:
@@ -788,7 +788,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     third = _doctor_cloud(monkeypatch, locator)
     assert (third.code, json_doc(third.out), third.err) == (0, _doc(_doctor_cloud_rows(tmp_path, config, [
         ("✓", "backend.worker.default", False, "默认 variant smoke"),
-        *[("✓", f"backend.worker.{e}", False, f"variant smoke → {revision[e]}（镜像的 worker 协议版本 {WORKER_PROTOCOL_VERSION}）")
+        *[("✓", f"backend.worker.{e}", False, f"variant smoke → {revision[e]}（镜像的 worker 协议版本 2）")
           for e in ("midscene", "novaact")],
         ("✓", "backend.worker.any", True, "至少一个引擎的默认 variant 镜像可用"),
         ("-", "backend.worker.grace", False,
@@ -806,7 +806,7 @@ def test_doctor_rows_name_deploy_commands_on_the_same_backend(tmp_path, monkeypa
     # 各行里的命令交给解析器：都落在 doctor 解析出的那一套后端上
     commands: dict[str, list[str]] = {}
     for got in (first, second, third):
-        for c in json.loads(got.out)["checks"]:
+        for c in json_doc(got.out).value["checks"]:
             commands.setdefault(c["name"], []).extend(re.findall(_DOCTOR_COMMAND, c["detail"]))
     commands = {name: found for name, found in commands.items() if found}
     assert {name: len(found) for name, found in commands.items()} == {
@@ -850,7 +850,7 @@ def test_cloud_listing_index_messages_name_a_deploy_command_on_the_backend_it_re
             "CREATING": "云端后端的 run 清单索引还在建立，暂时不能列出 run。请稍后重试；长时间仍是这样时，请部署方检查索引的建立进度。"}[status]
     with mock_aws():
         got = cli_exit([command, "--backend", "cloud", *locator, "--json"])
-    assert got == Exit(2, "", f"{said}（表 stage-runs，索引 {runtime_names.RUNS_STATUS_GROUP_GSI}）\n")
+    assert got == Exit(2, "", f"{said}（表 stage-runs，索引 status_group-run_id-index）\n")
     if status != "CREATING":
         _assert_deploy(deploy, where)
 

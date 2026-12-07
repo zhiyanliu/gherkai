@@ -8,9 +8,11 @@ schedule 返回执行事实（`Execution`：判出结果的 job、余下的 job 
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -20,18 +22,22 @@ from gherkai_core.model import (
     Cost,
     DeviceFarmRequest,
     Job,
+    JobResult,
     ReportRef,
     ResourceUri,
     Scenario,
     ScenarioDone,
+    ScenarioResult,
     ScenarioStarted,
     ScopeDone,
     ScopeStarted,
     SessionClosed,
     SessionOpened,
+    SessionRecord,
     Status,
     Step,
     StepDone,
+    StepResult,
     StepStarted,
     Target,
     Votes,
@@ -43,6 +49,10 @@ from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.schedule import Execution, ScheduleOpts, schedule
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, FakeEngine, FakeResolver, scope_done_processed
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, matching, outcome, typed  # noqa: E402
 
 
 class _IncClock:
@@ -133,13 +143,29 @@ def _rm(jobs: list[Job], run_id: str = "test-run") -> RunMeta:
 
 
 def _passing_events(scope_id: str, scenario_id: str) -> list:
-    # 末尾必带 scope_done——真实 worker 契约（ADR 0024）：正常完成必发；EOF 落归约终态以它为前提（0026）。
+    # 末尾必带 scope_done——真实 worker 契约（ADR 0024）：正常完成必发；EOF 落归约终态以它为前提（0026）。各事件的字段按关键字列全：
+    # 进度显示原样转交 worker 的事件，用例也拿它们当期望
     return [
-        ScenarioStarted(scenario_id=scenario_id),
-        StepDone(scenario_id=scenario_id, step_index=0, status=Status.PASSED, votes=Votes(3, 3)),
-        ScenarioDone(scenario_id=scenario_id, status=Status.PASSED),
-        ScopeDone(scope_id=scope_id),
+        ScenarioStarted(scenario_id=scenario_id, type="scenario_started"),
+        StepDone(scenario_id=scenario_id, step_index=0, status=Status.PASSED, votes=Votes(yes=3, total=3), cost=None, error_type=None,
+                 message=None, report_refs=(), type="step_done"),
+        ScenarioDone(scenario_id=scenario_id, status=Status.PASSED, report_refs=(), type="scenario_done"),
+        ScopeDone(scope_id=scope_id, session_id=None, report_refs=(), status=None, error_type=None, message=None, type="scope_done"),
     ]
+
+
+def _events_by_job(sink: CollectSink) -> dict[str, list]:
+    """进度显示收到的全部事件，按 job 分组、各组保持先后。不同 job 的事件之间的先后随线程调度变，不在比较之内。"""
+    grouped: dict[str, list] = {}
+    for scope_id, event in sink.pairs:
+        grouped.setdefault(scope_id, []).append(event)
+    return grouped
+
+
+def _a_prefix_of(events: list):
+    """期望里按要素比的一组事件：恰是 events 的一段非空前缀。被停下的 worker 交出几条事件随线程调度变，用例固定不了。"""
+    return matching(f"<以 {events[0]!r} 开头、至多 {len(events)} 条的那一份清单的非空前缀>",
+                    lambda got: type(got) is list and 1 <= len(got) <= len(events) and got == events[:len(got)])
 
 
 def _failing_events(scope_id: str, scenario_id: str) -> list:
@@ -699,20 +725,20 @@ def test_on_job_complete_is_not_fired_for_a_job_that_never_started():
 def test_on_job_complete_exception_propagates_not_swallowed():
     # ADR 0030：回调异常不应被吞——落库失败是真问题，必须冒泡（而非被 ThreadPoolExecutor/as_completed 静默丢）。
     # 若有人给回调加 try/except 兜底（看似稳健、实则掩盖落库失败），此测试变红。
-    import pytest
     engine = FakeEngine({"a": _passing_events("a", "a:0")})
 
     def boom(jr):
         raise RuntimeError("落库炸了")
 
-    with pytest.raises(RuntimeError, match="落库炸了"):
-        schedule(_rm([_job("a")]), FakeResolver(engine), CollectSink(), on_job_complete=boom)
+    sink = CollectSink()
+    # 进度显示照常收到这个 job 的全部事件
+    assert typed((outcome(schedule, _rm([_job("a")]), FakeResolver(engine), sink, on_job_complete=boom), _events_by_job(sink))) == (
+        Raised(RuntimeError, "落库炸了"), {"a": _passing_events("a", "a:0")})
 
 
 def test_on_job_complete_exception_stops_inflight_workers_before_raise():
     # 回调抛异常时，冒泡前必须先 stop 所有运行中的 worker——否则异常跳出 with、shutdown(wait=True)
     # 会等它们自然结束（实际的 AgentCore 会话持续计费）。验：异常仍抛 + in-flight worker 的 handle 被 stop。
-    import pytest
     slow_started = threading.Event()  # slow 已 spawn 且在事件循环里
     release_fast = threading.Event()  # 放行 fast 完成（确保 slow 先在运行）
 
@@ -735,11 +761,16 @@ def test_on_job_complete_exception_stops_inflight_workers_before_raise():
             release_fast.set()  # 让 slow 能在被 stop 后从 wait 醒来、看到 handle.stopped 协作退出
             raise RuntimeError("fast 落库炸了")
 
-    with pytest.raises(RuntimeError, match="fast 落库炸了"):
-        schedule(_rm([_job("fast"), _job("slow")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=2), on_job_complete=boom_on_fast)
-    # 关键断言：slow 的 worker 在异常冒泡前被 stop（止血，不让会话空转计费）
-    assert engine.handles["slow"].stopped
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("fast"), _job("slow")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=2), on_job_complete=boom_on_fast)
+    # 关键断言：slow 的 worker 在异常冒泡前被 stop（止血，不让会话空转计费）。进度显示里 fast 的事件齐全，slow 的是它交出的前若干条
+    # （条数随线程调度变）
+    slow = [ScenarioStarted(scenario_id="slow:0", type="scenario_started"),
+            *[StepDone(scenario_id="slow:0", step_index=i, status=Status.PASSED, votes=Votes(yes=3, total=3), cost=None, error_type=None,
+                       message=None, report_refs=(), type="step_done") for i in range(200)]]
+    assert typed((got, engine.handles["slow"].stopped, _events_by_job(sink))) == (
+        Raised(RuntimeError, "fast 落库炸了"), True, {"fast": _passing_events("fast", "fast:0"), "slow": _a_prefix_of(slow)})
 
 
 def test_sink_and_on_event_get_the_job_whose_worker_read_the_event():
@@ -749,10 +780,13 @@ def test_sink_and_on_event_get_the_job_whose_worker_read_the_event():
     事件同样如此；两个 job 的判定与会话记录不受影响。"""
     from gherkai_core.model import SessionClosed, SessionOpened
 
-    a_events = [SessionOpened(scope_id="b", name="sess-A", origin="created", session_id="sess-A"),
-                ScopeStarted(scope_id="b", session_id="sess-A"), *_passing_events("b", "a:0")[:-1],
-                SessionClosed(scope_id="b", name="sess-A", session_id="sess-A", release="confirmed"), ScopeDone(scope_id="b")]
-    b_events = [ScopeDone(scope_id="unknown", status=Status.ERROR, error_type="precheck_failed", message="输入不合要求")]
+    a_events = [SessionOpened(scope_id="b", name="sess-A", origin="created", session_id="sess-A", device=None, type="session_opened"),
+                ScopeStarted(scope_id="b", session_id="sess-A", type="scope_started"), *_passing_events("b", "a:0")[:-1],
+                SessionClosed(scope_id="b", name="sess-A", release="confirmed", session_id="sess-A", observed_s=None,
+                              provider_minutes=None, type="session_closed"),
+                ScopeDone(scope_id="b", session_id=None, report_refs=(), status=None, error_type=None, message=None, type="scope_done")]
+    b_events = [ScopeDone(scope_id="unknown", session_id=None, report_refs=(), status=Status.ERROR, error_type="precheck_failed",
+                          message="输入不合要求", type="scope_done")]
     observed: list[tuple[str, object]] = []
     lock = threading.Lock()
 
@@ -761,16 +795,31 @@ def test_sink_and_on_event_get_the_job_whose_worker_read_the_event():
             observed.append((job.scope_id, event))
 
     sink = CollectSink()
+    # 单调时钟固定不动：两个 worker 并发读它，读数的先后不影响时长（各段时长都是 0.0），有没有记下起点看得出来
     ex = schedule(_rm([_job("a"), _job("b")]), FakeResolver(FakeEngine({"a": a_events, "b": b_events})), sink,
-                  opts=ScheduleOpts(max_concurrency=2), on_event=on_event)
-    for pairs in (sink.pairs, observed):
-        assert [ev for sid, ev in pairs if sid == "a"] == a_events
-        assert [ev for sid, ev in pairs if sid == "b"] == b_events
-        assert {sid for sid, _ in pairs} == {"a", "b"}
-    a, b = ex.results
-    assert (a.scope_id, a.status, a.session_id) == ("a", Status.PASSED, "sess-A")
-    assert [(s.session_id, s.release) for s in a.sessions] == [("sess-A", "confirmed")]
-    assert (b.scope_id, b.status, b.error_type, b.session_id, b.sessions) == ("b", Status.ERROR, "precheck_failed", None, [])
+                  opts=ScheduleOpts(max_concurrency=2, clock=lambda: 0.0), on_event=on_event)
+    observed_by_job: dict[str, list] = {}
+    for scope_id, event in observed:
+        observed_by_job.setdefault(scope_id, []).append(event)
+    assert typed((_events_by_job(sink), observed_by_job)) == ({"a": a_events, "b": b_events}, {"a": a_events, "b": b_events})
+    assert typed(list(ex.results)) == [
+        JobResult(job=_job("a"), status=Status.PASSED,
+                  scenarios=[ScenarioResult(scenario_id="a:0", status=Status.PASSED,
+                                            steps=[StepResult(index=0, status=Status.PASSED, duration_ms=None, votes=Votes(yes=3, total=3),
+                                                              error_type=None, message=None, report_refs=(), shortcircuited=False)],
+                                            duration_ms=0.0, report_refs=())],
+                  session_id="sess-A", total_tokens=None, total_time_worked_s=None, duration_ms=0.0, report_refs=(), error_type=None,
+                  message=None,
+                  sessions=[SessionRecord(session_id="sess-A", name="sess-A", origin="created", release="confirmed", observed_s=None,
+                                          provider_minutes=None, device=None)],
+                  device_observed_s=None, device_observed_missing=None),
+        JobResult(job=_job("b"), status=Status.ERROR,
+                  scenarios=[ScenarioResult(scenario_id="b:0", status=Status.SKIPPED,
+                                            steps=[StepResult(index=0, status=Status.SKIPPED, duration_ms=None, votes=None, error_type=None,
+                                                              message=None, report_refs=(), shortcircuited=False)],
+                                            duration_ms=None, report_refs=())],
+                  session_id=None, total_tokens=None, total_time_worked_s=None, duration_ms=None, report_refs=(), error_type="precheck_failed",
+                  message="输入不合要求", sessions=[], device_observed_s=None, device_observed_missing=None)]
 
 
 def test_on_event_exception_propagates_as_is_without_verdict_and_stops_workers():
@@ -800,11 +849,16 @@ def test_on_event_exception_propagates_as_is_without_verdict_and_stops_workers()
             raise boom
 
     seen: list = []
-    with pytest.raises(_StoreDown) as exc_info:
-        schedule(_rm([_job("obs"), _job("slow")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=2), on_job_complete=seen.append, on_event=on_event)
-    assert exc_info.value is boom
-    assert seen == []  # 没有任何判定经回调落库，尤其没有归因成「worker 异常」的 engine_error
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("obs"), _job("slow")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=2), on_job_complete=seen.append, on_event=on_event)
+    # 没有任何判定经回调落库，尤其没有归因成「worker 异常」的 engine_error；进度显示里 obs 的事件到抛出的那一条为止，也没有补发归因成
+    # worker 异常的 scope_done；slow 的是它交出的前若干条（条数随线程调度变）
+    slow = [ScenarioStarted(scenario_id="slow:0", type="scenario_started"),
+            StepDone(scenario_id="slow:0", step_index=0, status=Status.PASSED, votes=Votes(yes=3, total=3), cost=None, error_type=None,
+                     message=None, report_refs=(), type="step_done")]
+    assert typed((got, got.error is boom, seen, _events_by_job(sink))) == (
+        Raised(_StoreDown, "运行期落库失败"), True, [], {"obs": _passing_events("obs", "obs:0")[:2], "slow": _a_prefix_of(slow)})
     assert engine.handles["obs"].stopped  # 本 worker：冒泡前停掉
     assert engine.handles["slow"].stopped  # 其余运行中的 worker：主线程冒泡前停掉
 
@@ -812,21 +866,22 @@ def test_on_event_exception_propagates_as_is_without_verdict_and_stops_workers()
 # ---- grace 硬约束 enforce（ADR 0024）：schedule 起 worker 前校验 grace 合法且 ≥ min_grace_s ----
 def test_grace_below_min_grace_raises():
     # grace < 声明下限 → 起任何 worker 前就 raise ValueError（引擎无关的关系校验，core 不认下限从何而来）。
-    import pytest
     engine = FakeEngine({"a": _passing_events("a", "a:0")})
-    with pytest.raises(ValueError, match="grace"):
-        schedule(_rm([_job("a")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(grace_period_s=5.0, min_grace_s=180.0))
-    # 起 worker 前就拒 → 引擎根本没被 run（无副作用、不建会话）
-    assert "a" not in engine.handles
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("a")]), FakeResolver(engine), sink, opts=ScheduleOpts(grace_period_s=5.0, min_grace_s=180.0))
+    # 起 worker 前就拒 → 引擎根本没被 run（无副作用、不建会话），进度显示什么也没收到
+    assert (got, engine.handles, sink.pairs) == (
+        Raised(ValueError, "停止宽限 grace=5.0s 非法：须 > 0 且 ≥ 180.0s（宽限短于声明的最短收尾宽限时，worker 可能在释放会话或保存产物"
+                           "之前被强制终止）"), {}, [])
 
 
 def test_grace_nonpositive_raises():
-    import pytest
     engine = FakeEngine({"a": _passing_events("a", "a:0")})
-    with pytest.raises(ValueError, match="grace"):
-        schedule(_rm([_job("a")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(grace_period_s=0.0))
+    sink = CollectSink()
+    assert (outcome(schedule, _rm([_job("a")]), FakeResolver(engine), sink, opts=ScheduleOpts(grace_period_s=0.0)), engine.handles,
+            sink.pairs) == (
+        Raised(ValueError, "停止宽限 grace=0.0s 非法：须 > 0 且 ≥ 0.0s（宽限短于声明的最短收尾宽限时，worker 可能在释放会话或保存产物之前被强制终止）"),
+        {}, [])
 
 
 def test_grace_at_or_above_min_grace_ok():
@@ -2804,15 +2859,11 @@ def _interrupt_sequence(levels):
 
 
 _RUNNING_HALF = [  # 执行到一半、仍在等待停止请求的 worker（配 tail_after_stop 键）
-    ScenarioStarted(scenario_id="a:0"),
-    StepDone(scenario_id="a:0", step_index=0, status=Status.PASSED, votes=Votes(3, 3)),
+    ScenarioStarted(scenario_id="a:0", type="scenario_started"),
+    StepDone(scenario_id="a:0", step_index=0, status=Status.PASSED, votes=Votes(yes=3, total=3), cost=None, error_type=None, message=None,
+             report_refs=(), type="step_done"),
 ]
-_WHOLE_PASS = [
-    ScenarioStarted(scenario_id="b:0"),
-    StepDone(scenario_id="b:0", step_index=0, status=Status.PASSED, votes=Votes(3, 3)),
-    ScenarioDone(scenario_id="b:0", status=Status.PASSED),
-    ScopeDone(scope_id="b"),
-]
+_WHOLE_PASS = _passing_events("b", "b:0")
 
 
 def test_user_interrupt_level1_stops_running_skips_queued_marks_run_aborted():
@@ -2938,11 +2989,12 @@ def test_on_job_complete_timeout_error_propagates_and_stops_running_workers():
     def on_job_complete(_jr):
         raise TimeoutError("persistence timed out")
 
-    with pytest.raises(TimeoutError):
-        schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=2, interrupt=lambda: 0, interrupt_poll_s=0.05),
-                 on_job_complete=on_job_complete)
-    assert engine.handles["a"].stopped  # 止血：冒泡前停掉仍在运行的 worker
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("a"), _job("b")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=2, interrupt=lambda: 0, interrupt_poll_s=0.05), on_job_complete=on_job_complete)
+    # 止血：冒泡前停掉仍在运行的 worker；进度显示里两个 job 的事件都是 worker 交出的原样
+    assert typed((got, engine.handles["a"].stopped, _events_by_job(sink))) == (
+        Raised(TimeoutError, "persistence timed out"), True, {"a": _RUNNING_HALF, "b": _WHOLE_PASS})
 
 
 def test_interrupt_arriving_during_a_failing_on_job_complete_is_not_acted_on():
@@ -2958,13 +3010,12 @@ def test_interrupt_arriving_during_a_failing_on_job_complete_is_not_acted_on():
         level[0] = 1  # 信号处理器在回调执行期间记下了中断
         raise OSError(28, "No space left on device")
 
-    with pytest.raises(OSError, match="No space left on device"):
-        schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=2, interrupt=lambda: level[0], on_interrupt=acted.append,
-                                   interrupt_poll_s=0.05),
-                 on_job_complete=on_job_complete)
-    assert acted == []
-    assert engine.handles["a"].stopped
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("a"), _job("b")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=2, interrupt=lambda: level[0], on_interrupt=acted.append, interrupt_poll_s=0.05),
+                  on_job_complete=on_job_complete)
+    assert typed((got, acted, engine.handles["a"].stopped, _events_by_job(sink))) == (
+        Raised(OSError, "[Errno 28] No space left on device"), [], True, {"a": _RUNNING_HALF, "b": _WHOLE_PASS})
 
 
 def test_force_requested_before_handle_returns_is_honored():
@@ -3312,8 +3363,8 @@ def test_claim_rejected_means_ended_elsewhere_and_later_jobs_are_not_claimed():
     engine = FakeEngine({"a": _passing_events("a", "a:0"), "b": _passing_events("b", "b:0")})
     seen: list = []
     res = schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, record=record), on_job_complete=seen.append)
-    assert [sid for sid, _ in record.claims] == ["a"] and engine.run_count == {} and seen == [] and res.results == ()
+                   opts=ScheduleOpts(max_concurrency=1, wall_clock=lambda: _T0, record=record), on_job_complete=seen.append)
+    assert record.claims == [("a", _T0)] and engine.run_count == {} and seen == [] and res.results == ()
     assert res.stopped_by == "ended-elsewhere"
 
 
@@ -3323,15 +3374,15 @@ def test_scheduler_keeps_its_own_discoveries_without_the_record_signal():
     record = _FakeRecord(reject={"a"}, signals=False)
     engine = FakeEngine({"a": _passing_events("a", "a:0"), "b": _passing_events("b", "b:0")})
     res = schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, record=record))
-    assert [sid for sid, _ in record.claims] == ["a"] and res.results == () and res.stopped_by == "ended-elsewhere"
+                   opts=ScheduleOpts(max_concurrency=1, wall_clock=lambda: _T0, record=record))
+    assert record.claims == [("a", _T0)] and res.results == () and res.stopped_by == "ended-elsewhere"
     assert not record.ended.is_set()  # 记录一侧确实没有给信号
 
     record = _FakeRecord(open_=False, signals=False)
     engine = FakeEngine({"n": _passing_events("n", "n:0")}, network_crash_after={"n": [0]})
     res = schedule(_rm([_job("n")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, network_retry=1, retry_sleep=_NOSLEEP, record=record))
-    assert record.reads == 1 and engine.run_count["n"] == 1
+                   opts=ScheduleOpts(max_concurrency=1, network_retry=1, retry_sleep=_NOSLEEP, wall_clock=lambda: _T0, record=record))
+    assert (record.claims, record.reads, engine.run_count) == ([("n", _T0)], 1, {"n": 1})
     assert (res.results, res.stopped_by) == ((), "ended-elsewhere")
 
 
@@ -3341,8 +3392,8 @@ def test_no_claim_when_the_run_is_already_aborted():
     record = _FakeRecord()
     engine = FakeEngine({"crash": _passing_events("crash", "crash:0"), "q": _passing_events("q", "q:0")}, crash_after={"crash": 0})
     res = schedule(_rm([_job("crash"), _job("q")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, fail_fast=True, record=record))
-    assert [sid for sid, _ in record.claims] == ["crash"]
+                   opts=ScheduleOpts(max_concurrency=1, fail_fast=True, wall_clock=lambda: _T0, record=record))
+    assert (record.claims, record.reads) == ([("crash", _T0)], 0)
     assert [(jr.scope_id, jr.status) for jr in res.results] == [("crash", Status.ERROR)] and res.stopped_by == "fail-fast"
 
 
@@ -3359,9 +3410,9 @@ def test_ended_elsewhere_check_precedes_abort_for_queued_jobs():
 
     engine = FakeEngine({"crash": crash_gen, "q": _passing_events("q", "q:0")})
     res = schedule(_rm([_job("crash"), _job("q")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, fail_fast=True, record=record, interrupt_poll_s=5.0))
+                   opts=ScheduleOpts(max_concurrency=1, fail_fast=True, wall_clock=lambda: _T0, record=record, interrupt_poll_s=5.0))
     assert [(jr.scope_id, jr.status) for jr in res.results] == [("crash", Status.ERROR)]
-    assert "q" not in engine.run_count and [sid for sid, _ in record.claims] == ["crash"]
+    assert "q" not in engine.run_count and (record.claims, record.reads) == ([("crash", _T0)], 0)
     assert res.stopped_by == "fail-fast"
 
 
@@ -3383,7 +3434,7 @@ def test_queued_job_is_not_claimed_when_the_abort_source_is_ended_elsewhere(monk
     seen: list = []
     res = schedule(_rm([_job("q")]), FakeResolver(engine), CollectSink(),
                    opts=ScheduleOpts(max_concurrency=1, record=record), on_job_complete=seen.append)
-    assert res.results == () and seen == [] and engine.run_count == {} and record.claims == []
+    assert res.results == () and seen == [] and engine.run_count == {} and (record.claims, record.reads) == ([], 0)
     assert res.stopped_by == "ended-elsewhere"
 
 
@@ -3427,9 +3478,9 @@ def test_claim_rejected_concurrently_keeps_the_other_queued_job_unclaimed(monkey
     engine = FakeEngine({"a": _passing_events("a", "a:0"), "b": _passing_events("b", "b:0")})
     done: list = []
     res = schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=2, record=record), on_job_complete=done.append)
+                   opts=ScheduleOpts(max_concurrency=2, wall_clock=lambda: _T0, record=record), on_job_complete=done.append)
     assert b_read.is_set() and a_noted.is_set()  # 交错确实发生
-    assert res.results == () and done == [] and engine.run_count == {} and [sid for sid, _ in record.claims] == ["a"]
+    assert res.results == () and done == [] and engine.run_count == {} and (record.claims, record.reads) == ([("a", _T0)], 0)
     assert res.stopped_by == "ended-elsewhere"
 
 
@@ -3848,11 +3899,13 @@ def test_claim_failure_is_a_persistence_failure():
 
     record.claim = claim
     seen: list = []
-    with pytest.raises(OSError) as exc:
-        schedule(_rm([_job("a"), _job("b")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=2, heartbeat_interval_s=0, grace_period_s=1.0, record=record),
-                 on_job_complete=seen.append)
-    assert exc.value is boom
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("a"), _job("b")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=2, heartbeat_interval_s=0, grace_period_s=1.0, wall_clock=lambda: _T0, record=record),
+                  on_job_complete=seen.append)
+    # 记录上只有 a 的那次认领写成（b 的认领抛出，没有记下），没有重试之前的读；进度显示里只有 a 交出的那一条
+    assert typed((got, got.error is boom, record.claims, record.reads, _events_by_job(sink))) == (
+        Raised(OSError, "存储不可达"), True, [("a", _T0)], 0, {"a": [ScopeStarted(scope_id="a", session_id=None, type="scope_started")]})
     assert engine.handles["a"].stopped and "b" not in engine.run_count and all(jr.scope_id != "b" for jr in seen)
 
 
@@ -3906,7 +3959,9 @@ def test_retry_checks_run_in_order_and_note_the_first_hit(monkeypatch, hold, exp
                    opts=ft.opts(max_concurrency=1, network_retry=1, retry_sleep=backoff, record=record),
                    on_job_complete=seen.append)
     assert engine.run_count["n"] == 1
-    assert record.reads == reads and [sid for sid, _ in record.claims] == ["n"]
+    # 认领时刻是假墙钟在起 worker 之前的读数：单调时钟每读一次假时间就前进一步，认领之前读了几次不归用例控制，按要素比
+    claimed_at = matching("<假墙钟零点之后一秒之内的时刻>", lambda t: type(t) is datetime and _T0 <= t < _T0 + timedelta(seconds=1))
+    assert typed((record.claims, record.reads)) == ([("n", claimed_at)], reads)
     if expected is None:
         assert res.results == () and seen == []
         return
@@ -3921,9 +3976,9 @@ def test_retry_proceeds_after_one_read_without_claiming_again():
     record = _FakeRecord()
     engine = FakeEngine({"n": _passing_events("n", "n:0")}, network_crash_after={"n": [0, 0]})
     res = schedule(_rm([_job("n")]), FakeResolver(engine), CollectSink(),
-                   opts=ScheduleOpts(max_concurrency=1, network_retry=2, retry_sleep=_NOSLEEP, record=record))
+                   opts=ScheduleOpts(max_concurrency=1, network_retry=2, retry_sleep=_NOSLEEP, wall_clock=lambda: _T0, record=record))
     assert engine.run_count["n"] == 3 and res.results[0].status == Status.PASSED
-    assert record.reads == 2 and [sid for sid, _ in record.claims] == ["n"]
+    assert (record.claims, record.reads) == ([("n", _T0)], 2)
 
 
 def test_retry_found_ended_before_backoff_drops_the_result_without_waiting():
@@ -4010,8 +4065,10 @@ def test_retry_read_failure_is_a_persistence_failure():
     record = _FakeRecord(read_error=boom)
     engine = FakeEngine({"n": _passing_events("n", "n:0")}, network_crash_after={"n": [0]})
     seen: list = []
-    with pytest.raises(OSError) as exc:
-        schedule(_rm([_job("n")]), FakeResolver(engine), CollectSink(),
-                 opts=ScheduleOpts(max_concurrency=1, network_retry=1, retry_sleep=_NOSLEEP, record=record),
-                 on_job_complete=seen.append)
-    assert exc.value is boom and engine.run_count["n"] == 1 and seen == []
+    sink = CollectSink()
+    got = outcome(schedule, _rm([_job("n")]), FakeResolver(engine), sink,
+                  opts=ScheduleOpts(max_concurrency=1, network_retry=1, retry_sleep=_NOSLEEP, wall_clock=lambda: _T0, record=record),
+                  on_job_complete=seen.append)
+    # 重试不再认领：记录上只有第一次尝试之前的那一次认领，随后是重试之前的那一次读
+    assert typed((got, got.error is boom, engine.run_count, seen, record.claims, record.reads, sink.pairs)) == (
+        Raised(OSError, "存储不可达"), True, {"n": 1}, [], [("n", _T0)], 1, [])

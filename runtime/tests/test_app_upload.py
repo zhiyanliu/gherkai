@@ -4,16 +4,28 @@ CopyObject 刷新后 LastModified 更新已在真实桶上核过，证据内联�
 from __future__ import annotations
 
 import hashlib
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-import pytest
 
 from botocore.hooks import HierarchicalEmitter
 
 from gherkai_runtime import app_upload, names
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
+
 NOW = datetime(2026, 10, 27, tzinfo=timezone.utc)
+# `_file` 缺省内容（b"apk-bytes"）的 sha256 与它在桶里的键
+SHA = "1e10ba560383b17472b4cf72fef8f9e76c66815a3e6ae8c5a9b0c5e696b0bdf8"
+KEY = f"apps/{SHA}/app.apk"
+TAGGED = {"Tagging": "gherkai=app"}
+
+
+def _location(bucket: str, *, uploaded: bool, refreshed: bool, bucket_region: str | None = None,
+              sha: str = SHA) -> app_upload.AppLocation:
+    return app_upload.AppLocation(bucket=bucket, key=f"apps/{sha}/app.apk", sha256=sha, uploaded=uploaded, refreshed=refreshed,
+                                  bucket_region=bucket_region)
 
 
 class _ClientError(Exception):
@@ -96,38 +108,39 @@ def test_bucket_region_observer_records_the_signing_region_of_the_last_request()
 
 def test_ensure_app_object_returns_the_last_signing_region_and_unregisters_on_every_path(tmp_path):
     redirected = _S3Redirecting(head={})
-    loc = app_upload.ensure_app_object("b", _file(tmp_path), managed=False, s3=redirected, now=NOW)
-    assert loc.bucket_region == "eu-west-1" and _observer_gone(redirected)
     same_region = _S3Redirecting(head={}, bucket_region="us-east-1")
-    assert app_upload.ensure_app_object("b", _file(tmp_path), managed=False, s3=same_region, now=NOW).bucket_region == "us-east-1"
-    assert _observer_gone(same_region)
-    no_events = app_upload.ensure_app_object("b", _file(tmp_path), managed=False, s3=_S3(head={}), now=NOW)
-    assert no_events.bucket_region is None   # 没有事件系统的 client（测试的假 client）照常工作，区域记为未知
+    no_events = _S3(head={})
     uploaded_after_redirect = _S3Redirecting(head_error="404")
-    uploaded = app_upload.ensure_app_object("b", _file(tmp_path), managed=False, s3=uploaded_after_redirect, now=NOW)
-    assert uploaded.uploaded and uploaded.bucket_region == "eu-west-1" and _observer_gone(uploaded_after_redirect)   # 上传路径同样带回区域
     denied = _S3Redirecting(head_error="403")
-    with pytest.raises(app_upload.AppUploadError, match="没有权限"):
-        app_upload.ensure_app_object("b", _file(tmp_path), managed=False, s3=denied, now=NOW)
-    assert _observer_gone(denied)   # 异常路径同样注销
+    got = [outcome(app_upload.ensure_app_object, "b", _file(tmp_path), managed=False, s3=s3, now=NOW)
+           for s3 in (redirected, same_region, no_events, uploaded_after_redirect, denied)]
+    assert (typed(got), [_observer_gone(s3) for s3 in (redirected, same_region, uploaded_after_redirect, denied)]) == ([
+        _location("b", uploaded=False, refreshed=False, bucket_region="eu-west-1"),
+        _location("b", uploaded=False, refreshed=False, bucket_region="us-east-1"),
+        _location("b", uploaded=False, refreshed=False, bucket_region=None),   # 没有事件系统的 client（测试的假 client）照常工作，区域记为未知
+        _location("b", uploaded=True, refreshed=False, bucket_region="eu-west-1"),   # 上传路径同样带回区域
+        Raised(app_upload.AppUploadError,
+               f"没有权限读取 S3 桶 b 里 {KEY} 的对象信息（403）：请给当前凭证加上该桶 apps/ 前缀的读取、列举与写入权限后重试"),
+    ], [True, True, True, True])   # 每条路径（异常路径同样）都注销了观察者
 
 def test_key_is_content_hash_plus_original_name_and_404_uploads_with_tag_when_managed(tmp_path):
     f = _file(tmp_path)
     s3 = _S3(head_error="404")
     loc = app_upload.ensure_app_object("b", f, managed=True, s3=s3, now=NOW)
     sha = hashlib.sha256(b"apk-bytes").hexdigest()
-    assert loc == app_upload.AppLocation("b", f"apps/{sha}/app.apk", sha, uploaded=True, refreshed=False)
-    assert s3.uploads == [(str(f), "b", f"apps/{sha}/app.apk", {"Tagging": "gherkai=app"})] and s3.copies == []
+    assert (typed(loc), s3.uploads, s3.copies) == (
+        app_upload.AppLocation(bucket="b", key=f"apps/{sha}/app.apk", sha256=sha, uploaded=True, refreshed=False, bucket_region=None),
+        [(str(f), "b", f"apps/{sha}/app.apk", {"Tagging": "gherkai=app"})], [])
 
 
 def test_unmanaged_bucket_uploads_without_tag_and_never_refreshes(tmp_path):
     f = _file(tmp_path)
     s3 = _S3(head_error="404")
     loc = app_upload.ensure_app_object("mine", f, managed=False, s3=s3, now=NOW)
-    assert loc.uploaded and s3.uploads[0][3] is None
+    assert (typed(loc), s3.uploads, s3.copies) == (_location("mine", uploaded=True, refreshed=False), [(str(f), "mine", KEY, None)], [])
     old = _S3(head={"LastModified": NOW - timedelta(days=400)})
     loc = app_upload.ensure_app_object("mine", f, managed=False, s3=old, now=NOW)
-    assert not loc.uploaded and not loc.refreshed and old.uploads == [] and old.copies == []   # 只做存在性复用
+    assert (typed(loc), old.uploads, old.copies) == (_location("mine", uploaded=False, refreshed=False), [], [])   # 只做存在性复用
 
 
 def test_managed_reuse_within_window_and_refresh_beyond_it(tmp_path):
@@ -136,13 +149,12 @@ def test_managed_reuse_within_window_and_refresh_beyond_it(tmp_path):
     assert window == timedelta(days=names.APP_OBJECT_EXPIRE_DAYS - names.APP_OBJECT_RETAIN_DAYS) == timedelta(days=7)
     young = _S3(head={"LastModified": NOW - window})   # 恰在窗口边界：复用
     loc = app_upload.ensure_app_object("b", f, managed=True, s3=young, now=NOW)
-    assert not loc.uploaded and not loc.refreshed and young.copies == [] and young.uploads == []
+    assert (typed(loc), young.uploads, young.copies) == (_location("b", uploaded=False, refreshed=False), [], [])
     old = _S3(head={"LastModified": NOW - window - timedelta(seconds=1)})
     loc = app_upload.ensure_app_object("b", f, managed=True, s3=old, now=NOW)
-    assert loc.refreshed and not loc.uploaded and old.uploads == []
-    [copy] = old.copies
-    assert copy == {"Bucket": "b", "Key": loc.key, "CopySource": {"Bucket": "b", "Key": loc.key},
-                    "MetadataDirective": "REPLACE", "TaggingDirective": "REPLACE", "Tagging": "gherkai=app"}
+    assert (typed(loc), old.uploads, old.copies) == (_location("b", uploaded=False, refreshed=True), [], [
+        {"Bucket": "b", "Key": KEY, "CopySource": {"Bucket": "b", "Key": KEY},
+         "MetadataDirective": "REPLACE", "TaggingDirective": "REPLACE", "Tagging": "gherkai=app"}])
 
 
 def test_refresh_failure_falls_back_to_reupload_and_double_failure_raises(tmp_path):
@@ -150,31 +162,41 @@ def test_refresh_failure_falls_back_to_reupload_and_double_failure_raises(tmp_pa
     stale = {"LastModified": NOW - timedelta(days=30)}
     s3 = _S3(head=stale, copy_fail=True)
     loc = app_upload.ensure_app_object("b", f, managed=True, s3=s3, now=NOW)
-    assert loc.uploaded and not loc.refreshed and s3.uploads[0][3] == {"Tagging": "gherkai=app"}
+    assert (typed(loc), s3.uploads, s3.copies) == (_location("b", uploaded=True, refreshed=False), [(str(f), "b", KEY, TAGGED)], [])
     both = _S3(head=stale, copy_fail=True, upload_fail=1)
-    with pytest.raises(app_upload.AppUploadError, match="刷新.*与重传.*都失败"):
-        app_upload.ensure_app_object("b", f, managed=True, s3=both, now=NOW)
+    assert outcome(app_upload.ensure_app_object, "b", f, managed=True, s3=both, now=NOW) == Raised(
+        app_upload.AppUploadError,
+        f"安装包 {f} 在 S3 桶 b 里的副本即将到保留期，刷新（copy failed）与重传（上传安装包 {f} 到 S3 桶 b 失败（桶不存在、没有写权限或"
+        "网络问题）：upload failed）都失败，不能复用快过期的对象：请检查权限与网络后重试")
 
 
 def test_403_on_head_is_a_permission_error_and_other_errors_propagate(tmp_path):
     f = _file(tmp_path)
-    with pytest.raises(app_upload.AppUploadError, match="没有权限.*apps/"):
-        app_upload.ensure_app_object("b", f, managed=True, s3=_S3(head_error="403"), now=NOW)
-    with pytest.raises(_ClientError):
-        app_upload.ensure_app_object("b", f, managed=True, s3=_S3(head_error="500"), now=NOW)
+    got = [outcome(app_upload.ensure_app_object, "b", f, managed=True, s3=_S3(head_error=code), now=NOW) for code in ("403", "500")]
+    assert got == [
+        Raised(app_upload.AppUploadError,
+               f"没有权限读取 S3 桶 b 里 {KEY} 的对象信息（403）：请给当前凭证加上该桶 apps/ 前缀的读取、列举与写入权限后重试"),
+        Raised(_ClientError, "500")]
 
 
 def test_large_package_warns_but_proceeds(tmp_path):
-    f = _file(tmp_path, b"x" * 2048)
+    # 门槛由用例压到 1024 字节（生产的门槛是 500 MB）。3 600 000 字节按 1024 × 1024 换算是 3.43、写作 3 MB；换算的除数错了照得出：
+    # 按 1000 × 1000 会写作 4，按 1024 × 1024 × 1024 会写作 0
+    data = b"x" * 3_600_000
+    f = _file(tmp_path, data)
     warnings: list = []
     s3 = _S3(head_error="404")
-    app_upload.ensure_app_object("b", f, managed=True, s3=s3, now=NOW, on_warn=warnings.append, large_bytes=1024)
-    assert len(warnings) == 1 and "MB" in warnings[0] and len(s3.uploads) == 1
+    loc = app_upload.ensure_app_object("b", f, managed=True, s3=s3, now=NOW, on_warn=warnings.append, large_bytes=1024)
+    sha = hashlib.sha256(data).hexdigest()
+    assert (typed(loc), warnings, s3.uploads) == (
+        _location("b", uploaded=True, refreshed=False, sha=sha),
+        [f"安装包 {f} 有 3 MB：设备上安装前要从 S3 下载，太大可能超过单条安装命令的时间上限，建议精简包体"],
+        [(str(f), "b", f"apps/{sha}/app.apk", TAGGED)])
 
 
 def test_first_upload_failure_is_a_product_error_not_a_raw_exception(tmp_path):
     """boto3 的 upload_file 把 ClientError 包成自己的 S3UploadFailedError（不是 botocore 异常）：404 分支的首次上传失败也要翻成 AppUploadError。"""
     f = _file(tmp_path)
     s3 = _S3(head_error="404", upload_fail=1)
-    with pytest.raises(app_upload.AppUploadError, match="上传安装包.*失败.*upload failed"):
-        app_upload.ensure_app_object("b", f, managed=True, s3=s3, now=NOW)
+    assert outcome(app_upload.ensure_app_object, "b", f, managed=True, s3=s3, now=NOW) == Raised(
+        app_upload.AppUploadError, f"上传安装包 {f} 到 S3 桶 b 失败（桶不存在、没有写权限或网络问题）：upload failed")

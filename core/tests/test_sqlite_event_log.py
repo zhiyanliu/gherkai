@@ -16,16 +16,44 @@ import pytest
 
 from gherkai_core.adapters.event_log import SqliteEventLog
 from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES
-from gherkai_core.model import Job, RunMeta, Scenario, Status, Step
-from gherkai_core.project import project
+from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, ScenarioDone, ScopeDone, ScopeStarted, Status, Step
+from gherkai_core.project import EventRecord, TaskExited, project
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import FileOp, file_ops, tree, typed  # noqa: E402
+from _exits import FileOp, Raised, file_ops, outcome, tree, typed  # noqa: E402
 
 
 def _log(tmp_path) -> SqliteEventLog:
     return SqliteEventLog(tmp_path / "events.db")
+
+
+# 期望里的记录与事件：各字段按关键字写全，没有给出的一项是空值（超时标志为 False）
+
+def _event(scope_id: str, seq: int, event, emit_ts: float) -> EventRecord:
+    return EventRecord(scope_id=scope_id, kind="event", seq=seq, event=event, emit_ts=emit_ts, exited=None, reason=None)
+
+
+def _exit(scope_id: str, exit_code: int | None, *, timed_out: bool = False, reason: str | None = None, exited_at=None,
+          truncation: str | None = None) -> EventRecord:
+    return EventRecord(scope_id=scope_id, kind="exit", seq=None, event=None, emit_ts=None, reason=None,
+                       exited=TaskExited(scope_id=scope_id, exit_code=exit_code, timed_out=timed_out, reason=reason,
+                                         exited_at=exited_at, truncation=truncation))
+
+
+def _started(scope_id: str, session_id: str | None = None) -> ScopeStarted:
+    return ScopeStarted(scope_id=scope_id, session_id=session_id, type="scope_started")
+
+
+def _done(scope_id: str) -> ScopeDone:
+    return ScopeDone(scope_id=scope_id, session_id=None, report_refs=(), status=None, error_type=None, message=None, type="scope_done")
+
+
+# 期望里的记录经被测的同一组构造函数，构造时改写了某一项对两侧同样起作用：各用例要守的那几项另从读回的记录里取出，与字面量相比
+
+def _positions(records) -> list[tuple]:
+    """读回的各条记录的 (scope_id, kind, seq)，按先后；退出记录的 seq 为 None。"""
+    return [(r.scope_id, r.kind, r.seq) for r in records]
 
 
 def test_append_and_read_back_events(tmp_path):
@@ -33,11 +61,9 @@ def test_append_and_read_back_events(tmp_path):
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s1"}', 100.0)
     log.append_event("a", 2, '{"type":"scope_done","scopeId":"a"}', 101.0)
     recs = log.records()
-    evs = [r for r in recs if r.kind == "event"]
-    assert len(evs) == 2
-    assert evs[0].seq == 1 and evs[0].emit_ts == 100.0
-    assert evs[0].event.type == "scope_started" and evs[0].event.session_id == "s1"
-    assert evs[1].event.type == "scope_done"
+    assert typed((recs, [(r.seq, r.emit_ts, r.event.type, r.event.session_id) for r in recs])) == typed((
+        [_event("a", 1, _started("a", "s1"), 100.0), _event("a", 2, _done("a"), 101.0)],
+        [(1, 100.0, "scope_started", "s1"), (2, 101.0, "scope_done", None)]))
 
 
 _LINE_1 = '{"type":"scope_started","scopeId":"a","sessionId":"s1"}'
@@ -72,14 +98,14 @@ def test_the_event_library_reads_back_whole_as_written(tmp_path):
         for table in tables:
             cursor = conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2")  # 按前两列排序，行的次序不随写入的先后变
             whole[table] = ([column[0] for column in cursor.description], cursor.fetchall())
-    assert whole == {
+    assert typed(whole) == typed({
         "events": (["scope_id", "seq", "line", "emit_ts"], [("a", 1, _LINE_1, 100.0), ("a", 2, _LINE_2, 101.5)]),
         "exits": (["scope_id", "exit_code", "timed_out", "reason", "exited_at", "truncation"], [
             ("a", 3, 1, "起 worker 失败：x", "2026-07-19T00:00:01+00:00", None),
             ("b", None, 0, None, None, _CUT),
             ("c", 0, 0, None, None, None),
             ("d", None, 0, "起 worker 失败：boom", "2026-07-19T00:00:02+00:00", None)]),
-    }
+    })
 
 
 def test_nullable_columns_the_readers_do_not_know_leave_the_records_unchanged(tmp_path):
@@ -87,20 +113,27 @@ def test_nullable_columns_the_readers_do_not_know_leave_the_records_unchanged(tm
     不用加号）：两张表各加一个可为空的列、并给已有的行填上值之后，读出的记录与加列之前相同。"""
     import contextlib
     import sqlite3
+    from datetime import datetime, timezone
 
     from gherkai_core.adapters.event_log.sqlite import SqliteEventReader
 
     log = _log(tmp_path)
     _write_each_kind(log)
+    written = [
+        _event("a", 1, _started("a", "s1"), 100.0), _event("a", 2, _done("a"), 101.5),
+        _exit("a", 3, timed_out=True, reason="起 worker 失败：x", exited_at=datetime(2026, 7, 19, 0, 0, 1, tzinfo=timezone.utc)),
+        _exit("b", None, truncation=_CUT), _exit("c", 0),
+        _exit("d", None, reason="起 worker 失败：boom", exited_at=datetime(2026, 7, 19, 0, 0, 2, tzinfo=timezone.utc)),
+    ]
     before = (log.records(), SqliteEventReader(tmp_path / "events.db").records())
-    assert [r.kind for r in before[0]] == ["event", "event", "exit", "exit", "exit", "exit"], "前提：两条事件与四条退出记录都读出"
+    kinds = ["event", "event", "exit", "exit", "exit", "exit"]
+    assert typed((before, [r.kind for r in before[0]])) == typed(((written, written), kinds)), "前提：两个读方都读出两条事件与四条退出记录"
     with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn, conn:
         conn.execute("ALTER TABLE events ADD COLUMN written_by_a_later_release TEXT")
         conn.execute("ALTER TABLE exits ADD COLUMN future_count INTEGER")
         conn.execute("UPDATE events SET written_by_a_later_release = 'x'")
         conn.execute("UPDATE exits SET future_count = 7")
-    assert (log.records(), SqliteEventReader(tmp_path / "events.db").records()) == before
-    assert before[0] == before[1]
+    assert typed((log.records(), SqliteEventReader(tmp_path / "events.db").records())) == typed((written, written))
 
 
 def test_exit_record_independent_keyspace(tmp_path):
@@ -109,9 +142,8 @@ def test_exit_record_independent_keyspace(tmp_path):
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
     log.record_exit("a", 0)
     recs = log.records()
-    exits = [r for r in recs if r.kind == "exit"]
-    assert len(exits) == 1
-    assert exits[0].exited.scope_id == "a" and exits[0].exited.exit_code == 0
+    assert typed((recs, _positions(recs), recs[1].exited.exit_code)) == typed((
+        [_event("a", 1, _started("a"), 1.0), _exit("a", 0)], [("a", "event", 1), ("a", "exit", None)], 0))
     # events 段的 max_seq 不受 exit 影响
     assert log.max_seq("a") == 1
 
@@ -120,18 +152,17 @@ def test_exit_code_none_stored(tmp_path):
     """exit_code=None（退出码未知：启动失败补偿、wait 取不到退出码等）可存、读回仍是 None——投影侧判 ERROR、不是宽限态（ADR 0034 机制二「退出码缺失」条）。"""
     log = _log(tmp_path)
     log.record_exit("a", None)
-    exits = [r for r in log.records() if r.kind == "exit"]
-    assert exits[0].exited.exit_code is None
+    recs = log.records()
+    assert typed((recs, recs[0].exited.exit_code)) == typed(([_exit("a", None)], None))
 
 
 def test_append_idempotent_same_seq(tmp_path):
-    """同 (scope,seq) 重写幂等（重放/重试无副作用，镜像 DDB PutItem 幂等）。"""
+    """同 (scope,seq) 重写幂等（重放/重试无副作用，镜像 DDB PutItem 幂等）：不重复，后写覆盖。"""
     log = _log(tmp_path)
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 2.0)  # 重写
-    evs = [r for r in log.records() if r.kind == "event"]
-    assert len(evs) == 1  # 不重复
-    assert evs[0].emit_ts == 2.0  # 后写覆盖
+    recs = log.records()
+    assert typed((recs, [r.emit_ts for r in recs])) == typed(([_event("a", 1, _started("a"), 2.0)], [2.0]))
 
 
 def test_max_seq_empty_is_zero(tmp_path):
@@ -151,9 +182,10 @@ def test_records_feed_project_to_terminal(tmp_path):
             scenarios=(Scenario(id="a:1", name="s", steps=(Step(0, "Given", "x"),)),), timeout_s=300.0),
     ), deadline_at="2026-01-01T01:00:00+00:00", worker_protocol_version=WORKER_PROTOCOL_VERSION)
     state = project(meta, log.records())
-    assert state.jobs["a"].status == Status.PASSED
-    assert state.jobs["a"].session_id == "s"
-    assert state.high_water_mark == 3
+    assert typed((state, (state.jobs["a"].status, state.jobs["a"].session_id, state.high_water_mark))) == typed((RunState(
+        run_id="r", status=Status.PASSED,
+        jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id="s", claimed_at=None, result_id=None, message=None)},
+        started_at=None, ended_at=None, high_water_mark=3, message=None, claim_count=0), (Status.PASSED, "s", 3)))
 
 
 def test_record_exit_reason_roundtrip(tmp_path):
@@ -161,9 +193,10 @@ def test_record_exit_reason_roundtrip(tmp_path):
     log = _log(tmp_path)
     log.record_exit("a", 255, reason="TaskFailedToStart: CannotPullContainerError")
     log.record_exit("b", 0)
-    exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
-    assert exits["a"].exit_code == 255 and exits["a"].reason == "TaskFailedToStart: CannotPullContainerError"
-    assert exits["b"].reason is None
+    recs = log.records()
+    assert typed((recs, [(r.exited.exit_code, r.exited.reason) for r in recs])) == typed((
+        [_exit("a", 255, reason="TaskFailedToStart: CannotPullContainerError"), _exit("b", 0)],
+        [(255, "TaskFailedToStart: CannotPullContainerError"), (0, None)]))
 
 
 def test_record_exit_exited_at_roundtrip(tmp_path):
@@ -176,12 +209,14 @@ def test_record_exit_exited_at_roundtrip(tmp_path):
     at = datetime(2026, 7, 19, 8, 0, 1, 250000, tzinfo=timezone(timedelta(hours=8)))
     log.record_exit("a", 3, exited_at=at)
     log.record_exit("b", 0)
-    exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
-    assert exits["a"].exited_at == at and exits["a"].exited_at.utcoffset() == timedelta(0)
-    assert exits["b"].exited_at is None
+    got = log.records()
+    utc = datetime(2026, 7, 19, 0, 0, 1, 250000, tzinfo=timezone.utc)
+    # 时刻的相等不比时区：读回的那一个另核为 UTC
+    assert typed((got, [r.exited.exited_at for r in got], got[0].exited.exited_at.utcoffset())) == typed((
+        [_exit("a", 3, exited_at=utc), _exit("b", 0)], [utc, None], timedelta(0)))
     with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn:
-        stored = dict(conn.execute("SELECT scope_id, exited_at FROM exits"))
-    assert stored == {"a": "2026-07-19T00:00:01.250000+00:00", "b": None}
+        stored = conn.execute("SELECT * FROM exits ORDER BY scope_id").fetchall()
+    assert typed(stored) == typed([("a", 3, 0, None, "2026-07-19T00:00:01.250000+00:00", None), ("b", 0, 0, None, None, None)])
 
 
 def test_record_exit_overwrites_the_same_scope(tmp_path):
@@ -193,9 +228,14 @@ def test_record_exit_overwrites_the_same_scope(tmp_path):
     log.record_exit("a", None, timed_out=True)
     log.record_exit("b", 1)
     log.record_exit("a", 0, exited_at=at)
-    exits = {r.scope_id: r.exited for r in log.records() if r.kind == "exit"}
-    assert (exits["a"].exit_code, exits["a"].timed_out, exits["a"].exited_at) == (0, False, at)
-    assert (exits["b"].exit_code, exits["b"].timed_out) == (1, False)
+    recs = log.records()
+    assert typed((recs, [(r.scope_id, r.exited.exit_code, r.exited.timed_out, r.exited.exited_at) for r in recs])) == typed((
+        [_exit("a", 0, exited_at=at), _exit("b", 1)], [("a", 0, False, at), ("b", 1, False, None)]))
+
+
+# 读两张表的那两条 SELECT（不含查表在不在的那一条），按执行的先后
+_TWO_SELECTS = ["SELECT scope_id, seq, line, emit_ts FROM events ORDER BY scope_id, seq",
+                "SELECT scope_id, exit_code, timed_out, reason, exited_at, truncation FROM exits"]
 
 
 def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch):
@@ -203,7 +243,8 @@ def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch)
     要么都不在。
 
     分两次各取快照时会读到退出记录、却漏掉在它之前提交的 scope_done，投影把「退出码 0、无 scope_done」判成 ERROR。插入点由包住
-    reader 连接的一层给出：第二条 SELECT 执行之前提交，与两表谁先读、读出的行何时解析无关。写端的两次提交确实落了库：之后再读，
+    reader 连接的一层给出：第二条 SELECT 执行之前提交，与两表谁先读、读出的行何时解析无关。读事务的快照在第一条 SELECT 时已经固定，
+    两次提交都在它之后，所以单一快照读出的恰是之前的两条事件、没有退出记录（读出的整份比对）。写端的两次提交确实落了库：之后再读，
     两者都在。"""
     import contextlib
 
@@ -237,12 +278,14 @@ def test_records_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch)
 
     monkeypatch.setattr(reader, "_connect", interleaving_connect)
     recs = reader.records()
-    assert len(selects) == 2, "records() 没有分两条 SELECT 读两表，插入点不在两次读取之间"
-    seqs = {r.seq for r in recs if r.kind == "event"}
-    got_exit = any(r.kind == "exit" for r in recs)
-    assert (3 in seqs) == got_exit
+    assert selects == _TWO_SELECTS, "records() 没有分两条 SELECT 读两表，插入点不在两次读取之间"
     later = writer.records()
-    assert 3 in {r.seq for r in later if r.kind == "event"} and any(r.kind == "exit" for r in later)
+    first_two = [_event("a", 1, _started("a"), 1.0),
+                 _event("a", 2, ScenarioDone(scenario_id="a:1", status=Status.PASSED, report_refs=(), type="scenario_done"), 2.0)]
+    assert typed((recs, _positions(recs), later, _positions(later))) == typed((
+        first_two, [("a", "event", 1), ("a", "event", 2)],
+        [*first_two, _event("a", 3, _done("a"), 3.0), _exit("a", 0)],
+        [("a", "event", 1), ("a", "event", 2), ("a", "event", 3), ("a", "exit", None)]))
 
 
 def test_every_call_closes_its_connection(tmp_path):
@@ -291,7 +334,9 @@ def test_a_database_path_of_exactly_the_limit_opens_with_this_interpreters_sqlit
     log = SqliteEventLog(path)
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a"}', 1.0)
     log.record_exit("a", 0)
-    assert [r.kind for r in log.records()] == ["event", "exit"]
+    recs = log.records()
+    assert typed((recs, _positions(recs))) == typed((
+        [_event("a", 1, _started("a"), 1.0), _exit("a", 0)], [("a", "event", 1), ("a", "exit", None)]))
     with contextlib.closing(sqlite3.connect(str(path))) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
 
@@ -301,9 +346,9 @@ def test_a_database_path_of_exactly_the_limit_opens_with_this_interpreters_sqlit
 _CUT = "worker 异常：事件行不是 JSON"
 
 
-def _exit_of(log: SqliteEventLog, scope_id: str):
-    [exited] = [r.exited for r in log.records() if r.kind == "exit" and r.scope_id == scope_id]
-    return exited
+def _truncated(scope_id: str, seq: int | None) -> EventRecord:
+    """期望里的一条截断记录（原因是 `_CUT`），各字段按关键字写全。"""
+    return EventRecord(scope_id=scope_id, kind="truncated", seq=seq, event=None, emit_ts=None, exited=None, reason=_CUT)
 
 
 def test_a_new_database_has_an_empty_truncation_item(tmp_path):
@@ -313,9 +358,10 @@ def test_a_new_database_has_an_empty_truncation_item(tmp_path):
 
     log = _log(tmp_path)
     log.record_exit("a", 0)
-    assert _exit_of(log, "a").truncation is None
+    recs = log.records()
+    assert typed((recs, recs[0].exited.truncation)) == typed(([_exit("a", 0)], None))
     with contextlib.closing(sqlite3.connect(tmp_path / "events.db")) as conn:
-        assert conn.execute("SELECT truncation FROM exits WHERE scope_id = 'a'").fetchone() == (None,)
+        assert typed(conn.execute("SELECT * FROM exits").fetchall()) == typed([("a", 0, 0, None, None, None)])
 
 
 def test_the_two_groups_of_an_exit_record_keep_each_other_in_either_order(tmp_path):
@@ -337,16 +383,16 @@ def test_the_two_groups_of_an_exit_record_keep_each_other_in_either_order(tmp_pa
     log.record_exit("cut-after-real", -9)
     log.record_truncation("cut-after-real", _CUT)
     log.record_truncation("cut-only", _CUT)
-    got = {sid: (e.exit_code, e.timed_out, e.reason, e.exited_at, e.truncation)
-           for sid, e in ((r.scope_id, r.exited) for r in log.records() if r.kind == "exit")}
-    assert got == {
-        "exit-first": (0, False, None, None, _CUT),
-        "cut-first": (0, False, None, None, _CUT),
-        "cut-between": (-9, False, None, None, _CUT),
-        "cut-before-unknown": (-9, False, None, None, _CUT),
-        "cut-after-real": (-9, False, None, None, _CUT),
-        "cut-only": (None, False, None, None, _CUT),
-    }
+    # 读回退出记录的先后没有约定（exits 表的读取不排序），按 scope_id 排好再整份比
+    recs = sorted(log.records(), key=lambda r: r.scope_id)
+    assert typed((recs, [(r.scope_id, r.exited.exit_code, r.exited.timed_out, r.exited.reason, r.exited.exited_at, r.exited.truncation)
+                         for r in recs])) == typed((
+        [_exit("cut-after-real", -9, truncation=_CUT), _exit("cut-before-unknown", -9, truncation=_CUT),
+         _exit("cut-between", -9, truncation=_CUT), _exit("cut-first", 0, truncation=_CUT), _exit("cut-only", None, truncation=_CUT),
+         _exit("exit-first", 0, truncation=_CUT)],
+        [("cut-after-real", -9, False, None, None, _CUT), ("cut-before-unknown", -9, False, None, None, _CUT),
+         ("cut-between", -9, False, None, None, _CUT), ("cut-first", 0, False, None, None, _CUT),
+         ("cut-only", None, False, None, None, _CUT), ("exit-first", 0, False, None, None, _CUT)]))
 
 
 def test_the_background_writes_both_groups_in_one_statement(tmp_path, monkeypatch):
@@ -362,7 +408,7 @@ def test_the_background_writes_both_groups_in_one_statement(tmp_path, monkeypatc
 
     def traced_connect(*args, **kwargs):
         conn = real_connect(*args, **kwargs)
-        conn.set_trace_callback(lambda sql: statements.append(sql) if "exits" in sql else None)
+        conn.set_trace_callback(statements.append)
         return conn
 
     log = _log(tmp_path)
@@ -370,11 +416,24 @@ def test_the_background_writes_both_groups_in_one_statement(tmp_path, monkeypatc
     monkeypatch.setattr(sqlite_mod.sqlite3, "connect", traced_connect)
     log.record_exit("a", None, timed_out=True, exited_at=at, truncation=_CUT)
     monkeypatch.setattr(sqlite_mod.sqlite3, "connect", real_connect)
-    assert len(statements) == 1 and "truncation" in statements[0]
-    e = _exit_of(log, "a")
-    assert (e.exit_code, e.timed_out, e.reason, e.exited_at, e.truncation) == (None, True, None, at, _CUT)
+    # 这一次调用执行的全部语句：一个事务里只有一条写退出记录的语句，两组一起写下
+    assert statements == [
+        "BEGIN ",
+        ("INSERT INTO exits (scope_id, exit_code, timed_out, reason, exited_at, truncation) VALUES "
+         f"('a', NULL, 1, NULL, '2026-07-19T00:00:00+00:00', '{_CUT}') ON CONFLICT(scope_id) DO UPDATE SET "
+         "exit_code = excluded.exit_code, timed_out = excluded.timed_out, reason = excluded.reason, exited_at = excluded.exited_at, "
+         "truncation = COALESCE(excluded.truncation, exits.truncation)"),
+        "COMMIT"]
+    written = [_exit("a", None, timed_out=True, exited_at=at, truncation=_CUT)]
+    fields = [(None, True, None, at, _CUT)]
+
+    def read() -> tuple:
+        recs = log.records()
+        return recs, [(r.exited.exit_code, r.exited.timed_out, r.exited.reason, r.exited.exited_at, r.exited.truncation) for r in recs]
+
+    assert typed(read()) == typed((written, fields))
     log.record_exit("a", None, timed_out=True, exited_at=at)
-    assert _exit_of(log, "a").truncation == _CUT
+    assert typed(read()) == typed((written, fields))
 
 
 def test_records_truncate_a_scope_at_a_stored_line_that_does_not_parse(tmp_path):
@@ -388,24 +447,24 @@ def test_records_truncate_a_scope_at_a_stored_line_that_does_not_parse(tmp_path)
     log.append_event("b", 1, '{"type":"scope_started","scopeId":"b"}', 1.0)
     log.record_exit("a", 0)
     recs = log.records()
-    assert [(r.scope_id, r.kind, r.seq) for r in recs if r.kind != "exit"] == [
-        ("a", "event", 1), ("a", "truncated", 2), ("b", "event", 1)]
-    [cut] = [r for r in recs if r.kind == "truncated"]
-    assert cut.reason == _CUT
-    assert [r.scope_id for r in recs if r.kind == "exit"] == ["a"]
+    assert typed((recs, [(r.scope_id, r.kind, r.seq, r.reason) for r in recs])) == typed((
+        [_event("a", 1, _started("a"), 1.0), _truncated("a", 2), _event("b", 1, _started("b"), 1.0), _exit("a", 0)],
+        [("a", "event", 1, None), ("a", "truncated", 2, _CUT), ("b", "event", 1, None), ("a", "exit", None, None)]))
     meta = RunMeta(run_id="r", created_at="t", deadline_at="2999-01-01T00:00:00+00:00",
                    worker_protocol_version=WORKER_PROTOCOL_VERSION, jobs=tuple(
         Job(scope_id=s, scope_name=s, engine="novaact", scenarios=(Scenario(id=f"{s}:1", name="s", steps=(Step(0, "Given", "x"),)),),
             timeout_s=300.0) for s in ("a", "b")))
-    state = project(meta, recs)
     # 截断记录与它之后没有交出的行都不进 HWM
-    assert (state.jobs["a"].status, state.jobs["b"].status, state.high_water_mark) == (Status.ERROR, Status.RUNNING, 1)
+    state = project(meta, recs)
+    assert typed((state, (state.jobs["a"].status, state.jobs["b"].status, state.high_water_mark))) == typed((RunState(
+        run_id="r", status=Status.RUNNING,
+        jobs={"a": JobState(scope_id="a", status=Status.ERROR, session_id=None, claimed_at=None, result_id=None, message=None),
+              "b": JobState(scope_id="b", status=Status.RUNNING, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at=None, ended_at=None, high_water_mark=1, message=None, claim_count=0), (Status.ERROR, Status.RUNNING, 1)))
 
 
 def test_records_raise_a_parser_defect_instead_of_truncating(tmp_path, monkeypatch):
     """解析代码自身的缺陷（不是 worker 违约）不当作截断，原样抛出：投影不为它产出判定（ADR 0042 决策七第 1 条）。"""
-    import pytest
-
     from gherkai_core.adapters.event_log import sqlite as sqlite_mod
 
     log = _log(tmp_path)
@@ -415,18 +474,14 @@ def test_records_raise_a_parser_defect_instead_of_truncating(tmp_path, monkeypat
         raise RuntimeError("解析代码的缺陷")
 
     monkeypatch.setattr(sqlite_mod, "event_from_line", defect)
-    with pytest.raises(RuntimeError, match="解析代码的缺陷"):
-        log.records()
+    assert outcome(log.records) == Raised(RuntimeError, "解析代码的缺陷")
 
 
 def test_truncate_scope_stops_at_the_first_violation():
     """共用的截断一处：按读端给出的次序逐条解码，第一条抛违约类型的交出截断记录（位置取 position，读不出时为 None），之后的不再解码；
     截断的那一句经 `errors.EventLineUnparseable` 生成；违约类型之外的异常原样抛出、不当作截断。"""
-    import pytest
-
     from gherkai_core.adapters.event_log._truncate import truncate_scope
     from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
-    from gherkai_core.project import EventRecord
 
     decoded: list[int] = []
     violation = EventProtocolViolation("事件行不是 JSON")
@@ -437,18 +492,23 @@ def test_truncate_scope_stops_at_the_first_violation():
             raise violation
         return EventRecord(scope_id="s", kind="event", seq=entry[0])
 
+    # 解码替身交出的那一条，各字段按关键字写全
+    decoded_1 = EventRecord(scope_id="s", kind="event", seq=1, event=None, emit_ts=None, exited=None, reason=None)
+    def fields(records) -> list[tuple]:
+        return [(r.kind, r.seq, r.reason) for r in records]
+
     out = truncate_scope("s", [(1, "ok"), (2, "bad"), (3, "ok"), (4, "bad")], decode=decode, position=lambda e: e[0])
-    assert [(r.kind, r.seq, r.reason) for r in out] == [("event", 1, None), ("truncated", 2, str(EventLineUnparseable("s", violation)))]
-    assert out[1].reason == _CUT and decoded == [1, 2]
+    assert typed((out, fields(out), decoded, str(EventLineUnparseable("s", violation)))) == typed((
+        [decoded_1, _truncated("s", 2)], [("event", 1, None), ("truncated", 2, _CUT)], [1, 2], _CUT))
     unknown = truncate_scope("s", [(None, "bad")], decode=decode, position=lambda e: e[0])
-    assert [(r.kind, r.seq) for r in unknown] == [("truncated", None)]
-    assert truncate_scope("s", [(1, "ok")], decode=decode, position=lambda e: e[0])[0].kind == "event"
+    assert typed((unknown, fields(unknown))) == typed(([_truncated("s", None)], [("truncated", None, _CUT)]))
+    single = truncate_scope("s", [(1, "ok")], decode=decode, position=lambda e: e[0])
+    assert typed((single, fields(single))) == typed(([decoded_1], [("event", 1, None)]))
 
     def defect(_entry):
         raise KeyError("body")
 
-    with pytest.raises(KeyError):
-        truncate_scope("s", [(1, "ok")], decode=defect, position=lambda e: e[0])
+    assert outcome(truncate_scope, "s", [(1, "ok")], decode=defect, position=lambda e: e[0]) == Raised(KeyError, "'body'")
 
 
 # ---- 只读的读方（`SqliteEventReader`，explain 补取用；ADR 0037 决策 7「读的一方」末条：读时不执行建表与库的设置）----
@@ -468,21 +528,7 @@ def _written(tmp_path):
 def _written_records() -> list:
     """`_written` 写下的三条记录读回时的样子，照写入的内容写出（不取写方的读法）：a 的 scope_started（会话 s1，到达时刻 100.0）、
     scope_done（101.0）与退出码 0 的退出记录。"""
-    from gherkai_core.model import ScopeDone, ScopeStarted
-    from gherkai_core.project import EventRecord, TaskExited
-
-    return [EventRecord(scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="s1"), emit_ts=100.0),
-            EventRecord(scope_id="a", kind="event", seq=2, event=ScopeDone(scope_id="a"), emit_ts=101.0),
-            EventRecord(scope_id="a", kind="exit", exited=TaskExited(scope_id="a", exit_code=0))]
-
-
-def _raised_by(call):
-    """调用一次，返回它抛出的异常对象本身（用例据它核类型、整句，以及是不是替身抛出的那一个）；没有抛出时用例失败。"""
-    try:
-        call()
-    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
-        return exc
-    pytest.fail("没有抛出异常")
+    return [_event("a", 1, _started("a", "s1"), 100.0), _event("a", 2, _done("a"), 101.0), _exit("a", 0)]
 
 
 def test_the_reader_reads_the_records_written_without_changing_the_database_file(tmp_path):
@@ -505,8 +551,6 @@ def test_the_reader_neither_creates_tables_nor_changes_the_journal_mode(tmp_path
     仍不是。库文件与它所在的目录都不在时，读方构造时不建目录，读取时报错（调用方在构造之前先看库文件在不在）。"""
     import sqlite3
 
-    import pytest
-
     from gherkai_core.adapters.event_log import SqliteEventReader
 
     path = tmp_path / "events.db"
@@ -515,14 +559,13 @@ def test_the_reader_neither_creates_tables_nor_changes_the_journal_mode(tmp_path
     conn = sqlite3.connect(path)
     try:
         assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("delete",)
     finally:
         conn.close()
     missing = tmp_path / "no-such-run" / "events.db"
     reader = SqliteEventReader(missing)
     assert not missing.parent.exists()
-    with pytest.raises(sqlite3.OperationalError):
-        reader.records()
+    assert outcome(reader.records) == Raised(sqlite3.OperationalError, "unable to open database file")
     assert not missing.parent.exists()
 
 
@@ -540,7 +583,7 @@ def test_the_reader_reads_a_database_with_only_one_of_the_two_tables(tmp_path):
         conn.execute("INSERT INTO events VALUES ('a', 1, '{\"type\":\"scope_started\",\"scopeId\":\"a\"}', 1.0)")
     conn.close()
     recs = SqliteEventReader(path).records()
-    assert [(r.kind, r.scope_id, r.seq) for r in recs] == [("event", "a", 1)]
+    assert typed((recs, _positions(recs))) == typed(([_event("a", 1, _started("a"), 1.0)], [("a", "event", 1)]))
 
 
 def test_the_reader_reads_a_database_in_a_read_only_directory_without_touching_it(tmp_path):
@@ -564,11 +607,7 @@ def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_o
     那一条与 a 的退出记录（按值连同类型比）；只以只读方式连接一次（mode=ro），不改用 immutable（那会跳过 -wal 里的内容）。"""
     import sqlite3
 
-    import pytest
-
     from gherkai_core.adapters.event_log import SqliteEventReader
-    from gherkai_core.model import ScopeStarted
-    from gherkai_core.project import EventRecord
 
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         pytest.skip("root 不受目录权限限制")
@@ -584,9 +623,7 @@ def test_the_reader_sees_what_a_writer_still_connected_has_committed_in_a_read_o
     finally:
         held.close()
     a1, a2, a_exit = _written_records()
-    assert typed(got) == typed([a1, a2, EventRecord(scope_id="b", kind="event", seq=1, event=ScopeStarted(scope_id="b"), emit_ts=1.0),
-                                  a_exit])
-    assert opens == [FileOp("sqlite", "events.db", "mode=ro")]
+    assert (typed(got), opens) == (typed([a1, a2, _event("b", 1, _started("b"), 1.0), a_exit]), [FileOp("sqlite", "events.db", "mode=ro")])
 
 
 # 只读的文件系统上以只读方式打开 WAL 库以 SQLITE_CANTOPEN 失败，-wal 与 -shm 在不在都一样（macOS 上的只读磁盘映像实测，见
@@ -695,8 +732,8 @@ def test_the_reader_reads_a_database_on_a_read_only_file_system(tmp_path, monkey
     _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file")
     with _read_only_dir(path), file_ops(path.parent) as ops:
         got = SqliteEventReader(path).records()
-    assert typed(got) == typed(_written_records())
-    assert ops == [FileOp("sqlite", "events.db", "mode=ro"), FileOp("sqlite", "events.db", "mode=ro&immutable=1")]
+    assert (typed(got), ops) == (typed(_written_records()), [FileOp("sqlite", "events.db", "mode=ro"),
+                                                             FileOp("sqlite", "events.db", "mode=ro&immutable=1")])
     assert tree(path.parent, stat=True) == before
 
 
@@ -729,11 +766,6 @@ def _snapshot_with_a_non_empty_wal(tmp_path, name: str):
     return dst
 
 
-def _seen(records) -> list[tuple]:
-    """读出的各条记录取 (kind, scope_id, seq) 三项，退出记录的 seq 为 None。"""
-    return [(r.kind, r.scope_id, r.seq if r.kind == "event" else None) for r in records]
-
-
 @pytest.mark.parametrize("where, injected, code_name, message", [
     ("copied-into-a-read-only-directory", False, "SQLITE_CANTOPEN", "unable to open database file"),
     ("on-a-read-only-mount", True, "SQLITE_CANTOPEN", "unable to open database file"),
@@ -764,10 +796,11 @@ def test_the_reader_does_not_read_the_file_alone_when_a_non_empty_wal_has_no_shm
     else:
         _recorded_open(monkeypatch, raised)
     with _read_only_dir(path), file_ops(path.parent) as ops:
-        error = _raised_by(SqliteEventReader(path).records)
+        got = outcome(SqliteEventReader(path).records)
     after = tree(path.parent, stat=True)
-    assert (type(error), str(error), error.sqlite_errorname, raised) == (sqlite3.OperationalError, message, code_name, [error])
-    assert ops == [FileOp("sqlite", "events.db", "mode=ro")]
+    # 抛出的是第一次打开的那个错误本身：记下的错误对象恰是它一个
+    assert (got, got.error.sqlite_errorname, raised, ops) == (
+        Raised(sqlite3.OperationalError, message), code_name, [got.error], [FileOp("sqlite", "events.db", "mode=ro")])
     assert after == before
 
 
@@ -781,12 +814,18 @@ def test_a_snapshot_with_a_non_empty_wal_holds_more_than_its_database_file_alone
     path = _snapshot_with_a_non_empty_wal(tmp_path, "snapshot")
     alone = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro&immutable=1", uri=True)
     try:
-        events = alone.execute("SELECT scope_id, seq FROM events ORDER BY scope_id, seq").fetchall()
-        exits = alone.execute("SELECT scope_id FROM exits").fetchall()
+        events = alone.execute("SELECT * FROM events ORDER BY scope_id, seq").fetchall()
+        exits = alone.execute("SELECT * FROM exits").fetchall()
     finally:
         alone.close()
-    assert (events, exits) == ([("a", 1), ("a", 2)], [])
-    assert _seen(SqliteEventReader(path).records()) == [("event", "a", 1), ("event", "a", 2), ("event", "a", 3), ("exit", "a", None)]
+    assert typed((events, exits)) == typed(([("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s1"}', 100.0),
+                                            ("a", 2, '{"type":"scenario_done","scenarioId":"a:1","status":"passed"}', 101.0)], []))
+    recs = SqliteEventReader(path).records()
+    assert typed((recs, _positions(recs))) == typed((
+        [_event("a", 1, _started("a", "s1"), 100.0),
+         _event("a", 2, ScenarioDone(scenario_id="a:1", status=Status.PASSED, report_refs=(), type="scenario_done"), 101.0),
+         _event("a", 3, _done("a"), 102.0), _exit("a", 0)],
+        [("a", "event", 1), ("a", "event", 2), ("a", "event", 3), ("a", "exit", None)]))
 
 
 def test_the_reader_reads_the_database_file_alone_only_when_it_cannot_write_the_directory(tmp_path, monkeypatch):
@@ -800,9 +839,9 @@ def test_the_reader_reads_the_database_file_alone_only_when_it_cannot_write_the_
     raised: list = []
     _failing_read_only_open(monkeypatch, "SQLITE_CANTOPEN", "unable to open database file", raised)
     with file_ops(path.parent) as ops:
-        error = _raised_by(SqliteEventReader(path).records)
-    assert (type(error), str(error), raised) == (sqlite3.OperationalError, "unable to open database file", [error])
-    assert ops == [FileOp("sqlite", "events.db", "mode=ro")]
+        got = outcome(SqliteEventReader(path).records)
+    assert (got, raised, ops) == (Raised(sqlite3.OperationalError, "unable to open database file"), [got.error],
+                                  [FileOp("sqlite", "events.db", "mode=ro")])
 
 
 def test_the_reader_raises_other_failures_of_the_read_only_open(tmp_path, monkeypatch):
@@ -817,14 +856,15 @@ def test_the_reader_raises_other_failures_of_the_read_only_open(tmp_path, monkey
     raised: list = []
     _failing_read_only_open(monkeypatch, "SQLITE_BUSY", "database is locked", raised)
     with _read_only_dir(path), file_ops(path.parent) as ops:
-        error = _raised_by(SqliteEventReader(path).records)
-    assert (type(error), str(error), raised) == (sqlite3.OperationalError, "database is locked", [error])
-    assert ops == [FileOp("sqlite", "events.db", "mode=ro")]
+        got = outcome(SqliteEventReader(path).records)
+    assert (got, raised, ops) == (Raised(sqlite3.OperationalError, "database is locked"), [got.error],
+                                  [FileOp("sqlite", "events.db", "mode=ro")])
 
 
 def test_the_reader_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypatch):
     """读方与写方的 `records()` 同一种读法：两张表在同一读事务内读取。读方的连接在读两张表之间，写方先提交末尾事件、再提交退出记录，
-    结果里两者要么都在、要么都不在（同 `test_records_reads_events_and_exits_from_one_snapshot`）。"""
+    结果里两者要么都在、要么都不在（同 `test_records_reads_events_and_exits_from_one_snapshot`）：快照在第一条 SELECT 时已经固定，
+    读出的恰是之前的两条事件、没有退出记录；写方的两次提交确实落了库，之后再读两者都在。"""
     import sqlite3
 
     from gherkai_core.adapters.event_log import SqliteEventReader
@@ -865,6 +905,11 @@ def test_the_reader_reads_events_and_exits_from_one_snapshot(tmp_path, monkeypat
 
     monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
     recs = SqliteEventReader(path).records()
-    assert len(selects) == 2, "读方没有分两条 SELECT 读两表，插入点不在两次读取之间"
-    seqs = {r.seq for r in recs if r.kind == "event"}
-    assert (3 in seqs) == any(r.kind == "exit" for r in recs)
+    assert selects == _TWO_SELECTS, "读方没有分两条 SELECT 读两表，插入点不在两次读取之间"
+    later = writer.records()  # 写端的两次提交确实落了库：之后再读，两者都在
+    first_two = [_event("a", 1, _started("a"), 1.0),
+                 _event("a", 2, ScenarioDone(scenario_id="a:1", status=Status.PASSED, report_refs=(), type="scenario_done"), 2.0)]
+    assert typed((recs, _positions(recs), later, _positions(later))) == typed((
+        first_two, [("a", "event", 1), ("a", "event", 2)],
+        [*first_two, _event("a", 3, _done("a"), 3.0), _exit("a", 0)],
+        [("a", "event", 1), ("a", "event", 2), ("a", "event", 3), ("a", "exit", None)]))

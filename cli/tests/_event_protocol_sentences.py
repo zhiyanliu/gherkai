@@ -28,6 +28,7 @@ import pytest
 
 from _event_mutations import (A, ARN, B, BASES, CLOUD_REGION, CLOUD_REPORT_PREFIX, JOB_A, JOB_B, T0, TARGETS, Cloud,
                               _cloud_cli_hooks, field_paths, generate_cases, parse_changed, run_meta, whole_line_cases)
+from _exits import Raised, cli_exit, json_doc, outcome
 from gherkai_core import project, run_deadline, wire
 from gherkai_core.errors import EventLineUnparseable
 from gherkai_core.model import JobResult, JobState, ReportRef, RunMeta, RunState, ScopeDone, SessionRecord, Status
@@ -56,14 +57,11 @@ def _masked(label: str, text: str, original: str, mark: str = CAUSE_MARK) -> Sam
     return Sample(label, text.replace(original, mark))
 
 
-def _main(argv: list[str]) -> tuple[int, str, str]:
-    """进程内调 CLI 的 main，取退出码、stdout 与 stderr。"""
-    import gherkai_cli.__main__ as cli_main
-
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        rc = cli_main.main(argv)
-    return rc, out.getvalue(), err.getvalue()
+def _raised(call, *args, kind: type[Exception], **kwargs) -> Raised:
+    """调用一次，核它抛出的恰是 kind 这个类（不是子类），返回取回的 `Raised`；整句由护栏核对，这里不抄写。"""
+    got = outcome(call, *args, **kwargs)
+    assert isinstance(got, Raised) and got.type is kind, got
+    return got
 
 
 # ============================================================================
@@ -107,10 +105,9 @@ def fixed_sentences() -> tuple[Sample, ...]:
 
     out: list[Sample] = []
     for label, raw in _FIXED_TRIGGERS.items():
-        with pytest.raises(EventLineUnparseable) as caught:
-            line_to_event(raw, None, scope_id=A)
-        out += [Sample(f"固定句 {label}（读端给出的整句）", str(caught.value)),
-                Sample(f"固定句 {label}（违约句）", str(caught.value.cause))]
+        got = _raised(line_to_event, raw, None, scope_id=A, kind=EventLineUnparseable)
+        out += [Sample(f"固定句 {label}（读端给出的整句）", got.message),
+                Sample(f"固定句 {label}（违约句）", str(got.error.cause))]
     return tuple(out)
 
 
@@ -135,7 +132,7 @@ def entry_shape_sentences() -> tuple[Sample, ...]:
     from gherkai_core.adapters.event_log._truncate import truncate_scope
     from gherkai_core.adapters.fargate_engine import BODY_ATTR, EXPIRES_AT_ATTR, ITEM_TYPE_ATTR, PK_ATTR, SK_ATTR
 
-    assert set(_TAG_CONTENTS) == ddb._TYPE_TAGS, "读端认识的类型标记变了：按新的标记集合补上 _TAG_CONTENTS"
+    assert ddb._TYPE_TAGS == frozenset(_TAG_CONTENTS), "读端认识的类型标记变了：按新的标记集合补上 _TAG_CONTENTS"
     good = {PK_ATTR: {"S": f"r#{A}"}, SK_ATTR: {"N": "1"}, BODY_ATTR: {"S": '{"type": "scope_started", "scopeId": "A"}'},
             EXPIRES_AT_ATTR: {"N": "1000"}}
     shapes: list[tuple[str, object]] = [(tag, {tag: content}) for tag, content in sorted(_TAG_CONTENTS.items())]
@@ -177,9 +174,8 @@ def write_failure_sentences() -> tuple[Sample, ...]:
         def sink(_line: str, cause=cause) -> None:
             raise sqlite3.OperationalError(cause)
 
-        with pytest.raises(EventRecordWriteFailed) as caught:
-            line_to_event(b'{"type": "scope_started", "scopeId": "A"}\n', sink, scope_id=A)
-        out.append(_masked(f"写不进事件库（{cause}）", str(caught.value), cause))
+        got = _raised(line_to_event, b'{"type": "scope_started", "scopeId": "A"}\n', sink, scope_id=A, kind=EventRecordWriteFailed)
+        out.append(_masked(f"写不进事件库（{cause}）", got.message, cause))
     return tuple(out)
 
 
@@ -251,9 +247,10 @@ def _ended_local_run(root: Path, *, lock_holder, lines: Mapping[str, list[str]] 
 
 
 def _explain_scopes(argv: list[str]) -> list[dict]:
-    rc, out, err = _main(["explain", _EXPLAIN_RUN, "--json", *argv])
-    assert rc == 0, err
-    return json.loads(out)["scopes"]
+    """从命令行入口执行 explain --json：以退出码 0 结束、标准错误为空，标准输出恰是一份 JSON 文档，取其中的各个 scope。"""
+    got = cli_exit(["explain", _EXPLAIN_RUN, "--json", *argv])
+    assert (got.code, got.err) == (0, ""), got
+    return json_doc(got.out).value["scopes"]
 
 
 def _scope_texts(label: str, scopes: list[dict], cause: str | None = None) -> list[Sample]:
@@ -375,16 +372,15 @@ def explain_cloud_reasons() -> list[Sample]:
 
 def report_dir_not_utf8_sentence(root: Path) -> list[Sample]:
     """会起 worker 的入口在前置检查里拒绝不能按 UTF-8 编码的报告目录时的那一句（经 `_check_report_dir_boundary`，run 与本机 submit
-    共用这一处）。回显的路径换成 PATH_MARK。"""
-    from gherkai_cli import __main__ as m
-
+    共用这一处）。从 run 的命令行入口执行：以退出码 2 结束，标准输出为空，标准错误恰是这一句加一个换行。回显的路径换成 PATH_MARK。"""
     bad = root.resolve() / "\udcff" / "reports"
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        rc = m._check_report_dir_boundary(types.SimpleNamespace(backend="local", no_report=False, report_dir=str(bad)))
-    assert rc == 2, err.getvalue()
+    feature = root / "demo.feature"
+    feature.write_text('Feature: demo\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
+    got = cli_exit(["run", str(feature), "--report-dir", str(bad)])
+    sentence, newline, rest = got.err.partition("\n")
+    assert (got.code, got.out, newline, rest) == (2, "", "\n", ""), got
     shown = os.fsencode(str(bad)).decode("utf-8", "backslashreplace")
-    return [_masked("报告目录的路径不能按 UTF-8 编码", err.getvalue().strip(), shown, PATH_MARK)]
+    return [_masked("报告目录的路径不能按 UTF-8 编码", sentence, shown, PATH_MARK)]
 
 
 def report_index_notes(root: Path) -> list[Sample]:

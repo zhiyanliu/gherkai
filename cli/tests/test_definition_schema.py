@@ -21,8 +21,7 @@ from pathlib import Path
 import pytest
 
 from gherkai_cli import __main__ as m
-from gherkai_core.adapters.run_store.local import LocalRunStore
-from gherkai_core.model import Job, RunMeta, Scenario, Status, Step, Target
+from gherkai_core.model import Job, RunMeta, Scenario, Step, Target
 from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
 from gherkai_runtime import data_versions as _dv
 from gherkai_runtime import detached
@@ -36,18 +35,25 @@ from test_settle_cloud import CLOUD, FUTURE, PAST, R5, _written_in_another_forma
 
 
 def _seed_local_run(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
-    """用假 schedule 真实执行一次本机 run，落下本机这个 run 记录格式版本的 run_meta.json；返回 (报告目录, run_id)。"""
+    """用假 schedule 从命令行入口真实执行一次本机 run，落下本机这个 run 记录格式版本的 run_meta.json；返回 (报告目录, run_id)。这里只核
+    run 执行成功（退出码 0），run 的输出由 run 自己的用例核对。"""
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
     reports = tmp_path / "reports"
-    assert m.main(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports), "--quiet"]) == 0
+    got = cli_exit(["run", str(_write_feature(tmp_path)), "--report-dir", str(reports), "--quiet"])
+    assert got.code == 0, got
     run_dir = next(d for d in reports.iterdir() if d.is_dir())
     return reports, run_dir.name
+
+
+def _read_record(path: Path):
+    """读回被测代码写下的一份 JSON 记录（取字节、按 UTF-8 严格解码，按标准 JSON 读成值），给用例改写之后写回。"""
+    return json_doc(path.read_bytes().decode("utf-8"), end="").value
 
 
 def _rewrite_schema(reports: Path, run_id: str, version, cli_version="9.9.0") -> None:
     """改写 run_meta.json 头里的两项：version 为 None 即删去 schema_version，cli_version 为 `...` 即删去 cli_version。"""
     path = reports / run_id / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = _read_record(path)
     if version is None:
         d.pop("schema_version")
     else:
@@ -63,7 +69,7 @@ def _as_detached_run_in_progress(reports: Path, run_id: str) -> Path:
     """把前台 run 产出的 seed 改成 submit 提交、推进到一半的形态：带后台执行的标记，run 与各 job 都在执行、没有结束时刻（模拟后台推进
     进程中途被结束），执行中的 job 也就没有点名判定明细。返回运行态文件的路径。"""
     path = reports / run_id / "run_state.json"
-    st = json.loads(path.read_text(encoding="utf-8"))
+    st = _read_record(path)
     st["status"] = "running"
     st["detached"] = True
     st.pop("ended_at", None)
@@ -77,7 +83,7 @@ def _as_detached_run_in_progress(reports: Path, run_id: str) -> Path:
 def _drop_a_target_key(reports: Path, run_id: str) -> None:
     """同版本下的形态违约：真的从 run_meta.json 删掉一个 job 的 target 键。"""
     path = reports / run_id / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = _read_record(path)
     d["jobs"][0].pop("target")
     path.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
@@ -111,6 +117,18 @@ def _demo_definition(feature: Path) -> dict:
             "session_warmup_url": None}
 
 
+def _demo_meta(feature: Path) -> RunMeta:
+    """与 `_demo_definition` 同一份运行定义，写成交给推进那一步的 `RunMeta`（全部字段按关键字列出）。"""
+    scope = f"{feature}:2"
+    return RunMeta(
+        run_id=_FIXED_RUN_ID, created_at="2030-01-01T00:00:00+00:00", deadline_at="2030-01-01T00:25:10+00:00",
+        jobs=(Job(scope_id=scope, scope_name="s", engine="novaact",
+                  scenarios=(Scenario(id=scope, name="s", steps=(Step(index=0, keyword="When", text='"做点啥"', argument=None),)),),
+                  assertion_votes=1, timeout_s=300.0, target=Target(device="desktop", ui_kind="web", app=None), device_request=None),),
+        worker_protocol_version=2, extra_http_headers=None, max_concurrency=4, steps_dir=None, worker_variant=None,
+        worker_task_defs=None, cli_version="1.5.0", session_warmup_url=None)
+
+
 def test_fresh_run_writes_current_schema_and_status_explain_read_it(tmp_path, monkeypatch):
     """前台 run 写下的运行定义带本机的记录格式版本与本 CLI 的 worker 协议版本 2（ADR 0037 决策 7「运行定义记下 worker_protocol_version」）：
     读回的 run_meta.json 整份是这个 feature 的那一份，每一个值的类型也相同（worker_protocol_version 是整数 2，不是 2.0 或 true）。status
@@ -137,14 +155,7 @@ def test_local_submit_records_this_cli_worker_protocol_in_the_definition(tmp_pat
                                                 f"已提交（本机后台推进中）。查进度：gherkai status {_FIXED_RUN_ID} --backend local "
                                                 f"--report-dir {reports.resolve()}\n")
     assert json_doc((reports / _FIXED_RUN_ID / "run_meta.json").read_bytes().decode("utf-8"), end="") == _demo_definition(feature)
-    scope = f"{feature}:2"
-    assert typed(advanced) == typed([RunMeta(
-        run_id=_FIXED_RUN_ID, created_at="2030-01-01T00:00:00+00:00", deadline_at="2030-01-01T00:25:10+00:00",
-        jobs=(Job(scope_id=scope, scope_name="s", engine="novaact",
-                  scenarios=(Scenario(id=scope, name="s", steps=(Step(index=0, keyword="When", text='"做点啥"'),)),),
-                  assertion_votes=1, timeout_s=300.0, target=Target(device="desktop", ui_kind="web"), device_request=None),),
-        worker_protocol_version=2, extra_http_headers=None, max_concurrency=4, steps_dir=None, worker_variant=None,
-        worker_task_defs=None, cli_version="1.5.0", session_warmup_url=None)])
+    assert typed(advanced) == typed([_demo_meta(feature)])
 
 
 def _deploy_a_backend_for_submit(cloud, *, protocol: int) -> tuple[str, str]:
@@ -206,9 +217,9 @@ def _decoded(request: AwsRequest) -> AwsRequest:
     """请求体里的 JSON 按值比：PutObject 的 Body 与 PutItem 里 meta_json 的文本读成值，空格与转义的写法不在比较之内。"""
     params = dict(request.params)
     if "Body" in params:
-        params["Body"] = json.loads(params["Body"])
+        params["Body"] = json_doc(params["Body"].decode("utf-8"), end="").value
     if "meta_json" in params.get("Item", {}):
-        params["Item"] = {**params["Item"], "meta_json": json.loads(params["Item"]["meta_json"])}
+        params["Item"] = {**params["Item"], "meta_json": json_doc(params["Item"]["meta_json"], end="").value}
     return AwsRequest(request.service, request.operation, params)
 
 
@@ -279,7 +290,7 @@ def test_cloud_submit_records_the_backend_worker_protocol_read_at_the_start(clou
                                                     "status_group": "live", "started_at": "2030-01-01T12:00:00+00:00",
                                                     "claim_count": 0, "write_seq": 0, "jobs": {scope: {"status": "pending"}}}}),
     ])
-    assert typed({**head, "meta_json": json.loads(head["meta_json"])}) == typed({**meta_item, "schema_version": Decimal(2)})
+    assert typed({**head, "meta_json": json_doc(head["meta_json"], end="").value}) == typed({**meta_item, "schema_version": Decimal(2)})
 
 
 @pytest.mark.parametrize("view", ["explain", "explain-json", "status", "status-json"])
@@ -294,7 +305,7 @@ def test_a_worker_protocol_version_that_is_absent_or_not_an_integer_is_a_malform
     _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     path = reports / run_id / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = _read_record(path)
     if value is ...:
         del d["worker_protocol_version"]
     else:
@@ -420,7 +431,7 @@ def _damage_the_submission_record(reports: Path, run_id: str, damage: str) -> No
     elif damage == "not-utf-8":
         path.write_bytes(b'{"schema_version": 2, "cli_version": "\xff\xfe"}')
     elif damage == "nan":
-        text = path.read_text(encoding="utf-8").rstrip()
+        text = path.read_bytes().decode("utf-8")
         assert text.endswith("}"), text
         path.write_text(text[:-1] + ', "later_key": NaN}', encoding="utf-8")
     else:
@@ -482,18 +493,21 @@ def test_a_same_format_run_whose_writer_version_is_not_a_string_shows_as_usual(t
 
 
 @pytest.mark.parametrize("damage", ["newer-schema", "not-json", "deleted"])
-def test_background_advancer_advances_the_definition_it_generated_without_reading_it_back(tmp_path, monkeypatch, capsys,
+def test_background_advancer_advances_the_definition_it_generated_without_reading_it_back(tmp_path, monkeypatch,
                                                                                          inline_children, advanced, damage):
     """本机后台推进进程用自己生成的那份运行定义推进，不从记录读回（ADR 0035 决策 3「本机 `submit`」）：建 run 之后记录里的运行定义被
-    改成别的记录格式版本、写坏或删去，它照常回报建成，交给推进的仍是写下时的那一份，运行态不被改写成结束。"""
+    改成别的记录格式版本、写坏或删去，它照常回报建成，submit 以退出码 0 结束、两条流与不改坏时相同；后台推进进程以 0 结束，交给推进的
+    仍是写下时的那一份，运行态整份仍是刚建成的 pending，没有被改写成结束。墙钟、随机串与本机的发行版本固定（`_fixed_clock_and_tokens`）。"""
+    _fixed_clock_and_tokens(monkeypatch)
     reports = tmp_path / "reports"
+    feature = _write_feature(tmp_path)
     real_assemble = detached.assemble_local_run
     written: list = []
 
     def assemble_then_damage(meta, report_dir, **kw):
         parts = real_assemble(meta, report_dir, **kw)
-        written.append(LocalRunStore(reports).load_run_meta(meta.run_id))  # 建 run 写下的那一份
         path = reports / meta.run_id / "run_meta.json"
+        written.append(json_doc(path.read_bytes().decode("utf-8"), end=""))  # 建 run 写下的那一份
         if damage == "newer-schema":
             _rewrite_schema(reports, meta.run_id, RUN_RECORD_FORMAT_VERSION + 1)
         elif damage == "not-json":
@@ -503,13 +517,16 @@ def test_background_advancer_advances_the_definition_it_generated_without_readin
         return parts
 
     monkeypatch.setattr(detached, "assemble_local_run", assemble_then_damage)
-    assert m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(reports)]) == 0
+    got = cli_exit(["submit", str(feature), "--report-dir", str(reports)])
     inline_children.settle()
-    [meta] = written
-    assert capsys.readouterr().out == f"{meta.run_id}\n"
-    assert inline_children.only().returncode == 0 and advanced == [meta]
-    state = LocalRunStore(reports).load_run_state(meta.run_id)
-    assert (state.status, state.message, state.ended_at) == (Status.PENDING, None, None)
+    state = json_doc((reports / _FIXED_RUN_ID / "run_state.json").read_bytes().decode("utf-8"), end="")
+    assert typed((got, written, inline_children.only().returncode, advanced, state)) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", "plan: 1 job(s)  (default_engine=novaact)\n"
+                                     f"已提交（本机后台推进中）。查进度：gherkai status {_FIXED_RUN_ID} --backend local "
+                                     f"--report-dir {reports.resolve()}\n"),
+        [_demo_definition(feature)], 0, [_demo_meta(feature)],
+        {"run_id": _FIXED_RUN_ID, "status": "pending", "started_at": "2030-01-01T00:00:00+00:00", "claim_count": 0,
+         "jobs": [{"scope_id": f"{feature}:2", "status": "pending", "session_id": None}], "detached": True})
 
 
 # 云端查看与等待的六种入口（ADR 0037 决策 7「各入口比什么」表「查看」一行）
@@ -563,7 +580,7 @@ def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch,
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, 3, cli_version="9.9.0")
     state = reports / run_id / "run_state.json"
-    d = json.loads(state.read_text(encoding="utf-8"))
+    d = _read_record(state)
     d["status"] = "teleported"
     state.write_text(json.dumps(d), encoding="utf-8")
     with file_ops(reports) as opens:
@@ -595,38 +612,63 @@ def _release_on_the_second_poll(monkeypatch, lock_holder) -> list:
     return polls
 
 
+def _settled_wait(run_id: str, told: str) -> str:
+    """等待中的 status --wait 遇到期限读不出的 run 时在标准错误上先后写出的两句：说明一次之后接着等待；执行它的进程退出之后处置，报告
+    没有生成。told 是这个 run 的提交记录的情形（不完整或形态不对、不存在）。"""
+    return (f"run {run_id} 的{told}，不知道它允许运行到什么时候：本命令只在执行它的 gherkai 进程退出之后把它记为已结束；可按 Ctrl-C 停止"
+            "等待。\n"
+            f"本命令已把 run {run_id} 记为已结束：执行它的 gherkai 进程已退出；报告没有生成：这个 run 的{told}，报告要按提交记录列出各个 job。\n")
+
+
+def _aborted_shown(tmp_path: Path, run_id: str, told: str) -> tuple:
+    """`_settled_wait` 之后按不带 --wait 的 status 的规则照常显示那个 run（`_seed_local_run` 建出、已被处置为 aborted）时的出口，形态同
+    `_as_shown`：退出码 1；标准输出是状态行、run 级说明、各 job 的表与结束时刻；标准错误是那两句、一个空行与记录的两行位置，没有报告的
+    位置（报告没有生成）。运行元信息一行给的是这个 run 的两份记录的约定位置，不看文件在不在：提交记录已被删去时照样给出，与不带 --wait
+    的 status 显示终态时相同。"""
+    run_dir = tmp_path / "reports" / run_id
+    return (1, [f"run {run_id}: aborted", "message=执行这个 run 的 gherkai 进程已退出（已记为已结束）",
+                Table(["scope_id", "状态", "session"], [[f"{tmp_path / 'demo.feature'}:2", "aborted", "-"]]),
+                "ended_at=2030-01-01T00:00:00+00:00"],
+            f"{_settled_wait(run_id, told)}\n"
+            f"运行元信息: file://{run_dir}/run_meta.json、file://{run_dir}/run_state.json\n"
+            f"判定明细: file://{run_dir}/jobs\n")
+
+
+def _aborted_state(tmp_path: Path, run_id: str) -> dict:
+    """处置之后的整份运行态：run 与唯一的 job 都记为 aborted，带后台执行的标记与执行它的进程已退出的说明，结束时刻取固定的墙钟。"""
+    return {"detached": True, "run_id": run_id, "status": "aborted", "started_at": "2030-01-01T00:00:00+00:00",
+            "ended_at": "2030-01-01T00:00:00+00:00", "message": "执行这个 run 的 gherkai 进程已退出（已记为已结束）", "claim_count": 0,
+            "jobs": [{"scope_id": f"{tmp_path / 'demo.feature'}:2", "status": "aborted", "session_id": None,
+                      "message": "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"}]}
+
+
 def test_status_wait_settles_a_run_with_a_contract_violating_definition_and_then_shows_like_status(
-        tmp_path, monkeypatch, capsys, lock_holder):
+        tmp_path, monkeypatch, lock_holder):
     """`status --wait` 遇到同版本下形态违约的提交记录（不是别的版本写出，这里是一个 job 少了 target 键）：期限读不出、只凭锁，说明一次
     之后接着等待；执行它的进程退出（锁放开）即处置，先说已记为已结束、报告没有生成，再按不带 --wait 的 status 的显示规则显示：显示只核
-    提交记录的头，头读得出，所以照常显示终态、以 1 结束，不打回溯（ADR 0054 决策八「等待中的 status --wait」）。"""
+    提交记录的头，头读得出，所以照常显示终态、以 1 结束，不打回溯（ADR 0054 决策八「等待中的 status --wait」）。等了两个轮询间隔；运行态
+    整份是处置之后的那一份，报告文件一个字节都没有变。墙钟、随机串与本机的发行版本固定（`_fixed_clock_and_tokens`）。"""
+    _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    capsys.readouterr()
     _drop_a_target_key(reports, run_id)
     _as_detached_run_in_progress(reports, run_id)
     report = (reports / run_id / "index.html").read_bytes()  # seed 那次前台 run 结束时写的报告
     polls = _release_on_the_second_poll(monkeypatch, lock_holder)
-    assert m.main(["status", run_id, "--wait", "--report-dir", str(reports)]) == 1
-    cap = capsys.readouterr()
-    lines = cap.err.splitlines()
-    assert "Traceback" not in cap.err and polls == [1.0, 1.0]
-    assert lines[0].startswith(f"run {run_id} 的提交记录不完整或形态不对，不知道它允许运行到什么时候")
-    assert lines[1].startswith(f"本命令已把 run {run_id} 记为已结束：执行它的 gherkai 进程已退出；报告没有生成：")
-    assert not any(ln.startswith("报告:") for ln in lines)  # 报告没有生成：不给报告的位置
-    assert cap.out.splitlines()[0] == f"run {run_id}: aborted"
-    state = LocalRunStore(reports).load_run_state(run_id)
-    assert (state.status, state.message) == (Status.ABORTED, "执行这个 run 的 gherkai 进程已退出（已记为已结束）")
+    got = cli_exit(["status", run_id, "--wait", "--report-dir", str(reports)])
+    state = json_doc((reports / run_id / "run_state.json").read_bytes().decode("utf-8"), end="")
+    assert (_as_shown("status", got), polls, state) == (
+        _aborted_shown(tmp_path, run_id, "提交记录不完整或形态不对"), [1.0, 1.0], _aborted_state(tmp_path, run_id))
     assert (reports / run_id / "index.html").read_bytes() == report  # 运行定义读不出：处置没有生成新的报告
 
 
-@pytest.mark.parametrize("damage, told, shown", [("not-json", "提交记录不完整或形态不对", 2), ("deleted", "提交记录不存在", 1)])
-def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_path, monkeypatch, capsys, lock_holder,
-                                                                          damage, told, shown):
+@pytest.mark.parametrize("damage, told", [("not-json", "提交记录不完整或形态不对"), ("deleted", "提交记录不存在")])
+def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_path, monkeypatch, lock_holder, damage, told):
     """提交记录不是合法 JSON，或已被删去：不是别的版本写出，期限读不出、只凭锁；等待中说明一次，执行它的进程退出即处置。之后显示时
-    沿用不带 --wait 的 status 的规则：提交记录不完整的以 2 结束，不存在的照常显示、按终态（aborted）以 1 结束。不出现读写记录失败的那一句、
-    不打回溯，报告没有生成。"""
+    沿用不带 --wait 的 status 的规则：提交记录不完整的以 2 结束、标准输出为空、标准错误末尾是本命令不能显示它的那一句，不存在的照常显示、
+    按终态（aborted）以 1 结束。不出现读写记录失败的那一句、不打回溯，报告没有生成；运行态整份是处置之后的那一份。墙钟、随机串与本机的
+    发行版本固定（`_fixed_clock_and_tokens`）。"""
+    _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
-    capsys.readouterr()
     _as_detached_run_in_progress(reports, run_id)
     path = reports / run_id / "run_meta.json"
     if damage == "not-json":
@@ -634,12 +676,13 @@ def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_pa
     else:
         path.unlink()
     _release_on_the_second_poll(monkeypatch, lock_holder)
-    assert m.main(["status", run_id, "--wait", "--report-dir", str(reports)]) == shown
-    err = capsys.readouterr().err
-    assert "Traceback" not in err and "读写" not in err
-    assert err.splitlines()[0].startswith(f"run {run_id} 的{told}，不知道它允许运行到什么时候")
-    assert "报告没有生成" in err.splitlines()[1]
-    assert LocalRunStore(reports).load_run_state(run_id).status is Status.ABORTED
+    got = cli_exit(["status", run_id, "--wait", "--report-dir", str(reports)])
+    state = json_doc((reports / run_id / "run_state.json").read_bytes().decode("utf-8"), end="")
+    if damage == "deleted":
+        assert (_as_shown("status", got), state) == (_aborted_shown(tmp_path, run_id, told), _aborted_state(tmp_path, run_id))
+    else:
+        assert (got, state) == (Exit(2, "", f"{_settled_wait(run_id, told)}run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n"),
+                                _aborted_state(tmp_path, run_id))
 
 @pytest.mark.parametrize("argv_head", [["status"], ["status", "--wait"], ["explain"]], ids=["status", "status-wait", "explain"])
 def test_header_stage_contract_violation_exits_2_and_leaves_the_run_untouched(tmp_path, monkeypatch, argv_head):
@@ -647,11 +690,11 @@ def test_header_stage_contract_violation_exits_2_and_leaves_the_run_untouched(tm
     那一句，不是裸异常；说明不带读端的异常文字，也不说用写出它的版本查看；运行态不被改动、不写 run 级消息（本机读端有退出码可交）。"""
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _rewrite_schema(reports, run_id, True)
-    before = (reports / run_id / "run_state.json").read_text(encoding="utf-8")
+    before = (reports / run_id / "run_state.json").read_bytes()
     cmd, *rest = argv_head
     assert cli_exit([cmd, run_id, *rest, "--report-dir", str(reports)]) == Exit(
         2, "", f"run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n")
-    assert (reports / run_id / "run_state.json").read_text(encoding="utf-8") == before
+    assert (reports / run_id / "run_state.json").read_bytes() == before
 
 
 @pytest.mark.parametrize("view", ["status", "status-json"])

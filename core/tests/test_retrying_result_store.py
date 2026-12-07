@@ -1,14 +1,19 @@
 """本机推进器的判定存储：保存失败时退避重试（`RetryingResultStore`，ADR 0030 决定三「保存明细失败」条）。
 
 - 失败一次之后成功：等 1 秒，两次尝试用同一个标识，明细存下。
-- 一直失败：共四次尝试，依次等 1、2、4 秒，抛出最后那个 OSError；每次失败留一句警告。
+- 一直失败：共四次尝试，依次等 1、2、4 秒，抛出最后那个 OSError；每次重试之前留一句警告。
 - 只对 OSError 重试，别的异常原样抛出、不等待。
 - 读与探活原样转交。
 等待经注入的 sleep 记下、不真等；被包住的判定存储是记录调用的替身，另有一条套在真实的本机文件存储上。
+警告经 `call_exit` 从标准错误取，取之前按带级别与 logger 名的格式配置根 logger（`_logging_with_level_and_name`）：警告经 logging、
+级别是 WARNING，经别的途径写到终端的没有这个前缀。
 """
 from __future__ import annotations
 
 import logging
+import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +22,23 @@ from gherkai_core.adapters.result_store.retrying import SAVE_RETRY_DELAYS_S, Ret
 from gherkai_core.model import JobResult, Status
 from tests.test_stores import _job_def
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import CallExit, Raised, call_exit  # noqa: E402
+
 _ID = "00000000000000a1"
+_WARNING = "WARNING:gherkai_core.adapters.result_store.retrying:"  # 这个模块的 logger 记下的一条 WARNING 在 `_LOG_FORMAT` 下的前缀
+_LOG_FORMAT = "%(levelname)s:%(name)s:%(message)s"
+
+
+def _logging_with_level_and_name(fn: Callable[..., object]) -> Callable[..., object]:
+    """调用 fn 之前按 `_LOG_FORMAT` 配置根 logger：经 logging 写到标准错误的每一行带级别与 logger 名。"""
+
+    def call(*args, **kwargs):
+        logging.basicConfig(format=_LOG_FORMAT)
+        return fn(*args, **kwargs)
+
+    return call
 
 
 def _jr(scope_id: str = "a") -> JobResult:
@@ -52,34 +73,33 @@ def test_the_default_delays_are_one_two_and_four_seconds():
     assert SAVE_RETRY_DELAYS_S == (1.0, 2.0, 4.0)
 
 
-def test_one_failure_then_success_waits_one_second_and_keeps_the_id(caplog):
+def test_one_failure_then_success_waits_one_second_and_keeps_the_id():
     """第一次保存失败、第二次成功：等 1 秒，两次尝试的标识都是调用方给出的那一个，明细存下；留一句警告。"""
     inner = _FlakyStore([OSError(28, "No space left on device")])
     slept: list[float] = []
     store = RetryingResultStore(inner, sleep=slept.append)
-    with caplog.at_level(logging.WARNING, logger="gherkai_core.adapters.result_store.retrying"):
-        store.save_job_result("run-1", _ID, _jr())
+    got = call_exit(_logging_with_level_and_name(store.save_job_result), "run-1", _ID, _jr())
+    assert got == CallExit(None, "", _WARNING + "job a 的判定明细没有存下（[Errno 28] No space left on device），1 秒后重试\n")
     assert slept == [1.0]
     assert inner.saves == [("run-1", _ID, "a"), ("run-1", _ID, "a")]
     assert inner.saved == {("run-1", _ID): _jr()}
-    assert len(caplog.records) == 1 and "1 秒后重试" in caplog.records[0].getMessage()
 
 
-def test_persistent_failure_tries_four_times_and_raises_the_last_error(caplog):
+def test_persistent_failure_tries_four_times_and_raises_the_last_error():
     """一直失败：首次加三次重试共四次尝试，三次重试之前依次等 1、2、4 秒，抛出的是第四次的 OSError；前三次失败各留一句警告，
     之后不再等待。"""
     errors = [OSError(28, f"第 {n} 次") for n in range(1, 5)]
     inner = _FlakyStore(errors)
     slept: list[float] = []
     store = RetryingResultStore(inner, sleep=slept.append)
-    with caplog.at_level(logging.WARNING, logger="gherkai_core.adapters.result_store.retrying"):
-        with pytest.raises(OSError) as raised:
-            store.save_job_result("run-1", _ID, _jr())
-    assert raised.value is errors[3]
+    got = call_exit(_logging_with_level_and_name(store.save_job_result), "run-1", _ID, _jr())
+    assert (got, got.value.error is errors[3]) == (CallExit(Raised(OSError, "[Errno 28] 第 4 次"), "", (
+        _WARNING + "job a 的判定明细没有存下（[Errno 28] 第 1 次），1 秒后重试\n"
+        + _WARNING + "job a 的判定明细没有存下（[Errno 28] 第 2 次），2 秒后重试\n"
+        + _WARNING + "job a 的判定明细没有存下（[Errno 28] 第 3 次），4 秒后重试\n")), True)
     assert slept == [1.0, 2.0, 4.0]
-    assert [rid for _run, rid, _sid in inner.saves] == [_ID] * 4
+    assert inner.saves == [("run-1", _ID, "a")] * 4
     assert inner.saved == {}
-    assert len(caplog.records) == 3
 
 
 @pytest.mark.parametrize("error", [ValueError("形态不对"), TypeError("参数不对"), KeyboardInterrupt()],
@@ -89,9 +109,9 @@ def test_errors_other_than_oserror_are_not_retried(error):
     inner = _FlakyStore([error])
     slept: list[float] = []
     store = RetryingResultStore(inner, sleep=slept.append)
-    with pytest.raises(type(error)):
+    with pytest.raises(type(error)) as raised:  # KeyboardInterrupt 不是 Exception，所以不经 outcome；原样抛出的即是给出的那一个
         store.save_job_result("run-1", _ID, _jr())
-    assert slept == [] and len(inner.saves) == 1
+    assert (raised.value is error, slept, inner.saves) == (True, [], [("run-1", _ID, "a")])
 
 
 def test_reads_and_preflight_are_passed_through():

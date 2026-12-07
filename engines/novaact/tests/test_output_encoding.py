@@ -13,8 +13,10 @@
 另有 default 一格（都没有）：它与 latin1、c_locale 比的是同一份期望，即本机的输出编码本来就是 UTF-8、内容里没有代理项时，写出的字节与
 把编码设成别的编码时相同。
 
-每格比对退出码、整个标准输出与整个标准错误，事件写到管道的另比对管道里的全部字节，都按字节读、不解码。期望里的 JSON 片段由手写的字面量经
-`json.dumps` 写出（与 worker 同一种序列化），带代理项的按 JSON 文本手写：`\\ud800` 是六个字符的转义。
+每格比对退出码、整个标准输出与整个标准错误，事件写到管道的另比对管道里的全部字节：不用事件管道、标准流也都开着的几格经共用的
+`process_exit` 取出口，两条流按 UTF-8 严格解码之后与期望的文字相比；用事件管道或关着一个标准流的几格由本文件的 `_worker` 起子进程（共用的
+入口不把管道的描述符交给子进程，也不在启动之前关掉一个标准流），按字节与期望的文字按 UTF-8 编码之后的字节相比。期望里的 JSON 片段由手写
+的字面量经 `json.dumps` 写出（与 worker 同一种序列化），带代理项的按 JSON 文本手写：`\\ud800` 是六个字符的转义。
 
 建会话之前的拒绝事件不回显带代理项的 scope.id：自检要求它能按 UTF-8 编码，不能时记 unknown；回显 job 行内容的是目标不受支持那一句
 （`target.device` 带代理项）。发出事件之前说明要经截断那一步，那里代理项按 U+FFFD 编码、不截断时同样如此（ADR 0024「字段语义」节「单条
@@ -40,7 +42,7 @@ import pytest
 from gherkai_worker_novaact.lib.event_sink import EventSink
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import worker_env  # noqa: E402
+from _exits import WorkerExit, json_doc, process_exit, typed, worker_env  # noqa: E402
 
 # 两种入口：同一个解释器执行包里的 __main__ 模块；它旁边的 console script（装包时写进解释器所在的 bin 目录，导入的是 PYTHONPATH 上的包）
 _LAUNCHERS = {"module": [sys.executable, "-m", "gherkai_worker_novaact"],
@@ -164,8 +166,9 @@ rs.NovaAct = _NovaAct
 
 def _worker(launcher: str, *args: str, stdin: bytes | None, env: dict, pass_fds: tuple[int, ...] = (),
             closed: int | None = None) -> tuple[int, bytes | None, bytes | None]:
-    """以真实子进程执行 worker，取回 (退出码, 整个标准输出的字节, 整个标准错误的字节)；stdin 为 None 时接 /dev/null。closed 为 1 或 2 时，
-    子进程启动 worker 之前先关掉这个描述符，那个流不捕获，返回的那一项是 None。"""
+    """以真实子进程执行 worker，取回 (退出码, 整个标准输出的字节, 整个标准错误的字节)；stdin 为 None 时接 /dev/null。pass_fds 交给子进程
+    （事件管道的写端）；closed 为 1 或 2 时，子进程启动 worker 之前先关掉这个描述符，那个流不捕获，返回的那一项是 None。共用的
+    `process_exit` 做不到这两样，所以用事件管道或关着一个标准流的几格经这里。"""
     capture = {name: subprocess.PIPE for fd, name in ((1, "stdout"), (2, "stderr")) if fd != closed}
     proc = subprocess.run([*_LAUNCHERS[launcher], *args], input=stdin, stdin=subprocess.DEVNULL if stdin is None else None, env=env,
                           pass_fds=pass_fds, preexec_fn=(lambda: os.close(closed)) if closed else None, timeout=120, **capture)
@@ -211,9 +214,9 @@ def _env(name: str, tmp_path: Path, **extra: str) -> tuple[dict, str]:
     return env, f"worker: 已加载使用方 steps 1 个文件（{steps}）\n" if steps else ""
 
 
-def _caps_line(*entries: str) -> bytes:
+def _caps_line(*entries: str) -> str:
     return ('{"schema_version": 2, "engine": "novaact", "min_grace_s": 150, "targets": [{"device": "desktop", "ui_kinds": ["web"]}], '
-            '"deterministic_steps": [' + ", ".join(entries) + '], "model_id": "nova-act-v1.0", "session_warmup": true}\n').encode("utf-8")
+            '"deterministic_steps": [' + ", ".join(entries) + '], "model_id": "nova-act-v1.0", "session_warmup": true}\n')
 
 
 _EACH_ENTRY_AND_INPUT = [pytest.param(launcher, name, id=f"{launcher}-{name}") for launcher in _LAUNCHERS for name in _INPUTS]
@@ -225,7 +228,7 @@ def test_capabilities_are_one_utf8_line_whatever_the_output_encoding(launcher, n
     代理项的模式，每个代理项写成一个转义，标准错误恰是加载 steps 目录的那一行。没有 steps 目录的三种输入的期望是同一份字节。"""
     env, loaded = _env(name, tmp_path)
     entries = (_BUILTIN_ENTRY, _SURROGATE_ENTRY) if loaded else (_BUILTIN_ENTRY,)
-    assert _worker(launcher, "--capabilities", stdin=None, env=env) == (0, _caps_line(*entries), loaded.encode("utf-8"))
+    assert process_exit([*_LAUNCHERS[launcher], "--capabilities"], env=env) == WorkerExit(0, _caps_line(*entries), loaded)
 
 
 @pytest.mark.parametrize(("launcher", "name"), _EACH_ENTRY_AND_INPUT)
@@ -234,8 +237,8 @@ def test_match_answer_is_one_utf8_line_whatever_the_output_encoding(launcher, na
     命中内建导航（说明是中文），第三条没有命中。标准错误与 `--capabilities` 相同。没有 steps 目录的三种输入的期望是同一份字节。"""
     env, loaded = _env(name, tmp_path)
     first = _SURROGATE_HIT if loaded else "null"
-    answer = f"[{first}, {_BUILTIN_HIT}, null]\n".encode("utf-8")
-    assert _worker(launcher, "--match-steps", stdin=_MATCH_QUERY, env=env) == (0, answer, loaded.encode("utf-8"))
+    answer = f"[{first}, {_BUILTIN_HIT}, null]\n"
+    assert process_exit([*_LAUNCHERS[launcher], "--match-steps"], stdin=_MATCH_QUERY, env=env) == WorkerExit(0, answer, loaded)
 
 
 @pytest.mark.parametrize(("launcher", "name"), _EACH_ENTRY_AND_INPUT)
@@ -243,8 +246,8 @@ def test_job_refused_before_the_session_is_written_in_utf8_whatever_the_output_e
     """job 模式（不设 EVENTS_FD，事件写到标准输出）：协议版本不同的 job 在建会话之前被拒绝，以 0 退出；标准输出恰是一条中文说明的
     scope_done，标准错误是加载 steps 目录的那一行（有 steps 目录时）接拒绝的诊断。没有 steps 目录的三种输入的期望是同一份字节。"""
     env, loaded = _env(name, tmp_path)
-    assert _worker(launcher, stdin=_JOB_OTHER_VERSION, env=env) == (
-        0, _OTHER_VERSION_EVENT.encode("utf-8"), f"{loaded}worker: precheck failed — {_OTHER_VERSION}\n".encode("utf-8"))
+    assert process_exit(_LAUNCHERS[launcher], stdin=_JOB_OTHER_VERSION, env=env) == WorkerExit(
+        0, _OTHER_VERSION_EVENT, f"{loaded}worker: precheck failed — {_OTHER_VERSION}\n")
 
 
 @pytest.mark.parametrize(("launcher", "name"), _EACH_ENTRY_AND_INPUT)
@@ -295,7 +298,7 @@ _CLOSED = {
     "stdout-closed-job-to-events-descriptor": (
         1, (), _JOB_OTHER_VERSION,
         ((0, None, f"worker: precheck failed — {_OTHER_VERSION}\n".encode("utf-8")), _OTHER_VERSION_EVENT.encode("utf-8"))),
-    "stderr-closed-capabilities": (2, ("--capabilities",), None, ((0, _caps_line(_BUILTIN_ENTRY), None), b"")),
+    "stderr-closed-capabilities": (2, ("--capabilities",), None, ((0, _caps_line(_BUILTIN_ENTRY).encode("utf-8"), None), b"")),
     "stderr-closed-match-steps": (
         2, ("--match-steps",), _MATCH_QUERY, ((0, f"[null, {_BUILTIN_HIT}, null]\n".encode("utf-8"), None), b"")),
 }
@@ -370,7 +373,7 @@ def test_events_table_body_is_the_line_written_to_the_events_descriptor(monkeypa
 
 
 # 云端事件通道那一格的子进程里另加的一段 sitecustomize（接在 _STAND_INS 之后）：启用 moto、建云端事件表，把 event_sink 读的钟停在
-# _FIXED_NOW；进程退出时把表里的全部条目按 seq 排好写进 EVENTS_TABLE_DUMP 指的文件（UTF-8 的 JSON），用例读回它
+# _FIXED_NOW；进程退出时把表里的全部条目按 seq 排好写进 EVENTS_TABLE_DUMP 指的文件（UTF-8 的 JSON，末尾没有换行），用例读回它
 _CLOUD_EVENTS_TABLE = r'''
 import atexit, json, os, types
 
@@ -411,7 +414,7 @@ def test_events_of_a_session_written_to_the_events_table_are_the_lines_of_the_ev
                      EVENTS_TABLE_DUMP=str(dump), AWS_REGION="us-east-1", AWS_ACCESS_KEY_ID="testing",
                      AWS_SECRET_ACCESS_KEY="testing", GHERKAI_NO_ARTIFACTS="1",
                      PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p))
-    got = _worker(launcher, stdin=_JOB_RUN, env=env)
+    got = process_exit(_LAUNCHERS[launcher], stdin=_JOB_RUN, env=env)
     sid = "sess-\\ud800-\\udc80\\udc81"
     bodies = [
         f'{{"type": "session_opened", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "origin": "created"}}',
@@ -425,8 +428,8 @@ def test_events_of_a_session_written_to_the_events_table_are_the_lines_of_the_ev
     ]
     stderr = (f"worker: AgentCore browser session started: {sid}\n"
               f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
-    assert (got, json.loads(dump.read_bytes().decode("utf-8"))) == (
-        (0, b"", stderr.encode("utf-8")),
+    assert (got, json_doc(dump.read_bytes().decode("utf-8"), end="")) == (
+        WorkerExit(0, "", stderr),
         [{"pk": {"S": f"{_RUN_ID}#网页"}, "seq": {"N": str(n)}, "body": {"S": body}, "expires_at": {"N": _EXPIRES_AT}}
          for n, body in enumerate(bodies, start=1)])
 
@@ -489,11 +492,12 @@ _TIME_WORKED_COSTS = {
 def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(time_worked, tmp_path, events_pipe):
     """SDK 替身的元数据给出 `inf`、`nan`、负数或超过 2 的 53 次方的 time_worked_s（core 读事件时不收的取值）：AI 动作、AI 断言与失败的 act 三处 step_done 都按没有取到处理、不带 cost，
     事件行里没有 `Infinity`、`NaN`；给出有限的 2.5 时三处都照常带 `cost.time_worked_s` 2.5（被排除的 cost 在同一入口出现的那一格）。
-    进程以 0 退出、标准输出为空；事件流的整份字节与字面量相等，每一行交给 core 的事件读法都读得成，三条 step_done 读出的 cost 在不收的几种
-    下都是 None、在 2.5 下都是 time_worked_s 为 2.5 的成本。Midscene 一侧同样输入的事件行（run-scope.test.mts「SDK 的累计 token 快照是」
-    那组，同一份 job 行）同样不带 cost。"""
+    进程以 0 退出、标准输出为空；事件流的整份字节与字面量相等，每一行交给 core 的事件读法都读得成、读出的各个事件整份与写出的相等，三条
+    step_done 读出的 cost 在不收的几种下都是 None、在 2.5 下都是 time_worked_s 为 2.5 的成本。Midscene 一侧同样输入的事件行
+    （run-scope.test.mts「SDK 的累计 token 快照是」那组，同一份 job 行）同样不带 cost。"""
     from gherkai_core import wire
-    from gherkai_core.model import Cost
+    from gherkai_core.model import (Cost, ScenarioDone, ScenarioStarted, ScopeDone, ScopeStarted, SessionClosed, SessionOpened, Status,
+                                    StepDone, StepStarted, Votes)
 
     hook = tmp_path / "hook"
     hook.mkdir()
@@ -503,7 +507,7 @@ def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(
                      GHERKAI_NO_ARTIFACTS="1", PYTHONPATH=os.pathsep.join(p for p in (str(hook), os.environ.get("PYTHONPATH")) if p))
     got = _worker("module", stdin=_JOB_COSTED, env=env, pass_fds=(events_pipe.fd,))
     cost, read_time_worked = _TIME_WORKED_COSTS[time_worked]
-    read_cost = None if read_time_worked is None else Cost(time_worked_s=read_time_worked)
+    read_cost = None if read_time_worked is None else Cost(tokens=None, time_worked_s=read_time_worked)
     sid = "sess-1"
     lines = [
         f'{{"type": "session_opened", "scopeId": "网页", "sessionId": "{sid}", "name": "{sid}", "origin": "created"}}',
@@ -528,8 +532,29 @@ def test_time_worked_from_the_sdk_enters_the_cost_only_when_the_reader_takes_it(
               f"worker: AgentCore session {sid} uses Nova Act session nova-sess (trajectory directory name)\n")
     assert (got, written) == ((0, b"", stderr.encode("utf-8")), "".join(f"{line}\n" for line in lines).encode("utf-8"))
     read = [wire.event_from_line(wire.decode_event_line(raw)) for raw in written.split(b"\n")[:-1]]
-    assert [(e.type, getattr(e, "cost", None)) for e in read] == [
-        ("session_opened", None), ("scope_started", None), ("scenario_started", None), ("step_started", None),
-        ("step_done", read_cost), ("step_started", None), ("step_done", read_cost), ("scenario_done", None),
-        ("scenario_started", None), ("step_started", None), ("step_done", read_cost), ("scenario_done", None),
-        ("session_closed", None), ("scope_done", None)]
+
+    def started(scenario_id: str, index: int) -> StepStarted:
+        return StepStarted(scenario_id=scenario_id, step_index=index, type="step_started")
+
+    def done(scenario_id: str, status: Status) -> ScenarioDone:
+        return ScenarioDone(scenario_id=scenario_id, status=status, report_refs=(), type="scenario_done")
+
+    assert typed(read) == [
+        SessionOpened(scope_id="网页", name=sid, origin="created", session_id=sid, device=None, type="session_opened"),
+        ScopeStarted(scope_id="网页", session_id=sid, type="scope_started"),
+        ScenarioStarted(scenario_id="f.feature:3", type="scenario_started"),
+        started("f.feature:3", 0),
+        StepDone(scenario_id="f.feature:3", step_index=0, status=Status.PASSED, votes=None, cost=read_cost, error_type=None, message=None,
+                 report_refs=(), type="step_done"),
+        started("f.feature:3", 1),
+        StepDone(scenario_id="f.feature:3", step_index=1, status=Status.PASSED, votes=Votes(yes=1, total=1), cost=read_cost,
+                 error_type=None, message=None, report_refs=(), type="step_done"),
+        done("f.feature:3", Status.PASSED),
+        ScenarioStarted(scenario_id="f.feature:7", type="scenario_started"),
+        started("f.feature:7", 0),
+        StepDone(scenario_id="f.feature:7", step_index=0, status=Status.ERROR, votes=None, cost=read_cost, error_type="engine_error",
+                 message="_ActFailed: 替身的 act 失败", report_refs=(), type="step_done"),
+        done("f.feature:7", Status.ERROR),
+        SessionClosed(scope_id="网页", name=sid, release="confirmed", session_id=sid, observed_s=None, provider_minutes=None,
+                      type="session_closed"),
+        ScopeDone(scope_id="网页", session_id=sid, report_refs=(), status=None, error_type=None, message=None, type="scope_done")]

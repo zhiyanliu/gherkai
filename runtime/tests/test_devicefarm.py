@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import ast
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,6 +23,9 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
 
 from gherkai_runtime import devicefarm, names
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 PREFIX = "gherkai-"
 NAME = "gherkai-devices"
@@ -32,6 +36,8 @@ FOUND_2 = f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:project:found-2222"
 OTHER = f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:project:other-9999"
 CREATED = f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:project:created-3333"
 T0 = datetime(2026, 10, 29, 8, 0, tzinfo=timezone.utc)
+# devicefarm 的服务模型里登记过的错误码：botocore 抛出客户端按错误码生成的 ClientError 子类，没登记的抛 ClientError 本身
+MODELED_CODES = {"LimitExceededException", "ServiceAccountException", "ArgumentException"}
 
 
 @pytest.fixture(autouse=True)
@@ -106,12 +112,18 @@ def _enter(stubber: Stubber, entry: str) -> str | None:
     return None
 
 
-def _assert_warning(warnings: list[str], entry: str) -> None:
+STALE_WARNING = (f"部署记录的 Device Farm 项目 {STORED} 已不存在（可能已被手动删除），改为按名称 gherkai-devices 查找，"
+                 "找不到就尝试新建；旧项目的会话记录与录像已随项目删除，指向旧会话的控制台链接不再可用。")
+
+
+def _expected_warnings(entry: str) -> list[str]:
     """SSM 值已失效时恰发出一句警告（点名旧 ARN 与要找的名称）；没有 SSM 值时一句都不发。"""
-    if entry == "stored-arn-not-found":
-        assert len(warnings) == 1 and STORED in warnings[0] and NAME in warnings[0]
-    else:
-        assert warnings == []
+    return [STALE_WARNING] if entry == "stored-arn-not-found" else []
+
+
+def _client_error_type(stubber: Stubber, code: str) -> type:
+    """Stubber 排下的错误码 code 抛出的异常类：服务模型登记过的是客户端上按错误码生成的子类，否则是 ClientError。"""
+    return getattr(stubber.client.exceptions, code) if code in MODELED_CODES else ClientError
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -122,8 +134,7 @@ def test_single_name_match_across_pages_is_reused(df, entry):
                                                                     _project(FOUND, NAME)]])
     warnings: list[str] = []
     res = devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=stored, warn=warnings.append)
-    assert (res.arn, res.source) == (FOUND, "found")
-    _assert_warning(warnings, entry)
+    assert (res, warnings) == (devicefarm.ProjectResolution(arn=FOUND, source="found"), _expected_warnings(entry))
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -134,8 +145,7 @@ def test_no_name_match_across_pages_creates_project_with_prefixed_name(df, entry
     stubber.add_response("create_project", {"project": _project(CREATED, NAME)}, {"name": NAME})
     warnings: list[str] = []
     res = devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=stored, warn=warnings.append)
-    assert (res.arn, res.source) == (CREATED, "created")
-    _assert_warning(warnings, entry)
+    assert (res, warnings) == (devicefarm.ProjectResolution(arn=CREATED, source="created"), _expected_warnings(entry))
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -144,12 +154,14 @@ def test_several_name_matches_across_pages_raise_ambiguous_without_creating(df, 
     stored = _enter(stubber, entry)
     _stub_list_pages(stubber, [[_project(FOUND, NAME)], [_project(OTHER, "someone-else"), _project(FOUND_2, NAME)]])
     warnings: list[str] = []
-    with pytest.raises(devicefarm.AmbiguousProject) as ei:
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=stored, warn=warnings.append)
-    _assert_warning(warnings, entry)   # 「记录的项目已不存在」这一事实在同名歧义之前就已发出
-    assert ei.value.name == NAME
-    assert ei.value.arns == [FOUND, FOUND_2]
-    assert FOUND in str(ei.value) and FOUND_2 in str(ei.value)   # 消息即给使用方看的整句：点名每个同名项目
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=stored, warn=warnings.append)
+    # 消息即给使用方看的整句：点名每个同名项目；「记录的项目已不存在」这一事实在同名歧义之前就已发出
+    assert (got, got.error.name, got.error.arns, warnings) == (
+        Raised(devicefarm.AmbiguousProject,
+               f"Device Farm（us-west-2）里有 2 个名为 gherkai-devices 的项目，无法确定该用哪一个：{FOUND}、{FOUND_2}。"
+               "请只保留一个同名项目后重试；删除项目会一并删除其中的会话记录与录像，命令为 "
+               "aws devicefarm delete-project --region us-west-2 --arn <项目 ARN>"),
+        NAME, [FOUND, FOUND_2], _expected_warnings(entry))
 
 
 def test_project_name_follows_prefix(df):
@@ -157,8 +169,8 @@ def test_project_name_follows_prefix(df):
     _stub_list_pages(stubber, [[_project(OTHER, NAME)]])
     stubber.add_response("create_project", {"project": _project(CREATED, "prod-devices")}, {"name": "prod-devices"})
     res = devicefarm.resolve_or_create_project("prod-", profile=None, stored_arn=None)
-    assert res.arn == CREATED
-    assert devicefarm.project_name("prod-") == names.default_name("prod-", names.BASE_DEVICE_FARM_PROJECT)
+    assert res == devicefarm.ProjectResolution(arn=CREATED, source="created")
+    assert devicefarm.project_name("prod-") == "prod-devices"
 
 
 def test_not_found_warning_is_emitted_before_listing_fails(df):
@@ -168,9 +180,9 @@ def test_not_found_warning_is_emitted_before_listing_fails(df):
     stubber.add_client_error("list_projects", service_error_code="ThrottlingException", http_status_code=400,
                              expected_params={})
     warnings: list[str] = []
-    with pytest.raises(ClientError):
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=STORED, warn=warnings.append)
-    assert len(warnings) == 1 and STORED in warnings[0]
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=STORED, warn=warnings.append)
+    assert (got, warnings) == (
+        Raised(ClientError, "An error occurred (ThrottlingException) when calling the ListProjects operation: "), [STALE_WARNING])
 
 
 # ---- 项目：无权限单独分类；其他错误原样抛出、不猜测 ----
@@ -187,12 +199,13 @@ def test_access_denied_on_any_project_call_is_classified(df, stage, code):
     params = {"get_project": {"arn": STORED}, "list_projects": {}, "create_project": {"name": NAME}}[stage]
     stubber.add_client_error(stage, service_error_code=code, service_message="not authorized", http_status_code=403,
                              expected_params=params)
-    with pytest.raises(devicefarm.DeviceFarmAccessDenied) as ei:
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=stored)
-    assert ei.value.code == code
-    assert ei.value.operation == {"get_project": "GetProject", "list_projects": "ListProjects", "create_project": "CreateProject"}[stage]
-    assert isinstance(ei.value.__cause__, ClientError)
-    assert ei.value.stored_project_missing is False  # 记录核对被拒、或根本没有记录：不是「记录已失效」
+    operation = {"get_project": "GetProject", "list_projects": "ListProjects", "create_project": "CreateProject"}[stage]
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=stored)
+    # 记录核对被拒、或根本没有记录：不是「记录已失效」，stored_project_missing 为假
+    assert (got, got.error.code, got.error.operation, got.error.stored_project_missing, Raised.of(got.error.__cause__)) == (
+        Raised(devicefarm.DeviceFarmAccessDenied, f"当前凭证没有 Device Farm 的 devicefarm:{operation} 权限（{code}）"),
+        code, operation, False,
+        Raised(ClientError, f"An error occurred ({code}) when calling the {operation} operation: not authorized"))
 
 
 @pytest.mark.parametrize("code", DENIED_CODES)
@@ -207,10 +220,11 @@ def test_access_denied_after_the_stored_project_vanished_is_flagged(df, stage, c
     params = {"list_projects": {}, "create_project": {"name": NAME}}[stage]
     stubber.add_client_error(stage, service_error_code=code, service_message="not authorized", http_status_code=403,
                              expected_params=params)
-    with pytest.raises(devicefarm.DeviceFarmAccessDenied) as ei:
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=STORED)
-    assert ei.value.stored_project_missing is True
-    assert ei.value.operation == {"list_projects": "ListProjects", "create_project": "CreateProject"}[stage]
+    operation = {"list_projects": "ListProjects", "create_project": "CreateProject"}[stage]
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=STORED)
+    assert (got, got.error.code, got.error.operation, got.error.stored_project_missing) == (
+        Raised(devicefarm.DeviceFarmAccessDenied, f"当前凭证没有 Device Farm 的 devicefarm:{operation} 权限（{code}）"),
+        code, operation, True)
 
 
 @pytest.mark.parametrize("code", ["ThrottlingException", "LimitExceededException", "ServiceAccountException",
@@ -220,10 +234,9 @@ def test_other_errors_on_get_project_propagate_without_listing(df, code):
     stubber, _ = df
     stubber.add_client_error("get_project", service_error_code=code, http_status_code=400,
                              expected_params={"arn": STORED})
-    with pytest.raises(ClientError) as ei:
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=STORED)
-    assert not isinstance(ei.value, devicefarm.DeviceFarmAccessDenied)
-    assert ei.value.response["Error"]["Code"] == code
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=STORED)
+    assert (got, got.error.response["Error"]["Code"]) == (
+        Raised(_client_error_type(stubber, code), f"An error occurred ({code}) when calling the GetProject operation: "), code)
 
 
 @pytest.mark.parametrize("stage", ["list_projects", "create_project"])
@@ -233,9 +246,13 @@ def test_throttling_on_list_or_create_propagates(df, stage):
         _stub_list_pages(stubber, [[]])
     stubber.add_client_error(stage, service_error_code="ThrottlingException", http_status_code=400,
                              expected_params={"list_projects": {}, "create_project": {"name": NAME}}[stage])
-    with pytest.raises(ClientError) as ei:
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=None)
-    assert ei.value.response["Error"]["Code"] == "ThrottlingException"
+    operation = {"list_projects": "ListProjects", "create_project": "CreateProject"}[stage]
+    got = outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=None)
+    assert (got, got.error.response["Error"]["Code"]) == (
+        Raised(ClientError, f"An error occurred (ThrottlingException) when calling the {operation} operation: "), "ThrottlingException")
+
+
+UNREACHABLE = Raised(EndpointConnectionError, 'Could not connect to the endpoint URL: "https://devicefarm.us-west-2.amazonaws.com/"')
 
 
 class _UnreachableClient:
@@ -250,8 +267,7 @@ class _UnreachableClient:
 
 def test_network_error_propagates_without_listing(monkeypatch):
     monkeypatch.setattr(devicefarm, "_make_devicefarm_client", lambda *, profile: _UnreachableClient())
-    with pytest.raises(EndpointConnectionError):
-        devicefarm.resolve_or_create_project(PREFIX, profile=None, stored_arn=STORED)
+    assert outcome(devicefarm.resolve_or_create_project, PREFIX, profile=None, stored_arn=STORED) == UNREACHABLE
 
 
 # ---- diff 的只读核对：只调 GetProject，不列举、不建立 ----
@@ -274,10 +290,11 @@ def test_verify_project_access_denied_is_classified(df, code):
     stubber, _ = df
     stubber.add_client_error("get_project", service_error_code=code, service_message="not authorized", http_status_code=403,
                              expected_params={"arn": STORED})
-    with pytest.raises(devicefarm.DeviceFarmAccessDenied) as ei:
-        devicefarm.verify_project(STORED, profile=None)
-    assert (ei.value.operation, ei.value.code) == ("GetProject", code)
-    assert isinstance(ei.value.__cause__, ClientError)
+    got = outcome(devicefarm.verify_project, STORED, profile=None)
+    assert (got, got.error.operation, got.error.code, got.error.stored_project_missing, Raised.of(got.error.__cause__)) == (
+        Raised(devicefarm.DeviceFarmAccessDenied, f"当前凭证没有 Device Farm 的 devicefarm:GetProject 权限（{code}）"),
+        "GetProject", code, False,
+        Raised(ClientError, f"An error occurred ({code}) when calling the GetProject operation: not authorized"))
 
 
 @pytest.mark.parametrize("code", ["ThrottlingException", "LimitExceededException", "ServiceAccountException",
@@ -286,16 +303,14 @@ def test_verify_project_other_client_errors_propagate_unchanged(df, code):
     """非 NotFound、非无权限的错误原样抛出：既不当成「项目不存在」，也不当成无权限。"""
     stubber, _ = df
     stubber.add_client_error("get_project", service_error_code=code, http_status_code=400, expected_params={"arn": STORED})
-    with pytest.raises(ClientError) as ei:
-        devicefarm.verify_project(STORED, profile=None)
-    assert not isinstance(ei.value, devicefarm.DeviceFarmAccessDenied)
-    assert ei.value.response["Error"]["Code"] == code
+    got = outcome(devicefarm.verify_project, STORED, profile=None)
+    assert (got, got.error.response["Error"]["Code"]) == (
+        Raised(_client_error_type(stubber, code), f"An error occurred ({code}) when calling the GetProject operation: "), code)
 
 
 def test_verify_project_network_error_propagates(monkeypatch):
     monkeypatch.setattr(devicefarm, "_make_devicefarm_client", lambda *, profile: _UnreachableClient())
-    with pytest.raises(EndpointConnectionError):
-        devicefarm.verify_project(STORED, profile=None)
+    assert outcome(devicefarm.verify_project, STORED, profile=None) == UNREACHABLE
 
 
 # ---- 客户端区域恒为 Device Farm 的区域 ----
@@ -303,13 +318,17 @@ def test_verify_project_network_error_propagates(monkeypatch):
 def test_client_region_is_device_farm_region_regardless_of_backend_region(profile):
     """环境变量与 profile 都把后端区域给成 us-east-1，客户端仍落在 us-west-2。"""
     client = devicefarm._make_devicefarm_client(profile=profile)
-    assert client.meta.region_name == names.DEVICE_FARM_REGION == "us-west-2"
-    assert "us-west-2" in client.meta.endpoint_url and "us-east-1" not in client.meta.endpoint_url
+    assert (client.meta.region_name, client.meta.endpoint_url) == ("us-west-2", "https://devicefarm.us-west-2.amazonaws.com")
+    assert names.DEVICE_FARM_REGION == "us-west-2"
 
 
 # ---- doctor 列出未结束的会话 ----
+def _session_arn(arn_tail: str) -> str:
+    return f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:session:found-1111/{arn_tail}/00000"
+
+
 def _session(arn_tail: str, status: str, name: str | None = "gherkai:r1:ab12:1:login") -> dict:
-    s = {"arn": f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:session:found-1111/{arn_tail}/00000", "status": status, "created": T0}
+    s = {"arn": _session_arn(arn_tail), "status": status, "created": T0}
     if name is not None:
         s["name"] = name
     return s
@@ -324,12 +343,14 @@ def test_list_open_sessions_drops_completed_and_keeps_queued_states(df):
     stubber.add_response("list_remote_access_sessions", {"remoteAccessSessions": page2},
                          {"arn": FOUND, "nextToken": "token-1"})
     sessions = devicefarm.list_open_sessions(FOUND, profile="backend")
-    assert [(s.arn.split("/")[1], s.status) for s in sessions] == [
-        ("s1", "PENDING"), ("s3", "PENDING_CONCURRENCY"), ("s4", "RUNNING"), ("s6", "PENDING_DEVICE"), ("s7", "STOPPING")]
-    first = sessions[0]
-    assert first == devicefarm.OpenSession(arn=page1[0]["arn"], name="gherkai:r1:ab12:1:login", status="PENDING", created=T0)
-    assert sessions[3].name is None
-    assert profiles == ["backend"]
+    name = "gherkai:r1:ab12:1:login"
+    assert (sessions, profiles) == ([
+        devicefarm.OpenSession(arn=_session_arn("s1"), name=name, status="PENDING", created=T0),
+        devicefarm.OpenSession(arn=_session_arn("s3"), name=name, status="PENDING_CONCURRENCY", created=T0),
+        devicefarm.OpenSession(arn=_session_arn("s4"), name=name, status="RUNNING", created=T0),
+        devicefarm.OpenSession(arn=_session_arn("s6"), name=None, status="PENDING_DEVICE", created=T0),
+        devicefarm.OpenSession(arn=_session_arn("s7"), name=name, status="STOPPING", created=T0),
+    ], ["backend"])
 
 
 def test_list_open_sessions_empty_project(df):
@@ -343,19 +364,18 @@ def test_list_open_sessions_access_denied_is_classified(df, code):
     stubber, _ = df
     stubber.add_client_error("list_remote_access_sessions", service_error_code=code, http_status_code=403,
                              expected_params={"arn": FOUND})
-    with pytest.raises(devicefarm.DeviceFarmAccessDenied) as ei:
-        devicefarm.list_open_sessions(FOUND, profile=None)
-    assert ei.value.code == code
-    assert ei.value.operation == "ListRemoteAccessSessions"
+    got = outcome(devicefarm.list_open_sessions, FOUND, profile=None)
+    assert (got, got.error.code, got.error.operation) == (
+        Raised(devicefarm.DeviceFarmAccessDenied, f"当前凭证没有 Device Farm 的 devicefarm:ListRemoteAccessSessions 权限（{code}）"),
+        code, "ListRemoteAccessSessions")
 
 
 def test_list_open_sessions_other_errors_propagate(df):
     stubber, _ = df
     stubber.add_client_error("list_remote_access_sessions", service_error_code="ThrottlingException", http_status_code=400,
                              expected_params={"arn": FOUND})
-    with pytest.raises(ClientError) as ei:
-        devicefarm.list_open_sessions(FOUND, profile=None)
-    assert not isinstance(ei.value, devicefarm.DeviceFarmAccessDenied)
+    assert outcome(devicefarm.list_open_sessions, FOUND, profile=None) == Raised(
+        ClientError, "An error occurred (ThrottlingException) when calling the ListRemoteAccessSessions operation: ")
 
 
 def test_module_never_creates_or_stops_sessions():
@@ -410,9 +430,10 @@ def test_read_project_arn_other_errors_propagate(ssm, code):
     """读不到不等于没有：其他错误回落「待建立」会让 diff 把已部署的设备授权显示成删除，由调用方决定退出码（ADR 0051 决策 10）。"""
     client, stubber = ssm
     stubber.add_client_error("get_parameter", service_error_code=code, http_status_code=400, expected_params={"Name": PATH})
-    with pytest.raises(ClientError) as ei:
-        devicefarm.read_project_arn(client, PREFIX)
-    assert ei.value.response["Error"]["Code"] == code
+    got = outcome(devicefarm.read_project_arn, client, PREFIX)
+    # 两个错误码都登记在 ssm 的服务模型里：botocore 抛出客户端按错误码生成的 ClientError 子类
+    assert (got, got.error.response["Error"]["Code"]) == (
+        Raised(getattr(client.exceptions, code), f"An error occurred ({code}) when calling the GetParameter operation: "), code)
 
 
 @pytest.mark.parametrize("value", [STORED + "\n", f" {STORED} ", "   ", f"arn:aws:devicefarm:us-east-1:{ACCOUNT}:project:p"])
@@ -424,8 +445,10 @@ def test_project_parameter_value_is_read_as_is_and_checked_whole_before_use(ssm,
     client, stubber = ssm
     stubber.add_response("get_parameter", {"Parameter": {"Name": PATH, "Value": value}}, {"Name": PATH})
     assert devicefarm.read_project_arn(client, PREFIX) == value
-    with pytest.raises(compose.DeviceFarmProjectInvalid) as ei:
-        compose.check_device_farm_project(PREFIX, value)
-    assert isinstance(ei.value, ValueError) and ei.value.path == PATH
-    assert str(ei.value).startswith(f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {PATH}）：") and repr(value) in str(ei.value)
+    got = outcome(compose.check_device_farm_project, PREFIX, value)
+    assert (got, got.error.path, isinstance(got.error, ValueError)) == (
+        Raised(compose.DeviceFarmProjectInvalid,
+               f"后端记录的 Device Farm 项目 ARN 不合法（SSM 参数 {PATH}）：Device Farm 项目 ARN 形态不对："
+               f"须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 {value!r}"),
+        PATH, True)
     assert compose.check_device_farm_project(PREFIX, STORED) == STORED

@@ -11,7 +11,7 @@ import pytest
 from gherkai_worker_novaact import deterministic as d
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import WorkerExit, novaact_worker_exit, typed  # noqa: E402
+from _exits import Raised, WorkerExit, json_doc, novaact_worker_exit, outcome, typed  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -26,14 +26,13 @@ def _isolate():
 
 def test_register_and_match_with_named_groups():
     seen = []
-    d.deterministic(r'页面地址匹配 "(?P<pattern>.+)"', description="测试", example="Then 测试")(lambda ctx, pattern: seen.append(pattern))
+    fn = lambda ctx, pattern: seen.append(pattern)  # noqa: E731
+    d.deterministic(r'页面地址匹配 "(?P<pattern>.+)"', description="测试", example="Then 测试")(fn)
     hit = d.match('页面地址匹配 "/wiki/OpenAI"')
-    assert hit is not None
-    assert hit.groups == {"pattern": "/wiki/OpenAI"}
-    kind, handler = d.select_handler(hit, "desktop", "web")  # 装饰器写法等价于只有 playwright 句柄
-    assert kind == "playwright"
-    handler(object(), **hit.groups)
-    assert seen == ["/wiki/OpenAI"]
+    assert typed(hit) == typed(d.Hit(handles=d.Handles(playwright=fn, webdriver=()), groups={"pattern": "/wiki/OpenAI"}))
+    selected = d.select_handler(hit, "desktop", "web")
+    assert selected == ("playwright", fn)  # 装饰器写法等价于只有 playwright 句柄
+    assert (outcome(selected[1], object(), **hit.groups), seen) == (None, ["/wiki/OpenAI"])
 
 
 def test_miss_returns_none():
@@ -44,11 +43,10 @@ def test_miss_returns_none():
 def test_multiple_hits_raises_conflict():
     d.deterministic(r"地址(?P<a>.+)", description="测试", example="Then 测试")(lambda ctx, a: None)
     d.deterministic(r"(?P<b>地址.+)", description="测试", example="Then 测试")(lambda ctx, b: None)
-    with pytest.raises(d.DeterministicConflict) as ei:
-        d.match("地址匹配 x")
     # 冲突清单只经 message 传（派发侧只取 str(e) 落进 step_done.message）→ 撞上的两条模式串都得在 message 里，
     # 否则 QA 无法定位是哪两条撞了。要结构化清单走 match_batch 的 {"conflict": [...]}（ADR 0036），不挂异常字段。
-    assert r"地址(?P<a>.+)" in str(ei.value) and r"(?P<b>地址.+)" in str(ei.value)
+    assert outcome(d.match, "地址匹配 x") == Raised(
+        d.DeterministicConflict, "step '地址匹配 x' 命中多条确定性模式 ['地址(?P<a>.+)', '(?P<b>地址.+)']：一个 step 只能命中一条，请收紧模式")
 
 
 def test_handler_assertion_propagates():
@@ -57,18 +55,15 @@ def test_handler_assertion_propagates():
         raise AssertionError("故意失败")
 
     hit = d.match("必假")
-    assert hit is not None
+    assert typed(hit) == typed(d.Hit(handles=d.Handles(playwright=_h, webdriver=()), groups={}))
     _kind, handler = d.select_handler(hit, "desktop", "web")
-    with pytest.raises(AssertionError, match="故意失败"):
-        handler(object(), **hit.groups)
+    assert outcome(handler, object(), **hit.groups) == Raised(AssertionError, "故意失败")
 
 
 def test_no_named_groups_empty_dict():
-    d.deterministic(r"固定文本", description="测试", example="Then 测试")(lambda ctx: None)
-    hit = d.match("固定文本")
-    assert hit is not None
-    groups = hit.groups
-    assert groups == {}
+    fn = lambda ctx: None  # noqa: E731
+    d.deterministic(r"固定文本", description="测试", example="Then 测试")(fn)
+    assert typed(d.match("固定文本")) == typed(d.Hit(handles=d.Handles(playwright=fn, webdriver=()), groups={}))
 
 
 def test_missing_metadata_fails_loud():
@@ -76,9 +71,7 @@ def test_missing_metadata_fails_loud():
     与给空串抛的是同一种异常、同一句。"""
     said = "deterministic('x') 注册缺 description/example：两者必填——缺了这条 step 不会出现在能力清单里，feature 作者发现不了它"
     for kwargs in ({}, {"description": "", "example": "y"}):
-        with pytest.raises(ValueError) as e:
-            d.deterministic(r"x", **kwargs)
-        assert (type(e.value), str(e.value)) == (ValueError, said), kwargs
+        assert outcome(d.deterministic, r"x", **kwargs) == Raised(ValueError, said), kwargs
 
 
 def test_list_registry_reflects_registrations():
@@ -94,46 +87,57 @@ def test_keywords_declaration_normalized_and_validated():
     """条目可声明适用关键字（ADR 0050 决策 1）：封闭集合、非空、不重复，自述按规范顺序给出。"""
     d.deterministic(r"仅 Then", description="x", example="y", keywords=("Then",))(lambda ctx: None)
     d.deterministic(r"先 When 后 Given", description="x", example="y", keywords=["When", "Given"])(lambda ctx: None)
-    assert [e["keywords"] for e in d.list_registry()] == [["Then"], ["Given", "When"]]
-    with pytest.raises(ValueError, match="不能为空"):
-        d.deterministic(r"a", description="x", example="y", keywords=())
-    with pytest.raises(ValueError, match="未知取值"):
-        d.deterministic(r"b", description="x", example="y", keywords=("And",))
-    with pytest.raises(ValueError, match="重复"):
-        d.deterministic(r"c", description="x", example="y", keywords=("Then", "Then"))
+    desktop_web = [{"device": "desktop", "ui_kinds": ["web"]}]
+    assert d.list_registry() == [
+        {"pattern": "仅 Then", "description": "x", "example": "y", "keywords": ["Then"], "targets": desktop_web},
+        {"pattern": "先 When 后 Given", "description": "x", "example": "y", "keywords": ["Given", "When"], "targets": desktop_web}]
+    assert outcome(d.deterministic, r"a", description="x", example="y", keywords=()) == Raised(
+        ValueError, "deterministic('a') 的 keywords 不能为空：缺省（不传）即接受全部关键字")
+    assert outcome(d.deterministic, r"b", description="x", example="y", keywords=("And",)) == Raised(
+        ValueError, "deterministic('b') 的 keywords 含未知取值 ['And']：只能是 ['Given', 'When', 'Then']")
+    assert outcome(d.deterministic, r"c", description="x", example="y", keywords=("Then", "Then")) == Raised(
+        ValueError, "deterministic('c') 的 keywords 有重复：['Then', 'Then']")
 
 
 def test_match_checks_keyword_after_hit():
     """命中模式但关键字不在条目声明里 → DeterministicKeywordMismatch（不转 AI、不顺延）；不传关键字则不核对（兼容）。"""
-    d.deterministic(r"仅给定", description="x", example="y", keywords=("Given",))(lambda ctx: None)
-    assert d.match("仅给定", "Given") is not None
-    assert d.match("仅给定") is not None
-    with pytest.raises(d.DeterministicKeywordMismatch) as ei:
-        d.match("仅给定", "Then")
-    assert "只在 Given 下有意义" in str(ei.value) and "当前关键字是 Then" in str(ei.value)
-    assert ei.value.pattern == r"仅给定" and ei.value.keywords == ("Given",)
+    fn = lambda ctx: None  # noqa: E731
+    d.deterministic(r"仅给定", description="x", example="y", keywords=("Given",))(fn)
+    hit = d.Hit(handles=d.Handles(playwright=fn, webdriver=()), groups={})
+    assert typed(d.match("仅给定", "Given")) == typed(hit)
+    assert typed(d.match("仅给定")) == typed(hit)
+    got = outcome(d.match, "仅给定", "Then")
+    assert typed((got, got.error.pattern, got.error.keywords)) == typed((
+        Raised(d.DeterministicKeywordMismatch,
+               "step '仅给定' 命中确定性 step「x」，但这条写法只在 Given 下有意义（当前关键字是 Then）：改用这些关键字之一，或改写这一步"),
+        "仅给定", ("Given",)))
+
+
+def test_keyword_mismatch_carries_the_matched_pattern_and_every_declared_keyword():
+    """step 原文与模式不同、条目声明两个关键字：异常带的是命中的那条模式（不是 step 原文）与按规范顺序排好的全部关键字，说明里
+    把这些关键字逐个列出。"""
+    fn = lambda ctx, rest: None  # noqa: E731
+    d.deterministic(r"仅给定(?P<rest>.*)", description="x", example="y", keywords=("When", "Given"))(fn)
+    got = outcome(d.match, "仅给定 a", "Then")
+    assert typed((got, got.error.pattern, got.error.keywords)) == typed((
+        Raised(d.DeterministicKeywordMismatch,
+               "step '仅给定 a' 命中确定性 step「x」，但这条写法只在 Given / When 下有意义（当前关键字是 Then）：改用这些关键字之一，或改写这一步"),
+        "仅给定(?P<rest>.*)", ("Given", "When")))
 
 
 def test_registry_dump_via_capabilities_real_subprocess():
     """注册表清单经自述入口出去（ADR 0036「2.」/「5.」）真子进程：`--capabilities` 的 `deterministic_steps`
     键含脚手架真 step、每项元数据齐全（清单没有自己的 flag——加键不加入口，见「5.」）。"""
-    import json as _json
-    import subprocess
-    import sys as _sys
-
-    # 真子进程按**分发形态**拉起（ADR 0037 决策 3 定位链第二级 `python -m …`），不再指脚本路径——
-    # 组合根 spawn 的就是这条 cmd，测的即生产拉起方式。
-    import os as _os
-    env = {k: v for k, v in _os.environ.items() if k != "GHERKAI_STEPS_DIR"}  # 只看脚手架自身的条目
-    proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-                          capture_output=True, timeout=60, env=env)
-    assert proc.returncode == 0, proc.stderr.decode()[-300:]
-    entries = _json.loads(proc.stdout.decode("utf-8"))["deterministic_steps"]
-    from gherkai_worker_novaact.deterministic_steps import ADDRESS_PATTERN
+    # 真子进程按**分发形态**拉起（ADR 0037 决策 3 定位链第二级 `python -m …`），不指脚本路径——组合根 spawn 的就是这条 cmd，测的即
+    # 生产拉起方式。不设 GHERKAI_STEPS_DIR（worker_env 不继承它）：只看脚手架自身的条目。
+    got = novaact_worker_exit("--capabilities")
     # 脚手架差集：内建导航是唯一的内建条目（ADR 0020 第 2、3 条）——曾内置的「页面地址匹配」已退役，示范进 features/steps/。
-    assert [e["pattern"] for e in entries] == [ADDRESS_PATTERN], entries
-    assert entries[0]["keywords"] == ["Given", "When"], entries
-    assert all(e.get("description") and e.get("example") for e in entries)
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "schema_version": 2, "engine": "novaact", "min_grace_s": 150, "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+        "deterministic_steps": [{"pattern": _NAVIGATION_PATTERN, "description": _NAVIGATION_DESCRIPTION,
+                                 "example": 'Given "https://www.wikipedia.org/"', "keywords": ["Given", "When"],
+                                 "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}],
+        "model_id": "nova-act-v1.0", "session_warmup": True}, "")
 
 
 def test_address_pattern_cross_engine_fixture():
@@ -178,7 +182,10 @@ def test_registry_cross_engine_fixture():
     for e in reg["entries"]:
         d.deterministic(sub(e["pattern"]), description=e["description"], example=e["example"],
                         keywords=e.get("keywords"))(lambda ctx, **groups: None)
-    assert [x["keywords"] for x in d.list_registry()] == reg["expected_keywords"]
+    # 夹具的条目都只有 playwright 句柄：targets 都是桌面网页
+    assert d.list_registry() == [{"pattern": sub(e["pattern"]), "description": e["description"], "example": e["example"],
+                                  "keywords": keywords, "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}
+                                 for e, keywords in zip(reg["entries"], reg["expected_keywords"], strict=True)]
     for p in reg["probes"]:
         assert d.match_batch([{"keyword": p["keyword"], "text": p["text"]}]) == [sub(p["expect"])], p  # 每条都带 keyword 键（可为 null）
 
@@ -188,9 +195,9 @@ def test_match_batch_hit_miss_conflict():
     d.deterministic(r'页面地址匹配 "(?P<p>[^"]+)"', description="断言 URL", example="Then …")(lambda ctx, p: None)
     d.deterministic(r"地址(?P<a>.+)", description="x", example="y")(lambda ctx, a: None)
     got = d.match_batch([{"keyword": None, "text": t} for t in ('页面地址匹配 "x"', "无关文本", "地址什么的")])
-    assert got[0] == {"conflict": [r'页面地址匹配 "(?P<p>[^"]+)"', r"地址(?P<a>.+)"]}  # 两条都命中 → 冲突
-    assert got[1] is None
-    assert got[2] == {"pattern": r"地址(?P<a>.+)", "description": "x"}
+    assert got == [{"conflict": [r'页面地址匹配 "(?P<p>[^"]+)"', r"地址(?P<a>.+)"]},  # 两条都命中 → 冲突
+                   None,
+                   {"pattern": r"地址(?P<a>.+)", "description": "x"}]
 
 
 def test_match_batch_items_with_keyword():
@@ -198,10 +205,10 @@ def test_match_batch_items_with_keyword():
     d.deterministic(r"仅给定", description="x", example="y", keywords=("Given",))(lambda ctx: None)
     got = d.match_batch([{"keyword": "Given", "text": "仅给定"}, {"keyword": "Then", "text": "仅给定"},
                          {"keyword": "Then", "text": "没命中"}, {"keyword": None, "text": "仅给定"}])
-    assert got[0] == {"pattern": r"仅给定", "description": "x"}
-    assert got[1] == {"keyword_mismatch": r"仅给定", "keywords": ["Given"]}
-    assert got[2] is None
-    assert got[3] == {"pattern": r"仅给定", "description": "x"}  # keyword 为 None：不核对关键字
+    assert got == [{"pattern": r"仅给定", "description": "x"},
+                   {"keyword_mismatch": r"仅给定", "keywords": ["Given"]},
+                   None,
+                   {"pattern": r"仅给定", "description": "x"}]  # keyword 为 None：不核对关键字
 
 
 @pytest.mark.parametrize("items", [
@@ -218,9 +225,11 @@ def test_match_batch_items_with_keyword():
 def test_match_batch_rejects_whole_batch_on_bad_item_shape(items):
     """条目只接受 {keyword, text} 对象（ADR 0036 决策 4）：任一处不合即整批抛 MatchInputError，消息是输入不合协议版本形态的那一句。"""
     d.deterministic(r"仅给定", description="x", example="y", keywords=("Given",))(lambda ctx: None)
-    with pytest.raises(d.MatchInputError) as ei:
-        d.match_batch(items)
-    assert str(ei.value) == d.MATCH_INPUT_MISMATCH
+    assert outcome(d.match_batch, items) == Raised(d.MatchInputError, _MATCH_REFUSAL)
+
+
+# 匹配查询的输入整批被拒时的那一句（这个 worker 的协议版本是 2）
+_MATCH_REFUSAL = "匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
 
 
 def _refusals_fixture() -> dict:
@@ -256,6 +265,18 @@ def test_match_input_fixture_places_the_limits_where_the_names_say():
     assert _match_input(_match_case("integer_5000_digits_in_unknown_key")).decode() == item % ("1" * 5000)
 
 
+# 夹具里照常回答的每一份输入，在只有 `打开 (?P<url>.+)` 一条注册时的回答：只有「打开 …」那一条命中
+_QUERY_ANSWERS = {
+    "written_by_the_cli": [{"pattern": "打开 (?P<url>.+)", "description": "x"}, None],
+    "written_by_the_cli_with_quotes_backslashes_brackets_and_digits_in_text": [None, None, None, None, None],
+    "trailing_newline": [None],
+    "escaped_surrogate_pair": [None],
+    "nesting_32_levels_in_unknown_key": [None],
+    "number_64_chars_integer_in_unknown_key": [None],
+    "number_64_chars_fraction_exponent_in_unknown_key": [None],
+}
+
+
 @pytest.mark.parametrize("case", _refusals_fixture()["match_input_cases"], ids=lambda c: c["name"])
 def test_match_query_reads_raw_bytes_like_the_job_line(case):
     """匹配查询入口的读法（ADR 0036 决策 4）：原始字节按 UTF-8 严格解码，过与 job 行相同的文本预检（嵌套至多 32 层、数字字面量至多
@@ -263,16 +284,9 @@ def test_match_query_reads_raw_bytes_like_the_job_line(case):
     `Infinity`、`-Infinity` 出现在任何位置）都整批拒绝，恰在上限之内的输入照形态回答或拒绝，命令行工具写出的输入照常回答（字符串里的
     括号、数字与反斜杠不计入预检）。用例与 Midscene 侧共用跨语言夹具（engines/fixtures/worker-refusals.json 的 match_input_cases），
     两个 worker 对同一份输入给同一结论。"""
-    import json as _json
-
     d.deterministic(r"打开 (?P<url>.+)", description="x", example="y")(lambda ctx, url: None)
-    raw = _match_input(case)
-    if case["accepted"]:
-        assert d.match_query(raw) == d.match_batch(_json.loads(raw.decode("utf-8")))
-    else:
-        with pytest.raises(d.MatchInputError) as ei:
-            d.match_query(raw)
-        assert str(ei.value) == d.MATCH_INPUT_MISMATCH
+    expected = _QUERY_ANSWERS[case["name"]] if case["accepted"] else Raised(d.MatchInputError, _MATCH_REFUSAL)
+    assert outcome(d.match_query, _match_input(case)) == expected
 
 
 def test_match_input_mismatch_sentence_matches_the_cross_language_fixture():
@@ -310,25 +324,23 @@ def test_match_input_mismatch_sentence_follows_the_protocol_constant():
 def test_worker_match_steps_mode_real_subprocess():
     """--match-steps 自述模式真子进程：stdin JSON 数组 → 逐条命中结果（真 step 命中面与派发一致）。"""
     import json as _json
-    import subprocess
-    import sys as _sys
 
     payload = _json.dumps([{"keyword": "Given", "text": '"https://www.wikipedia.org/"'},
                            {"keyword": "Then", "text": "https://www.wikipedia.org/"},
                            {"keyword": "When", "text": '在输入框输入 "https://x.example/"'},
                            {"keyword": None, "text": "https://bare.example/"}]).encode("utf-8")
-    proc = subprocess.run([_sys.executable, "-m", "gherkai_worker_novaact", "--match-steps"],
-                          input=payload, capture_output=True, timeout=60)
-    assert proc.returncode == 0, proc.stderr.decode()[-300:]
-    got = _json.loads(proc.stdout.decode("utf-8"))
-    assert got[0] is not None and "://" in got[0]["pattern"] and "内建导航" in got[0]["description"]
-    assert got[1] == {"keyword_mismatch": got[0]["pattern"], "keywords": ["Given", "When"]}  # Then 后只有地址
-    assert got[2] is None  # 句子里还有别的内容 → 不是导航、走 AI
-    assert got[3] is not None and got[3]["pattern"] == got[0]["pattern"]  # keyword 为 null：不核对关键字
+    got = novaact_worker_exit("--match-steps", stdin=payload)
+    navigation = {"pattern": _NAVIGATION_PATTERN, "description": _NAVIGATION_DESCRIPTION}
+    assert (got.code, json_doc(got.out), got.err) == (0, [
+        navigation,
+        {"keyword_mismatch": _NAVIGATION_PATTERN, "keywords": ["Given", "When"]},  # Then 后只有地址
+        None,                                                                      # 句子里还有别的内容 → 不是导航、走 AI
+        navigation,                                                                # keyword 为 null：不核对关键字
+    ], "")
 
 
-# 匹配查询的输入整批被拒时 worker 写到标准错误的整份内容（这个 worker 的协议版本是 2）
-_MATCH_REFUSAL_STDERR = "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。\n"
+# 匹配查询的输入整批被拒时 worker 写到标准错误的整份内容
+_MATCH_REFUSAL_STDERR = f"worker: {_MATCH_REFUSAL}\n"
 
 # 内建导航条目在 Nova 一侧的模式（命名组写作 (?P<…>)）与说明，照 worker 写出的原文抄录
 _NAVIGATION_PATTERN = (
@@ -400,6 +412,37 @@ def _to_handlers(v):
     return v
 
 
+# 夹具里每一种非法注册在本 worker 上的整句（夹具的 error_contains 只是两侧共有的那一段）
+_WEBDRIVER_SAME_TARGET = ("deterministic('p') 的两个 webdriver 条目覆盖同一个（设备, 界面类型）组合 android/web："
+                          "一个 step 在一个目标上只能有一份实现，不论 requires 是否相同")
+_WEB_CONTEXT_NEEDS_WEB = ("deterministic('p') 的 webdriver 条目声明了 requires web_context，ui_kinds 必须恰为 ['web']"
+                          "（应用目标固定原生上下文，前提没有定义）")
+_INVALID_HANDLERS_MESSAGES = {
+    "未知句柄种类": "deterministic('p') 的 handlers 含未知句柄种类 ['puppeteer']：只能是 ['playwright', 'webdriver']",
+    "空 handlers": "deterministic('p') 的 handlers 没有任何句柄：至少给 playwright 或 webdriver 之一",
+    "playwright 不是函数": "deterministic('p') 的 playwright 句柄不是函数",
+    "webdriver 空列表": "deterministic('p') 的 webdriver 条目列表不能为空：缺省（不给 webdriver 键）即没有设备句柄",
+    "条目含未知字段": "deterministic('p') 的 webdriver 条目含未知字段 ['platform']：只能是 ['ui_kinds', 'devices', 'requires', 'handler']",
+    "条目缺 handler": "deterministic('p') 的 webdriver 条目缺 handler 或 handler 不是函数",
+    "条目 handler 不是函数": "deterministic('p') 的 webdriver 条目缺 handler 或 handler 不是函数",
+    "ui_kinds 未知取值": "deterministic('p') 的 webdriver 条目 ui_kinds 含未知取值 ['desktop']：只能是 ['web', 'app']",
+    "devices 未知取值": "deterministic('p') 的 webdriver 条目 devices 含未知取值 ['desktop']：只能是 ['android', 'ios']",
+    "requires 未知取值": "deterministic('p') 的 webdriver 条目 requires 含未知取值 ['gps']：只能是 ['web_context']",
+    "ui_kinds 空列表": "deterministic('p') 的 webdriver 条目 ui_kinds 不能为空：缺省（不给）即全部取值",
+    "devices 有重复": "deterministic('p') 的 webdriver 条目 devices 有重复：['ios', 'ios']",
+    "web_context 配 app": _WEB_CONTEXT_NEEDS_WEB,
+    "web_context 配缺省 ui_kinds": _WEB_CONTEXT_NEEDS_WEB,
+    "两个条目覆盖同一组合（requires 相同）": _WEBDRIVER_SAME_TARGET,
+    "两个条目覆盖同一组合（requires 不同也拒：不是带前提加兜底）": _WEBDRIVER_SAME_TARGET,
+    "ui_kinds 显式 null 不是缺省": "deterministic('p') 的 webdriver 条目 ui_kinds 不是列表（None 也不行：缺省就不要给这个字段）",
+    "devices 显式 null 不是缺省": "deterministic('p') 的 webdriver 条目 devices 不是列表（None 也不行：缺省就不要给这个字段）",
+    "requires 显式 null 不是缺省": "deterministic('p') 的 webdriver 条目 requires 不是列表（None 也不行：缺省就不要给这个字段）",
+    "devices 空列表": "deterministic('p') 的 webdriver 条目 devices 不能为空：缺省（不给）即全部取值",
+    "ui_kinds 有重复": "deterministic('p') 的 webdriver 条目 ui_kinds 有重复：['web', 'web']",
+    "requires 有重复": "deterministic('p') 的 webdriver 条目 requires 有重复：['web_context', 'web_context']",
+}
+
+
 def test_multi_handle_registration_cross_engine_fixture():
     """多句柄注册的跨语言对拍（ADR 0050 决策 1）：同一组注册输入推出的 targets 与 Midscene 侧逐字节一致（固定写出顺序）；
     非法输入两侧都在注册期失败、消息含同一片段。"""
@@ -407,13 +450,15 @@ def test_multi_handle_registration_cross_engine_fixture():
     for c in fx["valid"]:
         d.clear()
         d.deterministic("p", _to_handlers(c["handlers"]), description="d", example="Given e")
-        assert d.list_registry()[0]["targets"] == c["targets"], c["name"]
+        assert d.list_registry() == [{"pattern": "p", "description": "d", "example": "Given e", "keywords": ["Given", "When", "Then"],
+                                      "targets": c["targets"]}], c["name"]
+    assert sorted(c["name"] for c in fx["invalid"]) == sorted(_INVALID_HANDLERS_MESSAGES)  # 夹具里的每一种都写出了整句
     for c in fx["invalid"]:
         d.clear()
-        with pytest.raises(ValueError) as ei:
-            d.deterministic("p", _to_handlers(c["handlers"]), description="d", example="Given e")
-        assert c["error_contains"] in str(ei.value), (c["name"], str(ei.value))
-        assert d.list_registry() == [], c["name"]
+        said = _INVALID_HANDLERS_MESSAGES[c["name"]]
+        assert c["error_contains"] in said, c["name"]  # 整句里有两侧共有的那一段
+        got = outcome(d.deterministic, "p", _to_handlers(c["handlers"]), description="d", example="Given e")
+        assert (got, d.list_registry()) == (Raised(ValueError, said), []), c["name"]
 
 
 def test_decorator_form_is_playwright_only_and_select_handler_by_target():
@@ -422,8 +467,10 @@ def test_decorator_form_is_playwright_only_and_select_handler_by_target():
     def fn(ctx):
         pass
 
-    assert d.list_registry()[0]["targets"] == [{"device": "desktop", "ui_kinds": ["web"]}]
+    assert d.list_registry() == [{"pattern": "单函数", "description": "d", "example": "Given e", "keywords": ["Given", "When", "Then"],
+                                  "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]
     hit = d.match("单函数")
+    assert typed(hit) == typed(d.Hit(handles=d.Handles(playwright=fn, webdriver=()), groups={}))
     assert d.select_handler(hit, "desktop", "web") == ("playwright", fn)
     assert d.select_handler(hit, "android", "web") is None
 
@@ -434,13 +481,14 @@ def test_no_fallthrough_hit_is_target_independent_and_select_returns_none():
     wd = lambda ctx, **groups: None
     d.deterministic(r"地址(?P<a>.+)", {"webdriver": {"ui_kinds": ["app"], "devices": ["android"], "handler": wd}}, description="d", example="Given e")
     d.deterministic(r"(?P<b>地址.+)", lambda ctx, **groups: None, description="d", example="Given e")
-    with pytest.raises(d.DeterministicConflict):
-        d.match("地址匹配 x")
+    assert outcome(d.match, "地址匹配 x") == Raised(
+        d.DeterministicConflict, "step '地址匹配 x' 命中多条确定性模式 ['地址(?P<a>.+)', '(?P<b>地址.+)']：一个 step 只能命中一条，请收紧模式")
     d.clear()
     d.deterministic(r"地址(?P<a>.+)", {"webdriver": {"ui_kinds": ["app"], "devices": ["android"], "handler": wd}}, description="d", example="Given e")
     d.deterministic(r"别的(?P<b>.+)", lambda ctx, **groups: None, description="d", example="Given e")
     hit = d.match("地址匹配 x")
-    assert hit is not None and hit.groups == {"a": "匹配 x"}
+    android_app = d.WebdriverEntry(ui_kinds=("app",), devices=("android",), requires=(), handler=wd)
+    assert typed(hit) == typed(d.Hit(handles=d.Handles(playwright=None, webdriver=(android_app,)), groups={"a": "匹配 x"}))
     assert d.select_handler(hit, "desktop", "web") is None
     assert d.select_handler(hit, "android", "web") is None  # 条目只覆盖 android/app
     assert d.select_handler(hit, "android", "app") == ("webdriver", wd, ())

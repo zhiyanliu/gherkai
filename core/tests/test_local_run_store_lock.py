@@ -30,7 +30,7 @@ from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import tree  # noqa: E402
+from _exits import Raised, json_doc, outcome, tree, typed  # noqa: E402
 
 _TIMEOUT_S = 120
 
@@ -167,13 +167,10 @@ def test_create_run_onto_a_non_empty_directory_of_that_name_is_already_exists_an
             other_holder.close_all()
         spot.rmdir()
         (tmp_path / "elsewhere" / "r").rename(spot)
-    before = tree(spot)
-    with pytest.raises(RunAlreadyExists) as exc:
-        LocalRunStore(runs, lock_holder=lock_holder).create_run(_meta("r", ["b"]), _pending("r", ["b"]))
-    assert exc.value.run_id == "r"
-    assert tree(spot) == before
-    assert os.listdir(runs) == ["r"]
-    assert lock_holder.fds == []
+    before = tree(runs)
+    got = outcome(LocalRunStore(runs, lock_holder=lock_holder).create_run, _meta("r", ["b"]), _pending("r", ["b"]))
+    # 报告目录的快照与建之前相同：那个目录逐字节不变，也没有留下暂存目录
+    assert (got, got.error.run_id, tree(runs), lock_holder.fds) == (Raised(RunAlreadyExists, "run r 已存在，不重新建立"), "r", before, [])
 
 
 @pytest.mark.parametrize("occupant", ["file", "dangling-symlink", "symlink-to-directory"])
@@ -194,10 +191,9 @@ def test_create_run_reports_a_non_directory_in_place_of_the_run_as_a_write_failu
         (target / "keep.txt").write_text("k", encoding="utf-8")
         spot.symlink_to(target)
     before, target_before = tree(spot), tree(target) if target.exists() else None
-    with pytest.raises(OSError) as exc:
-        LocalRunStore(runs, lock_holder=lock_holder).create_run(_meta("r", ["a"]), _pending("r", ["a"]))
-    assert not isinstance(exc.value, RunAlreadyExists)
-    assert isinstance(exc.value, NotADirectoryError) and exc.value.filename == str(spot)
+    got = outcome(LocalRunStore(runs, lock_holder=lock_holder).create_run, _meta("r", ["a"]), _pending("r", ["a"]))
+    assert (got, got.error.filename) == (
+        Raised(NotADirectoryError, f"[Errno {errno.ENOTDIR}] {os.strerror(errno.ENOTDIR)}: {str(spot)!r}"), str(spot))
     assert tree(spot) == before
     assert (tree(target) if target.exists() else None) == target_before
     assert not (tmp_path / "nowhere").exists()
@@ -220,17 +216,17 @@ def test_create_run_replaces_an_empty_directory_of_that_name(tmp_path: Path, loc
 def test_create_run_refuses_an_identifier_that_cannot_name_a_run_directory(tmp_path: Path, lock_holder, run_id: str):
     """run 标识不能用作 run 目录的名字（以点开头、含路径分隔符、空、按文件系统编码超过 255 字节）：ValueError，什么都不建，报告目录
     也不建。"""
-    with pytest.raises(ValueError):
-        LocalRunStore(tmp_path / "runs", lock_holder=lock_holder).create_run(_meta(run_id, ["a"]), _pending(run_id, ["a"]))
-    assert os.listdir(tmp_path) == []
-    assert lock_holder.fds == []
+    got = outcome(LocalRunStore(tmp_path / "runs", lock_holder=lock_holder).create_run, _meta(run_id, ["a"]), _pending(run_id, ["a"]))
+    assert (got, os.listdir(tmp_path), lock_holder.fds) == (
+        Raised(ValueError, f"run 标识 {run_id!r} 不能用作本机 run 目录的名字：不能为空、不能以点开头、不能含路径分隔符、按文件系统编码不能"
+                           "超过 255 字节"), [], [])
 
 
 def test_create_run_without_a_lock_holder_is_a_programming_error_and_creates_nothing(tmp_path: Path):
     """不带持有者的 store（只读命令、处置方）不能建 run：RuntimeError，什么都不建。"""
-    with pytest.raises(RuntimeError):
-        LocalRunStore(tmp_path / "runs").create_run(_meta("r", ["a"]), _pending("r", ["a"]))
-    assert os.listdir(tmp_path) == []
+    got = outcome(LocalRunStore(tmp_path / "runs").create_run, _meta("r", ["a"]), _pending("r", ["a"]))
+    assert (got, os.listdir(tmp_path)) == (
+        Raised(RuntimeError, "这个 LocalRunStore 没有注入锁的持有者，不能建 run：只有推进 run 的进程构造带持有者的 store"), [])
 
 
 @pytest.mark.parametrize("name", [".gherkai-creating-0123456789abcdef", ".hidden", "nested/r"])
@@ -318,13 +314,18 @@ def test_concurrent_job_writes_and_claims_in_separate_processes_lose_no_update(t
     assert claims["results"] == [True] * len(claimed)
     # 用例确实形成了交错：第一次与最后一次认领之后看到的 job 写不同，说明认领期间 job 写在持续落下
     assert any(claims["first"][sid] != claims["last"][sid] for sid in updated), claims
-    state = store.load_run_state("r")
-    for sid in updated:
-        assert state.jobs[sid] == JobState(sid, Status.RUNNING, session_id=f"{sid}-{times - 1}"), state.jobs[sid]
-    for sid in claimed:
-        assert state.jobs[sid] == JobState(sid, Status.RUNNING, claimed_at="2026-11-15T00:00:00Z"), state.jobs[sid]
-    assert state.claim_count == len(claimed)
-    assert json.loads((tmp_path / "runs" / "r" / "run_state.json").read_text(encoding="utf-8"))["detached"] is True
+    assert typed(store.load_run_state("r")) == typed(RunState(
+        run_id="r", status=Status.RUNNING,
+        jobs={**{sid: JobState(scope_id=sid, status=Status.RUNNING, session_id=f"{sid}-{times - 1}", claimed_at=None, result_id=None,
+                               message=None) for sid in updated},
+              **{sid: JobState(scope_id=sid, status=Status.RUNNING, session_id=None, claimed_at="2026-11-15T00:00:00Z", result_id=None,
+                               message=None) for sid in claimed}},
+        started_at="2026-11-15T00:00:00Z", ended_at=None, high_water_mark=None, message=None, claim_count=40))
+    # 落盘的记录里建 run 时写下的附加键（后台执行标记）仍在
+    assert json_doc((tmp_path / "runs" / "r" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+        "detached": True, "run_id": "r", "status": "running", "started_at": "2026-11-15T00:00:00Z", "claim_count": 40,
+        "jobs": [*({"scope_id": sid, "status": "running", "session_id": f"{sid}-{times - 1}"} for sid in updated),
+                 *({"scope_id": sid, "status": "running", "session_id": None, "claimed_at": "2026-11-15T00:00:00Z"} for sid in claimed)]}
 
 
 def test_terminal_status_survives_job_writes_racing_an_end_write_in_another_process(tmp_path: Path, lock_holder):

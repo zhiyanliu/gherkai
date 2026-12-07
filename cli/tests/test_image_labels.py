@@ -27,14 +27,14 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
 
-from _exits import Dir, File, WorkerExit, process_exit, tree, typed, worker_env
+from _exits import (Dir, File, Raised, WorkerExit, json_doc, json_lines, matching, matching_text, outcome, process_exit, tree, typed,
+                    worker_env)
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, names
 
@@ -125,10 +125,11 @@ def _caps_label(self_description: dict) -> str:
 
 
 def _worker_env(tmp_path: Path, engine: str, *, fake: bool) -> dict[str, str]:
-    """执行核对冒烟的环境：镜像里的 worker 换成替身（打印 FAKE_SELF_DESCRIPTION、以 FAKE_WORKER_EXIT 退出）或真实的 worker。"""
+    """执行核对冒烟的环境：镜像里的 worker 换成替身（打印 FAKE_SELF_DESCRIPTION、以 FAKE_WORKER_EXIT 退出）或真实的 worker。其余只取
+    `worker_env()` 那几项：宿主的 Python 警告开关一类设置不带进子进程，标准错误由此可以整份比。"""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if k not in LABEL_ENV and k != "GHERKAI_STEPS_DIR"}
+    env = worker_env()
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     if engine == "novaact":
         # 镜像里的 `python` 是装了 worker 的解释器：这里指向执行测试的解释器，它的 `-m gherkai_worker_novaact` 就是真实的 worker。
@@ -150,7 +151,7 @@ def _worker_env(tmp_path: Path, engine: str, *, fake: bool) -> dict[str, str]:
 
 
 def _run_check(tmp_path: Path, engine: str, labels: dict[str, str], *, self_description: dict | None = None,
-               raw_self_description: str | None = None, worker_exit: int = 0) -> subprocess.CompletedProcess:
+               raw_self_description: str | None = None, worker_exit: int = 0) -> WorkerExit:
     """执行 final stage 的核对冒烟；labels 是传入的构建参数（没给的不设）。self_description 为 None 且没有 raw 时用真实的 worker。"""
     fake = self_description is not None or raw_self_description is not None
     env = _worker_env(tmp_path, engine, fake=fake)
@@ -158,8 +159,7 @@ def _run_check(tmp_path: Path, engine: str, labels: dict[str, str], *, self_desc
         env["FAKE_SELF_DESCRIPTION"] = raw_self_description if raw_self_description is not None else json.dumps(self_description)
         env["FAKE_WORKER_EXIT"] = str(worker_exit)
     env.update(labels)
-    return subprocess.run(["/bin/sh", "-c", _check_command(engine)], env=env, cwd=tmp_path, capture_output=True,
-                          text=True, stdin=subprocess.DEVNULL, timeout=60)
+    return process_exit(["/bin/sh", "-c", _check_command(engine)], env=env, cwd=tmp_path, timeout=60)
 
 
 def _good_labels(self_description: dict) -> dict[str, str]:
@@ -197,7 +197,8 @@ def test_worker_command_is_the_dockerfile_entrypoint(engine):
     """worker_labels.py 在安装阶段的镜像里执行能力自述用的命令，就是 Dockerfile 的 CMD。"""
     cmd = [s for s in _final_stage(engine) if s.startswith("CMD ")]
     assert len(cmd) == 1
-    assert tuple(json.loads(cmd[0][len("CMD "):])) == _labels_mod().WORKER_COMMAND[engine]
+    command = tuple(_COMMAND[engine])
+    assert (tuple(json.loads(cmd[0][len("CMD "):])), _labels_mod().WORKER_COMMAND[engine]) == (command, command)
 
 
 # ---- final stage 的核对冒烟 -----------------------------------------------------------------------------------------
@@ -215,13 +216,10 @@ def test_check_fails_without_label_args(tmp_path, engine, given, missing):
     labels = {"none": {}, "protocol_only": {"WORKER_PROTOCOL_VERSION": good["WORKER_PROTOCOL_VERSION"]},
               "capabilities_only": {"WORKER_CAPABILITIES": good["WORKER_CAPABILITIES"]},
               "both_empty": {"WORKER_PROTOCOL_VERSION": "", "WORKER_CAPABILITIES": ""}}[given]
-    r = _run_check(tmp_path, engine, labels, self_description=sd)
-    assert r.returncode != 0
-    assert r.stderr == (f"没有给构建参数 {' 与 '.join(missing)}。两个镜像标注的取值都以构建参数传入：在仓库根目录下用"
-                        " .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出"
-                        "两个取值再传入，步骤见 .github/workflows/README.md\n"), r.stderr
-    for name in set(LABEL_ENV) - set(missing):
-        assert name not in r.stderr, f"给了 {name}，说明却点名了它：{r.stderr}"
+    assert _run_check(tmp_path, engine, labels, self_description=sd) == WorkerExit(1, "", (
+        f"没有给构建参数 {' 与 '.join(missing)}。两个镜像标注的取值都以构建参数传入：在仓库根目录下用"
+        " .github/scripts/image_gate.sh 构建；或先只构建安装阶段，用 .github/scripts/worker_labels.py 从这份镜像算出"
+        "两个取值再传入，步骤见 .github/workflows/README.md\n"))
     # 说明里给出的两个脚本与那份步骤说明在仓库里都在（照着说明找得到）
     for path in (".github/scripts/image_gate.sh", ".github/scripts/worker_labels.py", ".github/workflows/README.md"):
         assert (REPO / path).is_file(), path
@@ -231,8 +229,7 @@ def test_check_fails_without_label_args(tmp_path, engine, given, missing):
 def test_check_passes_when_labels_match_self_description(tmp_path, engine):
     """只比标注里有的键：自述里随执行环境变化的键（停止宽限下限、模型、确定性 step 清单）不比。"""
     sd = _self_description(engine)
-    r = _run_check(tmp_path, engine, _good_labels(sd), self_description=sd)
-    assert r.returncode == 0, r.stderr
+    assert _run_check(tmp_path, engine, _good_labels(sd), self_description=sd) == WorkerExit(0, "", "")
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -240,8 +237,7 @@ def test_check_ignores_key_order_inside_objects(tmp_path, engine):
     sd = _self_description(engine)
     reordered = {"session_warmup": True, "targets": [dict(reversed(list(t.items()))) for t in sd["targets"]], "engine": engine}
     labels = {"WORKER_PROTOCOL_VERSION": str(WORKER_PROTOCOL_VERSION), "WORKER_CAPABILITIES": json.dumps(reordered)}
-    r = _run_check(tmp_path, engine, labels, self_description=sd)
-    assert r.returncode == 0, r.stderr
+    assert _run_check(tmp_path, engine, labels, self_description=sd) == WorkerExit(0, "", "")
 
 
 def _as_written(engine: str, value) -> str:
@@ -286,10 +282,8 @@ def test_check_fails_when_a_label_differs_from_self_description(tmp_path, engine
     """能力标注的每个键都与自述里的同名键比（取值按 JSON 比，`1` 与 `true` 不同），协议版本标注与自述的 schema_version 比；说明写出不一致
     的那一项与两边的取值（键不在自述里时写自述里没有这个键）。"""
     sd, ver, caps, expected = _mismatch_cases(engine)[case]
-    r = _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": ver, "WORKER_CAPABILITIES": json.dumps(caps)},
-                   self_description=sd)
-    assert r.returncode != 0
-    assert r.stderr == f"镜像标注与 worker 的能力自述不一致：{expected}\n", r.stderr
+    assert _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": ver, "WORKER_CAPABILITIES": json.dumps(caps)},
+                      self_description=sd) == WorkerExit(1, "", f"镜像标注与 worker 的能力自述不一致：{expected}\n")
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -303,10 +297,9 @@ def test_check_fails_when_a_label_differs_from_self_description(tmp_path, engine
 def test_check_requires_an_object_with_engine_and_targets(tmp_path, engine, caps):
     """取值不是带两个必有键的 JSON 对象（含不是 JSON、不是标准 JSON）时给同一句说明，点名构建参数，不是解释器的栈。"""
     sd = _self_description(engine)
-    r = _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": str(WORKER_PROTOCOL_VERSION),
-                                      "WORKER_CAPABILITIES": caps % {"e": engine}}, self_description=sd)
-    assert r.returncode != 0
-    assert r.stderr == "构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 " + caps % {"e": engine} + "\n"
+    assert _run_check(tmp_path, engine, {"WORKER_PROTOCOL_VERSION": str(WORKER_PROTOCOL_VERSION),
+                                         "WORKER_CAPABILITIES": caps % {"e": engine}}, self_description=sd) == WorkerExit(
+        1, "", "构建参数 WORKER_CAPABILITIES 应是带 engine 与 targets 的 JSON 对象，收到的是 " + caps % {"e": engine} + "\n")
 
 
 # 不是标准 JSON 的能力自述（按会被写回记录的内容的读法，与 worker_labels.py 同一条规则；命令行工具读能力自述用只供显示的内容的读法，
@@ -332,25 +325,29 @@ def test_check_fails_with_one_sentence_when_the_self_description_is_not_standard
     BOM、不是 JSON）：两个引擎都以非零退出、构建失败，标准错误恰是同一句，不是解释器的栈；两个标注的取值本身合约定。"""
     sd = _self_description(engine)
     raw = _NON_STANDARD_SELF_DESCRIPTIONS[case](json.dumps(sd))
-    r = _run_check(tmp_path, engine, _good_labels(sd), raw_self_description=raw)
-    assert (r.returncode, r.stdout, r.stderr) == (1, "", "worker 的能力自述不是标准 JSON\n")
+    assert _run_check(tmp_path, engine, _good_labels(sd), raw_self_description=raw) == WorkerExit(
+        1, "", "worker 的能力自述不是标准 JSON\n")
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_check_fails_when_the_worker_cannot_describe_itself(tmp_path, engine):
+    """worker 的能力自述以非零退出、或写出的不是 JSON：构建失败，以 1 结束，标准输出为空。非零退出时的标准错误现在是解释器的栈（Python 的
+    回溯、Node 的报错连同缓冲区的转储），不是一句说明，所以不写成期望，只要求它不为空；不是 JSON 时是那一句说明。"""
     sd = _self_description(engine)
-    assert _run_check(tmp_path, engine, _good_labels(sd), self_description=sd, worker_exit=3).returncode != 0
-    assert _run_check(tmp_path, engine, _good_labels(sd), raw_self_description="not json").returncode != 0
+    assert typed(_run_check(tmp_path, engine, _good_labels(sd), self_description=sd, worker_exit=3)) == WorkerExit(
+        1, "", matching("<不为空的标准错误>", lambda err: err != ""))
+    assert _run_check(tmp_path, engine, _good_labels(sd), raw_self_description="not json") == WorkerExit(
+        1, "", "worker 的能力自述不是标准 JSON\n")
 
 
-def _real_self_description(engine: str) -> dict:
+def _real_self_description(engine: str) -> WorkerExit:
+    """以子进程执行真实 worker 的 `--capabilities`，返回整份出口。环境只取 `worker_env()` 那几项：宿主的 Python 警告开关、NODE_OPTIONS
+    一类设置会让解释器往标准错误写警告，不带进子进程。"""
     if engine == "novaact":
         cmd, cwd = [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"], None
     else:
         cmd, cwd = [NODE, "--import", "tsx", "src/bin.mts", "--capabilities"], MIDSCENE
-    env = {k: v for k, v in os.environ.items() if k != "GHERKAI_STEPS_DIR"}
-    out = subprocess.run(cmd, cwd=cwd, env=env, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=60).stdout
-    return json.loads(out)
+    return process_exit(cmd, cwd=cwd, env=worker_env(), timeout=60)
 
 
 _REAL_ENGINES = ("novaact", pytest.param("midscene", marks=[
@@ -364,56 +361,57 @@ _REAL_ENGINES = ("novaact", pytest.param("midscene", marks=[
 def test_labels_computed_from_the_real_worker_pass_the_check_and_the_contract(tmp_path, engine):
     """worker_labels.py 从真实 worker 的自述算出的两个参数，过得了 final stage 的核对，能力标注也合推送时要核的那份契约。"""
     m = _labels_mod()
-    pairs = dict(m.build_args(_real_self_description(engine), engine))
-    r = _run_check(tmp_path, engine, pairs)
-    assert r.returncode == 0, r.stderr
+    described = _real_self_description(engine)
+    # 真实 worker 的自述随 worker 的版本与执行环境而变（确定性 step 清单、模型、停止宽限下限），写不成字面量：只要求它恰是一份 JSON 对象
+    assert typed(described) == WorkerExit(0, matching("<恰是一份 JSON 对象的文档>", lambda out: type(json_doc(out).value) is dict), "")
+    pairs = dict(m.build_args(json_doc(described.out).value, engine))
+    assert _run_check(tmp_path, engine, pairs) == WorkerExit(0, "", "")
     assert compose.capability_violations(json.loads(pairs[m.CAPABILITIES_ARG]), engine=engine) == []
 
 
 # ---- worker_labels.py ---------------------------------------------------------------------------------------------
 def test_protocol_version_is_the_core_constant():
-    assert _labels_mod().protocol_version() == WORKER_PROTOCOL_VERSION
+    """worker_labels.py 的协议版本跟着 core 的常量；本文件的期望里用到的这个常量另由这里与字面量比。"""
+    assert typed(outcome(_labels_mod().protocol_version)) == typed(2)
+    assert WORKER_PROTOCOL_VERSION == 2
 
 
 @pytest.mark.parametrize("engine", ["novaact", "midscene"])
 def test_capabilities_label_takes_only_the_build_time_keys(engine):
     sd = _self_description(engine)
-    label = _labels_mod().capabilities_label(sd, engine)
-    assert set(label) == {"engine", "targets", "session_warmup"}  # 键的次序不是约定：读的一方都按 JSON 解析
-    assert label == {k: sd[k] for k in label}
+    # 键的次序不是约定：读的一方都按 JSON 解析（字典的相等不比键的先后）
+    assert typed(outcome(_labels_mod().capabilities_label, sd, engine)) == typed(
+        {"engine": engine, "targets": sd["targets"], "session_warmup": True})
 
 
 def test_capabilities_label_leaves_out_an_absent_optional_key():
-    label = _labels_mod().capabilities_label(_self_description("novaact", session_warmup=_ABSENT), "novaact")
-    assert set(label) == {"engine", "targets"}
+    assert typed(outcome(_labels_mod().capabilities_label, _self_description("novaact", session_warmup=_ABSENT), "novaact")) == typed(
+        {"engine": "novaact", "targets": [{"device": "desktop", "ui_kinds": ["web"]}]})
 
 
 def test_optional_capability_key_is_the_session_warmup_key():
     m = _labels_mod()
-    assert m.OPTIONAL_CAPABILITY_KEYS == (compose.SESSION_WARMUP_KEY,)
+    assert (m.OPTIONAL_CAPABILITY_KEYS, compose.SESSION_WARMUP_KEY) == (("session_warmup",), "session_warmup")
 
 
 @pytest.mark.parametrize("self_description, expected", [
-    ([], "不是 JSON 对象"),
-    (_self_description("novaact", engine=_ABSENT), "缺 engine"),
-    (_self_description("novaact", targets=_ABSENT), "缺 targets"),
-    (_self_description("midscene"), "能力自述写的引擎却是 'midscene'"),
+    ([], "novaact worker 的能力自述不是 JSON 对象"),
+    (_self_description("novaact", engine=_ABSENT), "novaact worker 的能力自述缺 engine，算不出能力标注"),
+    (_self_description("novaact", targets=_ABSENT), "novaact worker 的能力自述缺 targets，算不出能力标注"),
+    (_self_description("midscene"), "构建的是 novaact 的基础镜像，镜像里 worker 的能力自述写的引擎却是 'midscene'"),
 ])
 def test_capabilities_label_rejects_an_unusable_self_description(self_description, expected):
     m = _labels_mod()
-    with pytest.raises(m.LabelError, match=expected):
-        m.capabilities_label(self_description, "novaact")
+    assert outcome(m.capabilities_label, self_description, "novaact") == Raised(m.LabelError, expected)
 
 
 def test_build_args_names_and_values():
     """协议版本取自 core 的常量、不取自自述：final stage 拿它与自述的 schema_version 比，才照得出 worker 与 core 不同。"""
     m = _labels_mod()
     sd = _self_description("midscene", schema_version=WORKER_PROTOCOL_VERSION + 1)
-    pairs = m.build_args(sd, "midscene")
-    assert [name for name, _ in pairs] == [m.PROTOCOL_VERSION_ARG, m.CAPABILITIES_ARG]
-    assert pairs[0][1] == str(WORKER_PROTOCOL_VERSION)
-    assert json.loads(pairs[1][1]) == m.capabilities_label(sd, "midscene")
-    assert " " not in pairs[1][1] and "\n" not in pairs[1][1], "取值要写成一行：调用方按行读、写进环境变量"
+    # 能力标注的取值写成一行紧凑的 JSON：调用方按行读、写进环境变量
+    assert outcome(m.build_args, sd, "midscene") == [("WORKER_PROTOCOL_VERSION", _PV), ("WORKER_CAPABILITIES", _CAPS_WRITTEN["midscene"])]
+    assert (m.PROTOCOL_VERSION_ARG, m.CAPABILITIES_ARG) == ("WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES")
 
 
 def _fake_docker(tmp_path: Path) -> tuple[dict[str, str], Path]:
@@ -456,40 +454,37 @@ if sys.argv[1:3] == ["image", "inspect"]:
 shift 3
 exec "{sys.executable}" "$@"
 """)
-    env = {k: v for k, v in os.environ.items() if k not in LABEL_ENV}
+    env = worker_env()  # 宿主的 Python 警告开关一类设置不带进子进程：标准错误整份比
     env["PATH"] = f"{bindir}{os.pathsep}{env.get('PATH', '')}"
     return env, log
 
 
-def _calls(log: Path) -> list[dict]:
-    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+def _calls(log: Path) -> list:
+    """docker 替身记下的调用，按记下的先后；没有调用过时是空列表。"""
+    return json_lines(log.read_bytes().decode("utf-8")) if log.exists() else []
 
 
 def test_cli_prints_two_assignments_from_the_image_self_description(tmp_path):
     env, log = _fake_docker(tmp_path)
     sd = _self_description("novaact")
     env["FAKE_SELF_DESCRIPTION"] = json.dumps(sd)
-    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    assert r.returncode == 0, r.stderr
-    m = _labels_mod()
-    assert r.stdout.splitlines() == [f"{name}={value}" for name, value in m.build_args(sd, "novaact")]
-    assert [c["argv"] for c in _calls(log)] == [
-        ["run", "--rm", "--platform", "linux/amd64", "img:install", "python", "-m", "gherkai_worker_novaact", "--capabilities"]]
+    got = process_exit([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, timeout=60)
+    assert got == WorkerExit(0, f"WORKER_PROTOCOL_VERSION={_PV}\nWORKER_CAPABILITIES={_CAPS_WRITTEN['novaact']}\n", "")
+    assert _calls(log) == [{
+        "argv": ["run", "--rm", "--platform", "linux/amd64", "img:install", "python", "-m", "gherkai_worker_novaact", "--capabilities"],
+        "env": _NO_LABEL_ENV}]
 
 
 @pytest.mark.parametrize("output, exit_code, expected", [
-    (json.dumps(_self_description("novaact")), 5, "退出码 5"),
-    ("not json", 0, "不是合法的 JSON"),
-    (json.dumps(_self_description("midscene")), 0, "写的引擎却是"),
+    (json.dumps(_self_description("novaact")), 5, "在镜像 img:install 里执行 novaact worker 的能力自述失败，退出码 5"),
+    ("not json", 0, "镜像 img:install 里 novaact worker 的能力自述不是合法的 JSON"),
+    (json.dumps(_self_description("midscene")), 0, "构建的是 novaact 的基础镜像，镜像里 worker 的能力自述写的引擎却是 'midscene'"),
 ])
 def test_cli_fails_without_printing_assignments(tmp_path, output, exit_code, expected):
     env, _ = _fake_docker(tmp_path)
     env.update(FAKE_SELF_DESCRIPTION=output, FAKE_DOCKER_RUN_EXIT=str(exit_code))
-    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    assert r.returncode == 1 and r.stdout == ""
-    assert "::error::" in r.stderr and expected in r.stderr, r.stderr
+    assert process_exit([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, timeout=60) == WorkerExit(
+        1, "", f"::error::{expected}\n")
 
 
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
@@ -499,10 +494,8 @@ def test_cli_reads_the_self_description_as_standard_json(tmp_path, literal):
     env, _ = _fake_docker(tmp_path)
     sd = json.dumps(_self_description("novaact"))
     env.update(FAKE_SELF_DESCRIPTION=f'{sd[:-1]}, "future_key": {literal}}}', FAKE_DOCKER_RUN_EXIT="0")
-    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    assert (r.returncode, r.stdout) == (1, "")
-    assert r.stderr == f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：其中的 {literal} 不属标准 JSON\n"
+    assert process_exit([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, timeout=60) == WorkerExit(
+        1, "", f"::error::镜像 img:install 里 novaact worker 的能力自述不是 JSON：其中的 {literal} 不属标准 JSON\n")
 
 
 @pytest.mark.parametrize("extra, said", [
@@ -517,9 +510,8 @@ def test_cli_reads_the_self_description_so_that_it_can_be_written_back(tmp_path,
     env, _ = _fake_docker(tmp_path)
     sd = json.dumps(_self_description("novaact"))
     env.update(FAKE_SELF_DESCRIPTION=sd[:-1] + extra + "}", FAKE_DOCKER_RUN_EXIT="0")
-    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True, text=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    assert (r.returncode, r.stdout, r.stderr) == (1, "", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
+    assert process_exit([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, timeout=60) == WorkerExit(
+        1, "", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
 
 
 @pytest.mark.parametrize("encode, said, bytes_read_by_json_loads", [
@@ -537,10 +529,8 @@ def test_cli_decodes_the_self_description_as_utf_8_before_parsing(tmp_path, enco
     if bytes_read_by_json_loads:
         assert json.loads(raw) == sd  # 前提：字节串直接交给 json.loads 时读得出
     env.update(FAKE_SELF_DESCRIPTION_HEX=raw.hex(), FAKE_DOCKER_RUN_EXIT="0")
-    r = subprocess.run([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, capture_output=True,
-                       stdin=subprocess.DEVNULL, timeout=60)
-    assert (r.returncode, r.stdout, r.stderr.decode("utf-8")) == (
-        1, b"", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
+    assert process_exit([sys.executable, str(SCRIPT), "novaact", "img:install"], env=env, timeout=60) == WorkerExit(
+        1, "", f"::error::镜像 img:install 里 novaact worker 的能力自述{said}\n")
 
 
 # ---- 共用脚本与 image_gate.sh：真实子进程，docker 与 uv 换成替身 ----------------------------------------------------
@@ -552,7 +542,7 @@ _CAPS_WRITTEN = {
     "midscene": ('{"engine":"midscene","targets":[{"device":"desktop","ui_kinds":["web"]},'
                  '{"device":"android","ui_kinds":["web","app"],"max_session_s":8880}],"session_warmup":true}'),
 }
-_PV = str(WORKER_PROTOCOL_VERSION)  # core 的这个常量另有字面量断言（core/tests/test_wire.py）
+_PV = str(WORKER_PROTOCOL_VERSION)  # core 的这个常量另由 test_protocol_version_is_the_core_constant 与字面量比
 _PROTOCOL_KEY = "gherkai.worker-protocol-version"
 _CAPS_KEY = "gherkai.worker-capabilities"
 _COMMAND = {"novaact": ["python", "-m", "gherkai_worker_novaact"], "midscene": ["gherkai-worker-midscene"]}
@@ -738,7 +728,12 @@ def _run_readback(tmp_path: Path, labels_on_image: dict[str, str], *, given: dic
     env, log = _fake_docker(tmp_path) if docker_fails_at is None else _fake_docker_failing_at(tmp_path, *docker_fails_at)
     env.update(FAKE_LABELS=json.dumps(labels_on_image), FAKE_ARCH=arch, **given)
     got = process_exit(["bash", str(READBACK), *argv], env=env, timeout=60)
-    return got, [c["argv"] for c in _calls(log)]
+    return got, _calls(log)
+
+
+def _with_env(reads: list[list[str]], given: dict[str, str]) -> list[dict]:
+    """发给 docker 的各次调用连同两个标注参数的环境变量（取自传入的 given）。"""
+    return [{"argv": argv, "env": given} for argv in reads]
 
 
 @pytest.mark.parametrize("arch, view", [("amd64", ()), ("", ("--platform", "linux/amd64"))], ids=["amd64", "top-level-view-empty"])
@@ -746,7 +741,7 @@ def test_check_image_labels_passes_when_both_labels_equal_the_build_args(tmp_pat
     """containerd 镜像存储里本机平台不是 amd64 时（如 arm Mac），顶层视图是空的，标注从 linux/amd64 的视图读。"""
     got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=_given("novaact"), arch=arch)
     assert got == WorkerExit(0, "::notice::镜像 img:gate 上的两个镜像标注与构建参数相同\n", "")
-    assert calls == _inspects("img:gate", view=view)
+    assert calls == _with_env(_inspects("img:gate", view=view), _given("novaact"))
 
 
 @pytest.mark.parametrize("case", list(_label_cases("novaact")))
@@ -754,7 +749,7 @@ def test_check_image_labels_fails_at_the_first_label_that_differs_from_its_build
     on_image, key, arg, actual, given = _label_cases("novaact")[case]
     got, calls = _run_readback(tmp_path, on_image, given=_given("novaact"))
     assert got == WorkerExit(1, "", _mismatch_line("img:gate", key, arg, actual, given))
-    assert calls == _inspects("img:gate", upto=key)
+    assert calls == _with_env(_inspects("img:gate", upto=key), _given("novaact"))
 
 
 @pytest.mark.parametrize("unset", ["WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES"])
@@ -791,7 +786,7 @@ def test_check_image_labels_cannot_compare_when_docker_cannot_read_the_image(tmp
     got, calls = _run_readback(tmp_path, _labels_written("novaact"), given=_given("novaact"), arch=arch,
                                docker_fails_at=(fails_at, _NO_SUCH_IMAGE))
     assert got == WorkerExit(2, "", _NO_SUCH_IMAGE + _UNREADABLE)
-    assert calls == _inspects("img:gate", view=view)[:reads]
+    assert calls == _with_env(_inspects("img:gate", view=view)[:reads], _given("novaact"))
 
 
 # 末尾换行那几格用的取值：脚本只比两边，取值不取自生产的常量
@@ -835,7 +830,7 @@ def test_check_image_labels_compares_the_trailing_newlines_too(tmp_path, on_imag
     """读回的取值连末尾的换行一并比：docker 在模板输出之后补一个换行，脚本只去掉这一个；构建参数一侧取环境变量的原值。两边都以一个
     换行结尾时相同，镜像上多一个或少一个末尾的换行都是不同、以 1 退出。整份比退出码、两个输出流与发给 docker 的调用。"""
     got, seen = _run_readback(tmp_path, on_image, given=given)
-    assert (got, seen) == (expected, calls)
+    assert (got, seen) == (expected, _with_env(calls, given))
 
 
 # ---- image_gate.sh：本机构建 -----------------------------------------------------------------------------------
@@ -850,7 +845,7 @@ def _run_gate(tmp_path: Path, engine: str, self_description: dict, *, labels_on_
     env["FAKE_ARCH"] = arch
     src = _dist(tmp_path, [_ARTIFACT[engine][0]] if artifacts is None else artifacts)
     got = process_exit(["bash", str(GATE), engine, str(src)], env=env, timeout=60)
-    seen = [json.loads(line) for line in contexts.read_text(encoding="utf-8").splitlines()] if contexts.exists() else []
+    seen = json_lines(contexts.read_bytes().decode("utf-8")) if contexts.exists() else []
     return got, _calls(log), seen, src
 
 
@@ -895,7 +890,7 @@ def test_image_gate_builds_the_install_stage_first_then_the_whole_file_with_both
     docker，构建之后读回两个标注。临时 context 活到第二遍构建结束、里面只有挑出的那一个产物，脚本退出时删去。"""
     got, calls, seen, _ = _run_gate(tmp_path, engine, _self_description(engine))
     assert got == WorkerExit(0, _gate_out(engine), "")
-    ctx = seen[0]["context"]
+    ctx = seen[0].value["context"]
     assert calls == _gate_calls(engine, ctx)
     assert seen == [{"context": ctx, "files": {_ARTIFACT[engine][0]: "artifact"}}] * 2
     assert not Path(ctx).exists(), "临时 context 在脚本退出时删去"
@@ -904,7 +899,7 @@ def test_image_gate_builds_the_install_stage_first_then_the_whole_file_with_both
 def test_image_gate_reads_the_labels_from_the_amd64_view_when_the_top_level_view_is_empty(tmp_path):
     got, calls, seen, _ = _run_gate(tmp_path, "novaact", _self_description("novaact"), arch="")
     assert got == WorkerExit(0, _gate_out("novaact"), "")
-    assert calls == _gate_calls("novaact", seen[0]["context"], view=("--platform", "linux/amd64"))
+    assert calls == _gate_calls("novaact", seen[0].value["context"], view=("--platform", "linux/amd64"))
 
 
 @pytest.mark.parametrize("engine", ["novaact", "midscene"])
@@ -914,14 +909,14 @@ def test_image_gate_fails_when_a_label_on_the_image_differs_from_its_build_arg(t
     got, calls, seen, _ = _run_gate(tmp_path, engine, _self_description(engine), labels_on_image=on_image)
     assert got == WorkerExit(1, _gate_out(engine, done=False),
                              _mismatch_line(f"gherkai-worker-{engine}:gate", key, arg, actual, given))
-    assert calls == _gate_calls(engine, seen[0]["context"], upto=key)
+    assert calls == _gate_calls(engine, seen[0].value["context"], upto=key)
 
 
 def test_image_gate_stops_before_the_final_build_when_labels_cannot_be_computed(tmp_path):
     got, calls, seen, _ = _run_gate(tmp_path, "novaact", _self_description("midscene"), labels_on_image={})
     assert got == WorkerExit(1, _gate_out("novaact", labels=False, done=False),
                              "::error::构建的是 novaact 的基础镜像，镜像里 worker 的能力自述写的引擎却是 'midscene'\n")
-    assert calls == _gate_calls("novaact", seen[0]["context"], final=False)
+    assert calls == _gate_calls("novaact", seen[0].value["context"], final=False)
 
 
 @pytest.mark.parametrize("found", [[], ["gherkai_worker_novaact-1.2.3-py3-none-any.whl",
@@ -1094,9 +1089,8 @@ def test_the_action_puts_the_local_artifact_into_a_context_under_runner_temp(tmp
         "ENGINE": engine, "SOURCE": "local", "ARTIFACT_DIR": str(dist), "WORKER_VERSION": "", "RUNNER_TEMP": str(runner_temp)},
         tmp_path)
     [ctx] = list(runner_temp.iterdir())
-    assert re.fullmatch(r"worker-context\.[A-Za-z0-9]{6}", ctx.name), ctx.name
-    assert (got, output, tree(ctx)) == (
-        WorkerExit(0, "", ""),
+    assert typed((ctx.name, got, output, tree(ctx))) == (
+        matching_text(r"worker-context\.[A-Za-z0-9]{6}"), WorkerExit(0, "", ""),
         f"context={ctx}\nbuild-args<<__BUILD_ARGS__\nWORKER_SOURCE=local\n{source_arg}\n__BUILD_ARGS__\n",
         {".": Dir(), staged: File(b"artifact")})
 
@@ -1134,15 +1128,22 @@ def _render(value: str, values: dict[str, str]) -> str:
 @pytest.mark.parametrize("engine", ["novaact", "midscene"])
 def test_the_action_and_image_gate_build_the_same_stages_with_the_same_build_args_and_platform(tmp_path, engine):
     """构建那一步两边用的工具不同（build-push-action 与 docker build）、共用不了，这里对照它的参数：安装阶段名、构建参数（来源参数连同
-    取值，两个标注参数只给名字）、平台与 Dockerfile。action 一侧执行 source 步骤得到来源参数，再代入两遍 build-push-action 的输入。"""
+    取值，两个标注参数只给名字）、平台与 Dockerfile。action 一侧执行 source 步骤得到来源参数，再代入两遍 build-push-action 的输入。
+    source 步骤在 RUNNER_TEMP 下新建的临时目录名的 6 位后缀由 mktemp 随机取、输入固定不了，所以目录名按形态比，GITHUB_OUTPUT 的
+    context 一行与它对照；其余整份比。"""
     runner_temp = tmp_path / "runner-temp"
     runner_temp.mkdir()
     (tmp_path / "action").mkdir()
+    name, arg = _ARTIFACT[engine]
+    source = ["WORKER_SOURCE=local", f"{arg}={name}"]
     staged, output = _run_shell_step(_action_step("source"), {
-        "ENGINE": engine, "SOURCE": "local", "ARTIFACT_DIR": str(_dist(tmp_path / "action", [_ARTIFACT[engine][0]])),
+        "ENGINE": engine, "SOURCE": "local", "ARTIFACT_DIR": str(_dist(tmp_path / "action", [name])),
         "WORKER_VERSION": "", "RUNNER_TEMP": str(runner_temp)}, tmp_path)
-    assert staged == WorkerExit(0, "", "")
-    source_args = output.split("build-args<<__BUILD_ARGS__\n", 1)[1].removesuffix("__BUILD_ARGS__\n").rstrip("\n")
+    [ctx] = list(runner_temp.iterdir())
+    source_args = "\n".join(source)
+    assert typed((ctx.name, staged, output, tree(ctx))) == (
+        matching_text(r"worker-context\.[A-Za-z0-9]{6}"), WorkerExit(0, "", ""),
+        f"context={ctx}\nbuild-args<<__BUILD_ARGS__\n{source_args}\n__BUILD_ARGS__\n", {".": Dir(), name: File(b"artifact")})
     values = {"inputs.engine": engine, "inputs.source": "local", "steps.source.outputs.build-args": source_args}
     action_side = []
     for step_id in ("install", "build"):
@@ -1154,12 +1155,10 @@ def test_the_action_and_image_gate_build_the_same_stages_with_the_same_build_arg
     built, calls, _, _ = _run_gate(tmp_path, engine, _self_description(engine))
     assert built == WorkerExit(0, _gate_out(engine), "")
     gate_side = []
-    for argv in (c["argv"] for c in calls if c["argv"][0] == "build"):
+    for argv in (c.value["argv"] for c in calls if c.value["argv"][0] == "build"):
         gate_side.append((argv[argv.index("--target") + 1] if "--target" in argv else None, _build_arg_values(argv),
                           argv[argv.index("--platform") + 1], str(Path(argv[argv.index("-f") + 1]).relative_to(REPO))))
 
-    name, arg = _ARTIFACT[engine]
-    source = ["WORKER_SOURCE=local", f"{arg}={name}"]
     expected = [("worker-local", source, "linux/amd64", f"engines/{engine}/Dockerfile"),
                 (None, [*source, "WORKER_PROTOCOL_VERSION", "WORKER_CAPABILITIES"], "linux/amd64", f"engines/{engine}/Dockerfile")]
     assert action_side == expected
@@ -1466,7 +1465,7 @@ def _query_version_image(tmp_path: Path, docker: tuple[str, str, int] | None, *,
         path.insert(0, bindir)
     given = {"PATH": os.pathsep.join(str(p) for p in path), "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary), **(env or {})}
     got = process_exit(["bash", str(VERSION_IMAGE), *argv], cwd=tmp_path, timeout=60, env=worker_env(**given))
-    calls = [json.loads(line) for line in log.read_bytes().decode("utf-8").splitlines()] if log.exists() else []
+    calls = json_lines(log.read_bytes().decode("utf-8")) if log.exists() else []
     return got, out.read_bytes().decode("utf-8"), summary.read_bytes().decode("utf-8"), calls
 
 

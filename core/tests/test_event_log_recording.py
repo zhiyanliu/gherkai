@@ -3,11 +3,39 @@ launcher 共用 make_raw_sink。纯逻辑加真 SQLite 文件，绿即够。"""
 from __future__ import annotations
 
 import json
+import logging
+import sys
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 from gherkai_core.adapters.event_log import EventRecordingEngine, SqliteEventLog, make_raw_sink
 from gherkai_core.model import Job, Scenario, Step
+from gherkai_core.project import EventRecord, TaskExited
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import CallExit, Raised, call_exit, typed  # noqa: E402
+
+_LOG_FORMAT = "%(levelname)s:%(name)s:%(message)s"
+
+
+def _logging_with_level_and_name(fn: Callable[[], object]) -> Callable[[], object]:
+    """调用 fn 之前按 `_LOG_FORMAT` 配置根 logger：经 logging 写到标准错误的每一行带级别与 logger 名，经别的途径写出的没有这个前缀。"""
+
+    def call():
+        logging.basicConfig(format=_LOG_FORMAT)
+        return fn()
+
+    return call
+
+
+def _exit_record(scope_id: str, exit_code: int | None, *, truncation: str | None = None) -> EventRecord:
+    """读回的一条前台退出记录，每个字段都写出：前台的记录器不记超时标志、归因与退出时刻。"""
+    return EventRecord(scope_id=scope_id, kind="exit", seq=None, event=None, emit_ts=None, reason=None,
+                       exited=TaskExited(scope_id=scope_id, exit_code=exit_code, timed_out=False, reason=None, exited_at=None,
+                                         truncation=truncation))
 
 
 def _job(scope_id: str) -> Job:
@@ -91,23 +119,20 @@ def test_recording_engine_writes_the_exit_record_on_nonzero_exit_and_on_stop(tmp
     log = SqliteEventLog(tmp_path / "events.db")
     failing = _StubEngine([], exit_error=WorkerExitError(80, "worker 异常退出 returncode=80"))
     _h, events = EventRecordingEngine(failing, log).run_scope(_job("a"))
-    try:
-        list(events)
-    except WorkerExitError as e:
-        assert e.exit_code == 80
-    else:
-        raise AssertionError("应原样抛出 WorkerExitError")
-    assert [(r.scope_id, r.exited.exit_code) for r in log.records() if r.kind == "exit"] == [("a", 80)]
+    got = call_exit(list, events)
+    assert (got, got.value.error is failing.exit_error) == (
+        CallExit(Raised(WorkerExitError, "worker 异常退出 returncode=80"), "", ""), True)
+    assert typed(log.records()) == [_exit_record("a", 80)]
     stopped = _StubEngine([], handle=_StubHandle(rc=None))
     handle, events = EventRecordingEngine(stopped, log).run_scope(_job("b"))
     it = iter(events)
     it.close()  # schedule 停止后放弃迭代：不记
-    assert not [r for r in log.records() if r.kind == "exit" and r.scope_id == "b"]
-    handle.stop(5.0)
+    assert typed(log.records()) == [_exit_record("a", 80)]
+    assert call_exit(handle.stop, 5.0) == CallExit(None, "", "")
     assert stopped.handle.stopped == [5.0]
-    assert [(r.scope_id, r.exited.exit_code) for r in log.records() if r.kind == "exit" and r.scope_id == "b"] == [("b", -15)]
-    handle.stop(5.0)  # 再 stop 不重复记
-    assert len([r for r in log.records() if r.kind == "exit" and r.scope_id == "b"]) == 1
+    assert typed(log.records()) == [_exit_record("a", 80), _exit_record("b", -15)]
+    assert call_exit(handle.stop, 5.0) == CallExit(None, "", "")  # 再 stop 不重复记
+    assert typed(log.records()) == [_exit_record("a", 80), _exit_record("b", -15)]
 
 
 def test_recording_handle_waits_briefly_for_the_exit_code_when_stop_returns_before_the_process_is_reaped(tmp_path):
@@ -140,21 +165,18 @@ def test_recording_engine_overwrites_an_unknown_exit_code_with_the_real_one_from
     log = SqliteEventLog(tmp_path / "events.db")
     eng = _StubEngine([], exit_error=WorkerExitError(-9, "worker 被强制结束"), handle=_StubHandle(rc=None, rc_after_stop=None, rc_after_wait=None))
     handle, events = EventRecordingEngine(eng, log).run_scope(_job("k"))
-    handle.stop(0)
-    exits = lambda: [(r.scope_id, r.exited.exit_code) for r in log.records() if r.kind == "exit"]
-    assert exits() == [("k", None)]
-    with pytest.raises(WorkerExitError):
-        list(events)
-    assert exits() == [("k", -9)]
-    handle.stop(0)  # 再 stop：码已就位为 None 的 stub 会再给 None，不覆盖真码
-    assert exits() == [("k", -9)]
+    assert call_exit(handle.stop, 0) == CallExit(None, "", "")
+    assert typed(log.records()) == [_exit_record("k", None)]
+    got = call_exit(list, events)
+    assert (got, got.value.error is eng.exit_error) == (CallExit(Raised(WorkerExitError, "worker 被强制结束"), "", ""), True)
+    assert typed(log.records()) == [_exit_record("k", -9)]
+    assert call_exit(handle.stop, 0) == CallExit(None, "", "")  # 再 stop：码已就位为 None 的 stub 会再给 None，不覆盖真码
+    assert typed(log.records()) == [_exit_record("k", -9)]
 
 
-def test_an_exit_record_that_cannot_be_written_leaves_one_log_line_and_does_not_interrupt(caplog):
-    """退出记录写不进（磁盘写满）：前台的判定不读它，所以不打断执行、不抛出；记一行日志，点名 job、带原错误、说明判定不受影响。
-    先按未知码写、再用真码覆盖时两次都写不进，日志仍只有一行。"""
-    import logging
-
+def test_an_exit_record_that_cannot_be_written_leaves_one_log_line_and_does_not_interrupt():
+    """退出记录写不进（磁盘写满）：前台的判定不读它，所以不打断执行、不抛出；记一行 WARNING 级的日志，点名 job、带原错误、说明判定
+    不受影响。先按未知码写、再用真码覆盖时两次都写不进，日志仍只有一行。"""
     from gherkai_core.adapters.event_log.recording import _ExitRecorder
 
     attempts: list[int | None] = []
@@ -164,14 +186,16 @@ def test_an_exit_record_that_cannot_be_written_leaves_one_log_line_and_does_not_
             attempts.append(exit_code)
             raise OSError(28, "No space left on device")
 
-    caplog.set_level(logging.WARNING, logger="gherkai_core.adapters.event_log.recording")
     rec = _ExitRecorder(_FullLog(), "s", _StubHandle())
-    rec.record(None)
-    rec.record(-9)
+
+    def record_twice():
+        rec.record(None)
+        rec.record(-9)
+
+    assert call_exit(_logging_with_level_and_name(record_twice)) == CallExit(
+        None, "", "WARNING:gherkai_core.adapters.event_log.recording:job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；"
+                  "这次执行的判定不受影响\n")
     assert attempts == [None, -9]  # 用真码覆盖未知码的那一次照常尝试
-    [line] = [r for r in caplog.records if r.name == "gherkai_core.adapters.event_log.recording"]
-    assert line.levelno == logging.WARNING
-    assert line.getMessage() == "job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；这次执行的判定不受影响"
 
 
 def test_exit_recorder_serializes_the_stop_thread_and_the_event_thread(tmp_path):
@@ -219,28 +243,25 @@ def test_recording_engine_records_the_truncation_whichever_group_arrives_first(t
     """截断的异常经记录器交给 schedule 时，记录器先写下「事件流截断」一项连同截断的原因，再原样抛出同一个异常；退出信息在停止完成后
     写。两组可以先后到达——停止返回即写下退出码 0、之后读线程才读到坏行（前一次实测里库中因此没有截断的记录），或截断在先——库里两项
     都在，前台的退出记录不带超时标志。"""
+    from gherkai_core.errors import EventLineUnparseable
+
     log = SqliteEventLog(tmp_path / "events.db")
     failure = _unparseable("a")
     eng = _StubEngine([], exit_error=failure, handle=_StubHandle(rc=None, rc_after_stop=0))
     handle, events = EventRecordingEngine(eng, log).run_scope(_job("a"))
     if stop_first:
-        handle.stop(5.0)
-    with pytest.raises(type(failure)) as caught:
-        list(events)
-    assert caught.value is failure
+        assert call_exit(handle.stop, 5.0) == CallExit(None, "", "")
+        assert typed(log.records()) == [_exit_record("a", 0)]
+    got = call_exit(list, events)
+    assert (got, got.value.error is failure) == (CallExit(Raised(EventLineUnparseable, "worker 异常：事件行不是 JSON"), "", ""), True)
     if not stop_first:
-        [only_cut] = [r.exited for r in log.records() if r.kind == "exit"]
-        assert (only_cut.exit_code, only_cut.truncation) == (None, str(failure))  # 退出信息还没到：退出码未知
-        handle.stop(5.0)
-    [exit_rec] = [r.exited for r in log.records() if r.kind == "exit"]
-    assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.truncation) == (0, False, None, str(failure))
-    assert str(failure) == "worker 异常：事件行不是 JSON"
+        assert typed(log.records()) == [_exit_record("a", None, truncation="worker 异常：事件行不是 JSON")]  # 退出信息还没到：退出码未知
+        assert call_exit(handle.stop, 5.0) == CallExit(None, "", "")
+    assert typed(log.records()) == [_exit_record("a", 0, truncation="worker 异常：事件行不是 JSON")]
 
 
-def test_the_truncation_item_is_written_once_and_shares_the_single_log_line(caplog):
+def test_the_truncation_item_is_written_once_and_shares_the_single_log_line():
     """「事件流截断」一项只写一次；两组都写不进时日志合计只有一行（与退出信息共用「写不进只记一条日志」）。"""
-    import logging
-
     from gherkai_core.adapters.event_log.recording import _ExitRecorder
 
     attempts: list = []
@@ -254,15 +275,18 @@ def test_the_truncation_item_is_written_once_and_shares_the_single_log_line(capl
             attempts.append(("cut", reason))
             raise OSError(28, "No space left on device")
 
-    caplog.set_level(logging.WARNING, logger="gherkai_core.adapters.event_log.recording")
     rec = _ExitRecorder(_FullLog(), "s", _StubHandle())
-    rec.record_truncation("截断的那一句")
-    rec.record_truncation("另一句")
-    rec.record(None)
-    rec.record(-9)
+
+    def record_both_groups_twice():
+        rec.record_truncation("截断的那一句")
+        rec.record_truncation("另一句")
+        rec.record(None)
+        rec.record(-9)
+
+    assert call_exit(_logging_with_level_and_name(record_both_groups_twice)) == CallExit(
+        None, "", "WARNING:gherkai_core.adapters.event_log.recording:job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；"
+                  "这次执行的判定不受影响\n")
     assert attempts == [("cut", "截断的那一句"), ("exit", None), ("exit", -9)]
-    [line] = [r for r in caplog.records if r.name == "gherkai_core.adapters.event_log.recording"]
-    assert line.getMessage() == "job s 的结束状态写不进报告目录（[Errno 28] No space left on device）；这次执行的判定不受影响"
 
 
 def test_exit_recorder_serializes_the_truncation_item_and_the_exit_code(tmp_path):

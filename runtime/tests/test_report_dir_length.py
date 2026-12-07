@@ -8,22 +8,33 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-from gherkai_core.adapters.event_log.sqlite import DB_PATH_MAX_BYTES, SqliteEventLog
+from gherkai_core.adapters.event_log.sqlite import SqliteEventLog
+from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
-from gherkai_core.model import Job, JobResult, JobState, RunMeta, Scenario, Status, Step
+from gherkai_core.model import Job, JobResult, JobState, RunMeta, Scenario, ScopeStarted, Status, Step
 from gherkai_core.named_details import new_result_id
 from gherkai_core.persist import initial_run_state
+from gherkai_core.project import EventRecord, TaskExited
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, settle
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Dir, File, Link, tree  # noqa: E402
+from _exits import Dir, File, Link, Raised, matching_text, outcome, tree, typed  # noqa: E402
+
+# 本平台的边界检查答出的文件系统类型：共用夹具把取类型的那一步换成本平台清单的第一项
+_FS_TYPE = {"darwin": "apfs", "linux": "ext4"}.get(sys.platform)
+
+
+def _os_error(code: int, path: Path) -> Raised:
+    """内核对打开 path 答 code 时 os.open 抛出的异常：错误原文按本平台的 strerror 拼出。"""
+    return Raised(FileNotFoundError if code == errno.ENOENT else OSError, f"[Errno {code}] {os.strerror(code)}: {str(path)!r}")
 
 
 def _path_of(base: Path, total: int) -> Path:
@@ -49,7 +60,7 @@ def test_the_limit_is_the_events_db_path_limit_less_what_the_product_appends():
     assert compose.REPORT_DIR_MAX_BYTES == 470
     report_dir = "/" + "r" * (compose.REPORT_DIR_MAX_BYTES - 1)
     db = compose.events_db_path(report_dir, compose.new_run_id())
-    assert len(os.fsencode(str(db))) == DB_PATH_MAX_BYTES
+    assert len(os.fsencode(str(db))) == 504  # SQLite 按缺省构建时的库文件路径上限
 
 
 def test_a_whole_run_fits_under_a_report_dir_of_exactly_the_limit(tmp_path, monkeypatch, lock_holder):
@@ -75,24 +86,46 @@ def test_a_whole_run_fits_under_a_report_dir_of_exactly_the_limit(tmp_path, monk
     assert store.try_claim_job(run_id, "a", claimed_at=meta.created_at) is True
 
     db_path = compose.events_db_path(root, run_id)
-    assert len(os.fsencode(str(db_path))) == DB_PATH_MAX_BYTES
+    assert len(os.fsencode(str(db_path))) == 504  # SQLite 按缺省构建时的库文件路径上限
     log = SqliteEventLog(db_path)
     log.append_event("a", 1, '{"type":"scope_started","scopeId":"a","sessionId":"s"}', 1.0)
     log.record_exit("a", 0)
-    assert [r.kind for r in log.records()] == ["event", "exit"]
+    assert typed(log.records()) == [
+        EventRecord(scope_id="a", kind="event", seq=1, event=ScopeStarted(scope_id="a", session_id="s", type="scope_started"),
+                    emit_ts=1.0, exited=None, reason=None),
+        EventRecord(scope_id="a", kind="exit", seq=None, event=None, emit_ts=None,
+                    exited=TaskExited(scope_id="a", exit_code=0, timed_out=False, reason=None, exited_at=None, truncation=None),
+                    reason=None)]
 
     result_id = new_result_id()
     compose.local_result_store(root).save_job_result(run_id, result_id, JobResult(job=job_a, status=Status.PASSED))
     store.commit_job_states(run_id, [JobState("a", Status.PASSED, result_id=result_id)], ended_at=meta.created_at)
     lock_holder.close_all()
     r = settle.settle_run(settle.local_target(root), run_id, clock=compose.now, dry_run=False)
-    assert (r.outcome, r.report_written) == (settle.Outcome.SETTLED, True)
-    assert (root / run_id / "index.html").is_file()
+    assert typed(r) == settle.SettleResult(
+        run_id=run_id, outcome=settle.Outcome.SETTLED, reason=settle.Reason.ADVANCER_EXITED, definition=settle.DefinitionRead.READABLE,
+        deadline=datetime(2999, 1, 1, tzinfo=timezone.utc), definition_error=None, state_error=None,
+        boundary=run_dir.BoundaryCheck(verdict=run_dir.Boundary.INSIDE, requested=str(root / run_id), checked=str(root / run_id),
+                                       fs_type=_FS_TYPE, unknown_reason=None),
+        lock=run_dir.LockState.ACQUIRED, lock_error=None, report_written=True, report_missing=None)
+    # 判定明细、报告与清单都写成了（报告的内容由报告模块的用例核）
+    assert sorted(tree(root / run_id)) == [
+        ".", ".runstate.lock", "events.db", "index.html", "jobs", f"jobs/{result_id}.json", "manifest.json", "run_meta.json",
+        "run_state.json"]
 
-    lengths = {t: len(os.fsencode(t)) - len(os.fsencode(str(root))) for t in temps}
-    longest = max(lengths, key=lengths.get)
-    assert Path(longest).parent == root / run_id / "jobs" and lengths[longest] == 64, lengths
-    assert compose.REPORT_DIR_MAX_BYTES + lengths[longest] < os.pathconf(root, "PC_PATH_MAX")
+    # 原子写的临时文件，按写下的先后。名字里随机的部分（建 run 时的暂存目录、临时文件的后缀）每次不同，按形态比，长度是定的
+    suffix = r"\.[a-z0-9_]{8}\.tmp"
+    creating = r"\.gherkai-creating-[0-9a-f]{16}"
+    in_run = re.escape(run_id)
+    assert typed([os.path.relpath(t, root) for t in temps]) == [
+        matching_text(rf"{creating}/run_meta\.json{suffix}"), matching_text(rf"{creating}/run_state\.json{suffix}"),
+        matching_text(rf"{in_run}/run_state\.json{suffix}"), matching_text(rf"{in_run}/jobs/{result_id}\.json{suffix}"),
+        matching_text(rf"{in_run}/run_state\.json{suffix}"), matching_text(rf"{in_run}/run_state\.json{suffix}"),
+        matching_text(rf"{in_run}/manifest\.json{suffix}"), matching_text(rf"{in_run}/index\.html{suffix}")]
+    # 其中最长的是判定明细的那一个，比报告目录长 64 字节：「/」、23 字节的 run 标识、「/jobs/」、16 字节的标识、「.json」与 13 字节的
+    # 后缀。加上它仍在内核的整条路径上限之内
+    assert (len(os.fsencode(run_id)), len(os.fsencode(result_id))) == (23, 16)
+    assert compose.REPORT_DIR_MAX_BYTES + 64 < os.pathconf(root, "PC_PATH_MAX")
 
 
 def test_one_byte_more_than_the_limit_is_rejected_and_nothing_is_created(tmp_path):
@@ -111,9 +144,8 @@ def test_a_name_too_long_right_under_an_existing_dir_is_rejected(tmp_path):
     long = "n" * 256
     report_dir = tmp_path.resolve() / long / "reports"
     assert len(os.fsencode(str(report_dir))) <= compose.REPORT_DIR_MAX_BYTES
-    with pytest.raises(OSError) as e:
-        os.open(report_dir, os.O_RDONLY | os.O_DIRECTORY)
-    assert e.value.errno == errno.ENAMETOOLONG  # 前提：内核在这一层就答「名字太长」
+    # 前提：内核在这一层就答「名字太长」
+    assert outcome(os.open, report_dir, os.O_RDONLY | os.O_DIRECTORY) == _os_error(errno.ENAMETOOLONG, report_dir)
     assert compose.report_dir_too_long(report_dir) == compose.ReportDirNameTooLong(path=str(report_dir), name=long)
     assert tree(tmp_path) == {".": Dir()}
 
@@ -124,8 +156,8 @@ def test_a_name_too_long_under_a_parent_that_does_not_exist_yet_is_rejected(tmp_
     long = "n" * 256
     report_dir = tmp_path.resolve() / "missing" / long / "reports"
     assert len(os.fsencode(str(report_dir))) <= compose.REPORT_DIR_MAX_BYTES
-    with pytest.raises(FileNotFoundError):  # 前提：只打开整条路径查不出
-        os.open(report_dir, os.O_RDONLY | os.O_DIRECTORY)
+    # 前提：只打开整条路径查不出
+    assert outcome(os.open, report_dir, os.O_RDONLY | os.O_DIRECTORY) == _os_error(errno.ENOENT, report_dir)
     assert compose.report_dir_too_long(report_dir) == compose.ReportDirNameTooLong(path=str(report_dir), name=long)
     assert tree(tmp_path) == {".": Dir()}
 
@@ -135,9 +167,8 @@ def test_an_unrelated_symlink_of_the_same_name_under_the_existing_parent_does_no
     之下）。查的是这一层名字本身、不跟随链接：这个名字可用，检查放行。跟随的话得到的「名字太长」说的是链接的目标。"""
     base = tmp_path.resolve()
     os.symlink("x" * 256, base / "alias")
-    with pytest.raises(OSError) as e:
-        os.open(base / "alias", os.O_RDONLY | os.O_DIRECTORY)
-    assert e.value.errno == errno.ENAMETOOLONG  # 前提：跟随这个链接得到的是「名字太长」
+    # 前提：跟随这个链接得到的是「名字太长」
+    assert outcome(os.open, base / "alias", os.O_RDONLY | os.O_DIRECTORY) == _os_error(errno.ENAMETOOLONG, base / "alias")
     report_dir = base / "missing" / "alias" / "reports"
     assert compose.report_dir_too_long(report_dir) is None
     assert tree(tmp_path) == {".": Dir(), "alias": Link("x" * 256)}

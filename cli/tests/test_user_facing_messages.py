@@ -859,7 +859,6 @@ def test_event_protocol_samples_reach_what_they_claim():
     与按截断停的停止原因都取到了。"""
     from gherkai_core import project, run_deadline, wire
     from gherkai_core.adapters.event_log import ddb
-    from gherkai_deploy_aws.lambdas import reconciler
 
     fixed = {s.text for s in protocol_sentences.fixed_sentences()}
     assert {wire._NOT_UTF8, wire._NOT_JSON, wire._TOO_DEEP, wire._NUMBER_TOO_LONG} <= fixed, fixed
@@ -872,7 +871,7 @@ def test_event_protocol_samples_reach_what_they_claim():
     prefixes = ("truncated-stop: ", "truncated-noop: ", "truncated-converge: ", "truncated: ", "timeout-stop: ", "timeout-converge: ",
                 "timeout-noop: ")
     assert [p for p in prefixes if not any(line.startswith(p) for line in lines)] == []
-    assert any("没有全部停下" in line for line in lines) and reconciler._TRUNCATED_STOP_REASON in lines
+    assert any("没有全部停下" in line for line in lines) and "gherkai: the worker sent an invalid event; stopping its task" in lines
 
 
 @pytest.mark.parametrize("text, hit", [

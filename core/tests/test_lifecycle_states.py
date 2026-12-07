@@ -5,36 +5,65 @@
 """
 from __future__ import annotations
 
+import sys
 import threading
-
-import pytest
+from pathlib import Path
 
 from gherkai_core.model import (
     TERMINAL_STATUSES,
+    JobState,
+    RunState,
     ScenarioStarted,
     ScopeStarted,
     Status,
     StepDone,
+    Target,
     Votes,
     _STATUS_SEVERITY,
     severity,
 )
 from gherkai_core.model import Job, JobResult
 from gherkai_core.project import _aggregate
-from gherkai_core.run_status import RUN_ENDINGS, state_without_record
+from gherkai_core.run_status import state_without_record
 from gherkai_core.schedule import ScheduleOpts, schedule
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict
 from tests.fake_engine import CollectSink, FakeEngine, FakeResolver, FakeWorkerHandle
 from tests.test_schedule import _FakeTime, _job, _passing_events, _rm
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
+
+
+def _bare_result(job: Job, status: Status, *, session_id: str | None = None, error_type: str | None = None,
+                 message: str | None = None) -> JobResult:
+    """没有 scenario 结果、计量与产物的一份 JobResult（期望里用，存下再读回的用例也拿它作输入），各字段按关键字写全。"""
+    return JobResult(job=job, status=status, scenarios=[], session_id=session_id, total_tokens=None, total_time_worked_s=None,
+                     duration_ms=None, report_refs=(), error_type=error_type, message=message, sessions=[], device_observed_s=None,
+                     device_observed_missing=None)
+
+
+def _job_state(scope_id: str, status: Status, *, message: str | None = None) -> JobState:
+    """期望里没有会话、认领与明细标识的一份 JobState，各字段按关键字写全。"""
+    return JobState(scope_id=scope_id, status=status, session_id=None, claimed_at=None, result_id=None, message=message)
+
+
+# 期望里的 JobResult、JobState 与 RunState 经被测的同一个构造函数，构造时改写了某一项对两侧同样起作用：各用例要守的判定（状态、
+# 错误类型、说明）另从取回的值里取出，与字面量相比
+
+def _verdicts(results) -> list[tuple]:
+    """执行事实里各 job 的 (scope_id, 状态, 错误类型)，按先后。"""
+    return [(jr.scope_id, jr.status, jr.error_type) for jr in results]
+
 
 # ---- serialize round-trip 覆盖新态（ADR 0031 touch-point）----
 def test_new_states_round_trip():
-    # Status(str,Enum) 接受新字符串，JobResult round-trip 自动支持——补单测护住，免回归
+    # Status(str,Enum) 接受新字符串，JobResult 存下再读回与存下的那一份按值连同类型相同——补单测护住，免回归
+    job = Job(scope_id="s", scope_name="s", engine="midscene", scenarios=(), assertion_votes=1, timeout_s=300.0,
+              target=Target(device="desktop", ui_kind="web", app=None), device_request=None)
     for st in (Status.SKIPPED, Status.ABORTED, Status.PENDING, Status.RUNNING):
-        job = Job(scope_id="s", scope_name="s", engine="midscene", scenarios=(), timeout_s=300.0)
-        back = job_result_from_dict(job_result_to_dict(JobResult(job=job, status=st)))
-        assert back.status == st
+        sent = _bare_result(job, st)
+        back = job_result_from_dict(job_result_to_dict(sent))
+        assert typed((back, back.status)) == typed((sent, st))
 
 
 # ---- severity 数值序（ADR 0031 决定二）----
@@ -53,12 +82,8 @@ def test_severity_skipped_lightest_aborted_heaviest():
 
 def test_pending_running_have_no_severity():
     # 前置态不是判定结论，无 severity（查表即编程错误）
-    for st in (Status.PENDING, Status.RUNNING):
-        try:
-            severity(st)
-            assert False, f"{st} 不该有 severity"
-        except KeyError:
-            pass
+    for st, key in ((Status.PENDING, "<Status.PENDING: 'pending'>"), (Status.RUNNING, "<Status.RUNNING: 'running'>")):
+        assert outcome(severity, st) == Raised(KeyError, key), f"{st} 不该有 severity"
 
 
 # ---- 终态真源（ADR 0031 决定一·补末条）----
@@ -72,7 +97,8 @@ def test_terminal_statuses_is_everything_but_the_two_pre_terminal():
 
 def test_terminal_statuses_equals_severity_table_keys():
     # 恒等式（决定二：severity 只给终态定义）——漂移则 severity(新终态) KeyError 或前置态被误排序
-    assert TERMINAL_STATUSES == frozenset(_STATUS_SEVERITY)
+    terminal = frozenset({Status.PASSED, Status.FAILED, Status.ERROR, Status.SKIPPED, Status.ABORTED})
+    assert (TERMINAL_STATUSES, frozenset(_STATUS_SEVERITY)) == (terminal, terminal)
 
 
 # ---- _aggregate：scenario 判定到 job 判定的归约（ADR 0031 决定三「scenario 判定到 job 判定的归约是另一条路径」条）----
@@ -87,13 +113,11 @@ def test_aggregate_reduces_the_three_worker_states():
 
 def test_aggregate_rejects_empty_input_and_states_outside_the_three():
     # 判定集为空的情形终结函数先判 error，走不到这里；core 派生态与前置态不是 scenario 判定。两者都是调用方的错，抛出而不给一个取值
-    with pytest.raises(ValueError):
-        _aggregate([])
-    for extra in (Status.SKIPPED, Status.ABORTED, Status.PENDING, Status.RUNNING):
-        with pytest.raises(ValueError):
-            _aggregate([Status.PASSED, extra])
-        with pytest.raises(ValueError):
-            _aggregate([extra])
+    assert outcome(_aggregate, []) == Raised(ValueError, "scenario 判定集为空：终结函数应先把它判为 error")
+    for extra, name in ((Status.SKIPPED, "skipped"), (Status.ABORTED, "aborted"), (Status.PENDING, "pending"),
+                        (Status.RUNNING, "running")):
+        rejected = Raised(ValueError, f"scenario 判定只有 passed、failed、error 三态，现有 ['{name}']")
+        assert (outcome(_aggregate, [Status.PASSED, extra]), outcome(_aggregate, [extra])) == (rejected, rejected)
 
 
 # ---- fail-fast：排队没起 → 不启动、不进执行事实，由结束写记 SKIPPED（worker 从未 spawn）----
@@ -112,16 +136,22 @@ def test_fail_fast_queued_job_is_skipped():
         meta, FakeResolver(engine), CollectSink(),
         opts=ScheduleOpts(max_concurrency=1, fail_fast=True),
     )
-    assert [jr.scope_id for jr in ex.results] == ["crash"]  # queued 没有判出结果、不在执行事实里
-    assert ex.results[0].status == Status.ERROR      # 触发者：自身崩
-    assert ex.stopped_by == "fail-fast"              # 余下的 job 不再启动的来源
-    assert engine.run_count.get("queued") is None    # 关键：queued 的 worker 从未被 run_scope（没花钱）
+    # 执行事实里只有触发者 crash（自身崩），queued 没有判出结果；余下的 job 不再启动的来源是 fail-fast；
+    # 关键：queued 的 worker 从未被 run_scope（没花钱），只有 crash 起过一次
+    assert typed((ex.results, ex.stopped_by, engine.run_count, _verdicts(ex.results))) == typed((
+        (_bare_result(jobs[0], Status.ERROR, error_type="engine_error",
+                      message="worker 异常：fake worker crash 在第 0 个事件后崩溃；事件记录在这里中断，之后开过的远程会话可能没有记全，"
+                              "需要时请到控制台核对"),),
+        "fail-fast", {"crash": 1}, [("crash", Status.ERROR, "engine_error")]))
     # 由结束写记 skipped（没有记录时同一组作用），说明取 fail-fast 一行；run 级仍 error（crash 顶上去）
     state = state_without_record(meta, ex.results, ex.stopped_by, ended_at="t1")
     queued = state.jobs["queued"]
-    assert (queued.status, queued.message, queued.session_id) == (
-        Status.SKIPPED, RUN_ENDINGS["fail-fast"].skipped_message, None)
-    assert state.status == Status.ERROR
+    skipped = "fail-fast：其他 job 出错，本 job 没有启动"
+    assert typed((state, (state.status, queued.status, queued.message, queued.session_id))) == typed((RunState(
+        run_id="test-run", status=Status.ERROR,
+        jobs={"crash": _job_state("crash", Status.ERROR), "queued": _job_state("queued", Status.SKIPPED, message=skipped)},
+        started_at=None, ended_at="t1", high_water_mark=None, message="有 job 出错，余下的 job 不再启动（fail-fast）", claim_count=0),
+        (Status.ERROR, Status.SKIPPED, skipped, None)))
 
 
 # 死锁逃生用的宽松超时（秒）：远大于正常执行（~0.01s），仅防「放行信号因逻辑 bug 永不到来」时测试永久挂死。
@@ -198,13 +228,19 @@ def test_fail_fast_inflight_job_is_aborted():
     # 前置校验：victim 确被真正放行（crashed.set()，即 _stop_all 已 abort_flag.set()），而非死锁逃生超时——
     # 后者意味着「被放行 ⟺ abort_flag 已 set」耦合被超时旁路打破，此时 ABORTED 断言即便偶过也不可信。
     assert engine.gate_released, "victim 未被真正放行（crashed 超时），耦合被打破——测试环境异常，非有效断言"
-    victim_jr = next(jr for jr in ex.results if jr.scope_id == "victim")
-    assert engine.run_count.get("victim") == 1     # 已 spawn（区别于 skipped 的从未 spawn）
-    assert victim_jr.status == Status.ABORTED        # 运行到一半被 fail-fast 掐
-    assert victim_jr.error_type is None              # aborted 不带 errorType（不是引擎故障，是被叫停）
-    assert victim_jr.status != Status.ERROR          # 关键回归：被牵连中止绝不再记成 error（ADR 0031）
+    # victim 已 spawn（区别于 skipped 的从未 spawn），运行到一半被 fail-fast 掐：记 aborted、不带 errorType（不是引擎故障，是被叫停；
+    # 关键回归：被牵连中止绝不再记成 error，ADR 0031）
+    assert typed((ex.results, ex.stopped_by, engine.run_count, _verdicts(ex.results))) == typed((
+        (_bare_result(jobs[0], Status.ERROR, error_type="engine_error",
+                      message="worker 异常：crash 立刻崩；事件记录在这里中断，之后开过的远程会话可能没有记全，需要时请到控制台核对"),
+         _bare_result(jobs[1], Status.ABORTED, message="fail-fast：其他 job 失败，本 job 被中止")),
+        "fail-fast", {"crash": 1, "victim": 1}, [("crash", Status.ERROR, "engine_error"), ("victim", Status.ABORTED, None)]))
     # run 级仍 error（crash 顶上去）：两个 job 都有结果，run 状态按取法由它们算出
-    assert state_without_record(meta, ex.results, ex.stopped_by, ended_at="t1").status == Status.ERROR
+    state = state_without_record(meta, ex.results, ex.stopped_by, ended_at="t1")
+    assert typed((state, state.status)) == typed((RunState(
+        run_id="test-run", status=Status.ERROR,
+        jobs={"crash": _job_state("crash", Status.ERROR), "victim": _job_state("victim", Status.ABORTED)},
+        started_at=None, ended_at="t1", high_water_mark=None, message=None, claim_count=0), Status.ERROR))
 
 
 # ---- severity 完整传递序（ADR 0031 决定二）：一行锁定全序，抗中间调换回归 ----
@@ -276,9 +312,10 @@ def test_network_error_during_abort_is_aborted_not_network():
         return orig_stop(self, grace_period_s)
 
     FakeWorkerHandle.stop = stop_hook
+    jobs = [_job("crash"), _job("victim")]
     try:
         ex = schedule(
-            _rm([_job("crash"), _job("victim")]), FakeResolver(engine), CollectSink(),
+            _rm(jobs), FakeResolver(engine), CollectSink(),
             opts=ScheduleOpts(max_concurrency=2, fail_fast=True, grace_period_s=0.1),
         )
     finally:
@@ -286,9 +323,12 @@ def test_network_error_during_abort_is_aborted_not_network():
     # 前置校验：victim 确被真正放行（gate.set()），而非死锁逃生超时——后者意味着「被放行 ⟺ abort_flag 已 set」
     # 的耦合被超时旁路打破，此时下面的 ABORTED 断言即便偶然通过也不可信。锁定这一条，杜绝超时静默退化。
     assert engine.gate_released, "victim 未被真正放行（gate 超时），耦合被打破——测试环境异常，非有效断言"
-    victim_jr = next(jr for jr in ex.results if jr.scope_id == "victim")
-    assert victim_jr.status == Status.ABORTED          # abort 分支优先：不记成 network_error
-    assert victim_jr.error_type is None                # aborted 不带 errorType
+    # abort 分支优先：victim 记 aborted、不带 errorType，不记成 network_error
+    assert typed((ex.results, ex.stopped_by, _verdicts(ex.results))) == typed((
+        (_bare_result(jobs[0], Status.ERROR, error_type="engine_error",
+                      message="worker 异常：crash 崩 → set abort_flag；事件记录在这里中断，之后开过的远程会话可能没有记全，需要时请到控制台核对"),
+         _bare_result(jobs[1], Status.ABORTED, session_id="sess-v", message="fail-fast：其他 job 失败，本 job 被中止")),
+        "fail-fast", [("crash", Status.ERROR, "engine_error"), ("victim", Status.ABORTED, None)]))
 
 
 def test_network_error_during_timeout_is_timeout_not_aborted():
@@ -298,10 +338,12 @@ def test_network_error_during_timeout_is_timeout_not_aborted():
     # 单调时钟每读前进 10 秒（首事件的时长归约读一次），job_timeout=5 → 认领时刻约为 10 秒、截止时刻约为 15 秒，网络故障退出后的回判时
     # 墙钟已到 20 秒，必判超时
     ft = _FakeTime(step=10.0)
+    victim = _job("victim", timeout_s=5.0)
     ex = schedule(
-        _rm([_job("victim", timeout_s=5.0)]), FakeResolver(engine), CollectSink(),
+        _rm([victim]), FakeResolver(engine), CollectSink(),
         opts=ft.opts(network_retry=0),
     )
-    victim_jr = ex.results[0]
-    assert victim_jr.status == Status.ERROR
-    assert victim_jr.error_type == "timeout"           # 超时不被网络故障绕过、不归 aborted
+    # 超时不被网络故障绕过、不归 aborted
+    assert typed((ex.results, ex.stopped_by, _verdicts(ex.results))) == typed((
+        (_bare_result(victim, Status.ERROR, session_id="sess-v", error_type="timeout", message="job 超时（预算 5s，已中止）"),), None,
+        [("victim", Status.ERROR, "timeout")]))

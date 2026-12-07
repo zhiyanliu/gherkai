@@ -5,20 +5,25 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
 from gherkai_runtime import compose
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import typed  # noqa: E402
+
 
 def test_a_path_with_a_non_utf8_byte_is_refused_and_hanzi_are_not(tmp_path):
     bad = tmp_path.resolve() / "\udcff" / "reports"
-    assert compose.report_dir_not_utf8(bad) == compose.ReportDirNotUtf8(str(bad))
-    assert compose.report_dir_not_utf8(str(bad)) == compose.ReportDirNotUtf8(str(bad))
-    assert os.fsencode(compose.report_dir_not_utf8(bad).path) == os.fsencode(str(tmp_path.resolve())) + b"/\xff/reports"
-    assert compose.report_dir_not_utf8(tmp_path.resolve() / ("汉" * 100) / "reports") is None
-    assert compose.report_dir_not_utf8(tmp_path.resolve() / "plain reports") is None
+    got = [compose.report_dir_not_utf8(bad), compose.report_dir_not_utf8(str(bad)),
+           compose.report_dir_not_utf8(tmp_path.resolve() / ("汉" * 100) / "reports"),
+           compose.report_dir_not_utf8(tmp_path.resolve() / "plain reports")]
+    # 期望里的路径按文件系统编码恰是那一层非 UTF-8 的字节 0xff
+    assert os.fsencode(str(bad)) == os.fsencode(str(tmp_path.resolve())) + b"/\xff/reports"
+    assert typed(got) == [compose.ReportDirNotUtf8(path=str(bad)), compose.ReportDirNotUtf8(path=str(bad)), None, None]
 
 
 def test_the_check_only_looks_at_the_string(tmp_path, monkeypatch):
@@ -28,10 +33,9 @@ def test_the_check_only_looks_at_the_string(tmp_path, monkeypatch):
 
     for name in ("open", "lstat", "stat", "mkdir", "listdir", "scandir"):
         monkeypatch.setattr(os, name, touched)
-    assert compose.report_dir_not_utf8(tmp_path / "\udcff" / "reports") is not None
-    assert compose.report_dir_not_utf8(tmp_path / "reports") is None
+    got = [compose.report_dir_not_utf8(tmp_path / "\udcff" / "reports"), compose.report_dir_not_utf8(tmp_path / "reports")]
     monkeypatch.undo()
-    assert os.listdir(tmp_path) == []
+    assert (typed(got), os.listdir(tmp_path)) == ([compose.ReportDirNotUtf8(path=str(tmp_path / "\udcff" / "reports")), None], [])
 
 
 @pytest.mark.parametrize("over_the_limit", [False, True], ids=["within-the-limit", "over-the-limit"])
@@ -42,10 +46,7 @@ def test_the_length_check_and_this_one_do_not_raise_on_each_other(tmp_path, over
     if over_the_limit:
         path = path / ("d" * 200) / ("e" * 200)
         assert len(os.fsencode(str(path))) > compose.REPORT_DIR_MAX_BYTES
-    too_long = compose.report_dir_too_long(path)
-    if over_the_limit:
-        assert isinstance(too_long, compose.ReportDirPathTooLong) and too_long.path == str(path)
-    else:
-        assert too_long is None
-    assert compose.report_dir_not_utf8(path) == compose.ReportDirNotUtf8(str(path))
-    assert os.listdir(tmp_path) == []
+    got = (compose.report_dir_too_long(path), compose.report_dir_not_utf8(path))
+    too_long = (compose.ReportDirPathTooLong(path=str(path), total_bytes=len(os.fsencode(str(path))), limit_bytes=470)
+                if over_the_limit else None)
+    assert (typed(got), os.listdir(tmp_path)) == ((too_long, compose.ReportDirNotUtf8(path=str(path))), [])

@@ -6,8 +6,10 @@ reconciler 的执行编排（Stream 触发/CAS 真写/进程脱离）不在此�
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -15,12 +17,15 @@ from gherkai_core.model import (
     Cost,
     DeviceFarmRequest,
     Job,
+    JobOutcome,
     JobResult,
     JobState,
     RunMeta,
+    RunResult,
     RunState,
     Scenario,
     ScenarioDone,
+    ScenarioResult,
     ScopeDone,
     ScopeStarted,
     Status,
@@ -34,6 +39,13 @@ from gherkai_core.project import (DEADLINE_TIMEOUT_MESSAGE, PLATFORM_FAILED_EXIT
 from gherkai_core.run_status import RUN_ENDINGS, run_status_of, state_without_record
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
+
+# 要写终态的 job a 在事件快照里仍为执行中时 project_full 抛出的那一句
+_A_STILL_RUNNING = "要写终态的 job 'a' 在本次事件快照里仍为 running：本轮不存判定明细、等重放"
 
 
 def _job(scope_id: str, engine: str = "novaact") -> Job:
@@ -519,10 +531,15 @@ def test_a_truncated_job_without_an_exit_record_is_running_and_holds_its_slot():
     终态。只有截断记录的 job 也进求明细的投影：仍为执行中时不落明细（NonTerminalSnapshot）。"""
     from gherkai_core.project import NonTerminalSnapshot
 
-    assert project(_meta("a"), [_cloud_cut("a", 1)]).jobs["a"].status == Status.RUNNING
-    assert project(_meta("a"), [_cloud_cut("a", 1), _exit("a", 0)]).jobs["a"].status == Status.ERROR
-    with pytest.raises(NonTerminalSnapshot):
-        _full(_meta("a"), [_cloud_cut("a", 1)])
+    def only_a(status: Status) -> RunState:
+        """投影出的 run-1：只有 job a、它与 run 都是 status；截断记录不进 HWM。"""
+        return RunState(run_id="run-1", status=status, jobs={
+            "a": JobState(scope_id="a", status=status, session_id=None, claimed_at=None, result_id=None, message=None)},
+            started_at=None, ended_at=None, high_water_mark=0, message=None, claim_count=0)
+
+    assert typed(project(_meta("a"), [_cloud_cut("a", 1)])) == typed(only_a(Status.RUNNING))
+    assert typed(project(_meta("a"), [_cloud_cut("a", 1), _exit("a", 0)])) == typed(only_a(Status.ERROR))
+    assert outcome(_full, _meta("a"), [_cloud_cut("a", 1)]) == Raised(NonTerminalSnapshot, _A_STILL_RUNNING)
 
 
 def test_the_exit_records_truncation_wins_when_both_sources_appear():
@@ -547,9 +564,14 @@ def test_project_full_requires_the_claim_time_of_every_recorded_job():
     """有记录的 job 不带认领时刻时 project_full 报错，不回落到预算那一句说明（ADR 0054 决策二后台推进条「快照」）；没有记录的 job
     不需要认领时刻。"""
     recs = _passed_events("a") + [_exit("a", 0)]
-    with pytest.raises(ValueError, match="认领时刻"):
-        _full(_meta("a", "b"), recs, claimed_at={"b": _CLAIMED})
-    assert [jr.scope_id for jr in _full(_meta("a", "b"), recs, claimed_at={"a": _CLAIMED})] == ["a"]
+    assert outcome(_full, _meta("a", "b"), recs, claimed_at={"b": _CLAIMED}) == Raised(
+        ValueError, "要写终态的 job 'a' 缺少认领时刻，算不出超时时起作用的截止时刻")
+    meta = _meta("a", "b")
+    assert typed(_full(meta, recs, claimed_at={"a": _CLAIMED})) == typed([JobResult(
+        job=meta.jobs[0], status=Status.PASSED,
+        scenarios=[ScenarioResult(scenario_id="a:1", status=Status.PASSED, steps=[], duration_ms=None, report_refs=())],
+        session_id="sess-x", total_tokens=None, total_time_worked_s=None, duration_ms=0.0, report_refs=(), error_type=None,
+        message=None, sessions=[], device_observed_s=None, device_observed_missing=None)])
 
 
 def test_assembled_device_keys_follow_the_definition_when_the_device_job_has_no_detail():
@@ -608,8 +630,8 @@ def test_plan_next_never_expires_before_the_stop_start_time():
 def test_plan_next_past_stop_start_never_proposes_a_start():
     """已过停止启动的时刻（ADR 0054 决策二第 1 条）：不再提议 start；没有执行中的 job 而仍有 pending 时提议到期的结束写（同条第 3 条与
     后台推进条「决策」）。一个 job 都没有启动时同样提议它。"""
-    assert _plan(_state(a=Status.PASSED, b=_P, c=_P), past_stop_start=True) == [Action(kind="expire")]
-    assert _plan(_state(a=_P, b=_P), past_stop_start=True) == [Action(kind="expire")]
+    assert _plan(_state(a=Status.PASSED, b=_P, c=_P), past_stop_start=True) == [Action(kind="expire", scope_id=None)]
+    assert _plan(_state(a=_P, b=_P), past_stop_start=True) == [Action(kind="expire", scope_id=None)]
 
 
 def test_plan_next_past_stop_start_waits_for_running_jobs():
@@ -671,11 +693,9 @@ def test_exit_none_without_events_is_error_not_pending_nor_running():
 def test_project_full_refuses_non_terminal_snapshot():
     """要写终态的 job 在这一份事件快照里仍 running（只见 scope_started）即抛出、一份判定都不落，绝不把前置态写进 jobs/*.json（ADR 0031
     决定一·补「不变量的强制点在保存一个 job 的明细之前」）。"""
-    import pytest
     from gherkai_core.project import NonTerminalSnapshot
     recs = [_ev("a", 1, ScopeStarted(scope_id="a", session_id="s"))]
-    with pytest.raises(NonTerminalSnapshot):
-        _full(_meta("a"), recs)
+    assert outcome(_full, _meta("a"), recs) == Raised(NonTerminalSnapshot, _A_STILL_RUNNING)
 
 
 def test_run_duration_ms_from_run_state_timestamps():
@@ -703,31 +723,37 @@ def test_assemble_run_result_lists_every_job_with_its_record_state_and_optional_
     meta = _meta("a", "b", "c")
     a, b, c = meta.jobs
     details = [_detail(b, Status.PASSED, total_tokens=7), _detail(a, Status.PASSED, total_tokens=5)]  # 次序与运行定义不同
-    state = RunState(run_id="run-1", status=Status.ERROR, message="有 job 出错，余下的 job 不再启动（fail-fast）", jobs={
-        "a": JobState("a", Status.PASSED, session_id="s-a"),
-        "b": JobState("b", Status.ERROR),  # 运行态与明细不一致时以运行态为准
-        "c": JobState("c", Status.SKIPPED, message="fail-fast：其他 job 出错，本 job 没有启动"),
+    state = RunState(run_id="run-1", status=Status.ERROR, started_at=None, ended_at=None, high_water_mark=None,
+                     message="有 job 出错，余下的 job 不再启动（fail-fast）", claim_count=0, jobs={
+        "a": JobState(scope_id="a", status=Status.PASSED, session_id="s-a", claimed_at=None, result_id=None, message=None),
+        # 运行态与明细不一致时以运行态为准
+        "b": JobState(scope_id="b", status=Status.ERROR, session_id=None, claimed_at=None, result_id=None, message=None),
+        "c": JobState(scope_id="c", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                      message="fail-fast：其他 job 出错，本 job 没有启动"),
     })
     result = assemble_run_result(meta, state, details, duration_ms=12.5)
-    assert [o.scope_id for o in result.jobs] == ["a", "b", "c"]
-    assert [o.status for o in result.jobs] == [Status.PASSED, Status.ERROR, Status.SKIPPED]
-    assert [o.detail for o in result.jobs] == [details[1], details[0], None]
-    assert result.jobs[2].state.message == "fail-fast：其他 job 出错，本 job 没有启动"
-    assert result.details == [details[1], details[0]]  # 按运行定义的次序
-    assert (result.status, result.message, result.state) == (Status.ERROR, state.message, state)
-    assert (result.duration_ms, result.total_tokens, result.total_time_worked_s) == (12.5, 12, None)
-    assert (result.device_observed_s, result.device_observed_missing) == (None, None)
+    assert typed(result) == typed(RunResult(
+        run_meta=meta, state=state,
+        jobs=[JobOutcome(job=a, state=state.jobs["a"], detail=details[1]), JobOutcome(job=b, state=state.jobs["b"], detail=details[0]),
+              JobOutcome(job=c, state=state.jobs["c"], detail=None)],
+        duration_ms=12.5, total_tokens=12, total_time_worked_s=None, device_observed_s=None, device_observed_missing=None))
+    # 由字段派生的几项：run 级状态与说明取运行态，明细按运行定义的次序
+    assert typed((result.status, result.message, result.details)) == typed(
+        (Status.ERROR, "有 job 出错，余下的 job 不再启动（fail-fast）", [details[1], details[0]]))
 
 
 def test_assemble_run_result_ignores_details_outside_the_definition_and_requires_every_job_in_the_state():
     """不在运行定义里的明细不出现；运行定义里的 job 不在运行态里时抛 ValueError（运行态与运行定义不对应）。"""
     meta = _meta("a")
     ghost = _detail(_job("ghost"), Status.PASSED, total_tokens=99)
-    state = RunState(run_id="run-1", status=Status.ABORTED, jobs={"a": JobState("a", Status.SKIPPED)})
-    result = assemble_run_result(meta, state, [ghost], duration_ms=None)
-    assert [(o.scope_id, o.detail) for o in result.jobs] == [("a", None)] and result.total_tokens is None
-    with pytest.raises(ValueError, match="运行态里没有"):
-        assemble_run_result(_meta("a", "b"), state, [], duration_ms=None)
+    state = RunState(run_id="run-1", status=Status.ABORTED, started_at=None, ended_at=None, high_water_mark=None, message=None,
+                     claim_count=0, jobs={
+        "a": JobState(scope_id="a", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None, message=None)})
+    assert typed(assemble_run_result(meta, state, [ghost], duration_ms=None)) == typed(RunResult(
+        run_meta=meta, state=state, jobs=[JobOutcome(job=meta.jobs[0], state=state.jobs["a"], detail=None)], duration_ms=None,
+        total_tokens=None, total_time_worked_s=None, device_observed_s=None, device_observed_missing=None))
+    assert outcome(assemble_run_result, _meta("a", "b"), state, [], duration_ms=None) == Raised(
+        ValueError, "run run-1 的运行态里没有 job 'b'")
 
 
 def test_step_done_message_is_kept_in_step_result():

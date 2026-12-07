@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -18,9 +20,16 @@ from gherkai_worker_novaact import evidence as ev
 from gherkai_worker_novaact import run_scope as rs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import json_doc  # noqa: E402
+from _exits import (CallExit, Dir, Exit, File, Raised, call_exit, json_doc, json_lines, main_exit, matching, outcome,  # noqa: E402
+                    tree, typed)
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+# fixtures/nova_assert_traj.json 里那一帧的推理原文
+_ASSERT_THOUGHT = ("I am on the Wikipedia page for OpenAI. My task is to return whether the current page is the Wikipedia page for "
+                   "OpenAI. I can see the page title is 'OpenAI', and the page is from Wikipedia, so the current page is the Wikipedia "
+                   "page for OpenAI. My task is complete, and I have been asked to return a boolean indicating whether the current page "
+                   "is the Wikipedia page for OpenAI. I should return 'true'.")
 
 
 def _fixture(name: str) -> dict:
@@ -31,42 +40,48 @@ def _fixture(name: str) -> dict:
 def test_assert_fixture_maps_thought_result_url_vote():
     traj = _fixture("nova_assert_traj.json")
     rec = ev.ActRecord(index=0, prompt="当前页面是关于 OpenAI 的维基百科词条页", vote=False, time_worked_s=9.82)
-    act = ev.act_evidence(rec, traj)
-    assert len(act["frames"]) == 1
-    frame = act["frames"][0]
-    assert frame["thought"].startswith("I am on the Wikipedia page for OpenAI.")
-    assert frame["actions"] == []                       # think/return 都不算动作
-    assert frame["url"] == "https://en.wikipedia.org/wiki/OpenAI"
-    assert frame["screenshot"] is None                  # 未被截图策略选中前一律 null
-    assert act["result"] == {"value": "true"}           # return call 的 kwargs 原样
-    assert act["url"] == "https://en.wikipedia.org/wiki/OpenAI"  # 末 frame 的 active_url
-    assert act["vote"] is False                         # 票不从 result 反推（这里 result 看似为真、票记 no）
-    assert act["error"] is None and act["time_worked_s"] == 9.82
+    # think/return 都不算动作；未被截图策略选中前截图一律 null；result 是 return call 的 kwargs 原样；act 的 url 取末 frame 的
+    # active_url；票不从 result 反推（这里 result 看似为真、票记 no）
+    assert typed(ev.act_evidence(rec, traj)) == typed({
+        "index": 0, "prompt": "当前页面是关于 OpenAI 的维基百科词条页", "vote": False, "url": "https://en.wikipedia.org/wiki/OpenAI",
+        "frames": [{"url": "https://en.wikipedia.org/wiki/OpenAI", "thought": _ASSERT_THOUGHT, "actions": [], "screenshot": None}],
+        "result": {"value": "true"}, "error": None, "time_worked_s": 9.82})
 
 
 def test_prompt_is_worker_instruction_not_sdk_rewritten_one():
     """SDK 在 act_get 的 prompt 尾部追加了 jsonschema 样板 → evidence 必须用 worker 自己那串（ADR 0042 决策六防线 1）。"""
     traj = _fixture("nova_assert_traj.json")
     assert "jsonschema" in traj["prompt"]               # 真产物如此（漂移即此断言先红）
-    act = ev.act_evidence(ev.ActRecord(index=0, prompt="当前页面是关于 OpenAI 的维基百科词条页"), traj)
-    assert act["prompt"] == "当前页面是关于 OpenAI 的维基百科词条页"
-    assert "jsonschema" not in act["prompt"]
+    # 记录里没有耗时时取轨迹元数据里的那一项
+    assert typed(ev.act_evidence(ev.ActRecord(index=0, prompt="当前页面是关于 OpenAI 的维基百科词条页"), traj)) == typed({
+        "index": 0, "prompt": "当前页面是关于 OpenAI 的维基百科词条页", "vote": None, "url": "https://en.wikipedia.org/wiki/OpenAI",
+        "frames": [{"url": "https://en.wikipedia.org/wiki/OpenAI", "thought": _ASSERT_THOUGHT, "actions": [], "screenshot": None}],
+        "result": {"value": "true"}, "error": None, "time_worked_s": 9.82057785987854})
 
 
 # ---- 映射：动作 act（act：think + agentType + waitForPageToSettle + takeObservation，两 frame）----
 def test_act_fixture_maps_actions_by_name_and_last_frame_url():
     traj = _fixture("nova_act_traj.json")
-    act = ev.act_evidence(ev.ActRecord(index=1, prompt="在搜索框输入 OpenAI 并提交搜索"), traj)
-    assert len(act["frames"]) == 2
-    assert [a["name"] for a in act["frames"][0]["actions"]] == [
-        "agentType", "waitForPageToSettle", "takeObservation"]
-    assert act["frames"][0]["actions"][0]["args"]["value"] == "OpenAI"     # args 即 kwargs 原样透传
-    assert act["frames"][0]["url"] == "https://www.wikipedia.org/"
-    assert act["frames"][1]["actions"] == []                              # 末 frame 只有 think + return
-    assert act["result"] == {"value": ""}                                 # 末 frame 的 return
-    assert act["url"] == "https://en.wikipedia.org/wiki/OpenAI"           # 末 frame，不是首 frame
-    assert act["vote"] is None                                            # 动作 act 不投票
-    assert act["time_worked_s"] == pytest.approx(26.921343088150024)      # 容缺回落读 json 的 metadata
+    # args 即 kwargs 原样透传；末 frame 只有 think + return；act 的 url 取末 frame，不是首 frame；动作 act 不投票；耗时容缺回落读
+    # json 的 metadata
+    assert typed(ev.act_evidence(ev.ActRecord(index=1, prompt="在搜索框输入 OpenAI 并提交搜索"), traj)) == typed({
+        "index": 1, "prompt": "在搜索框输入 OpenAI 并提交搜索", "vote": None, "url": "https://en.wikipedia.org/wiki/OpenAI",
+        "frames": [
+            {"url": "https://www.wikipedia.org/",
+             "thought": ("I am on the Wikipedia page. My task is to search for OpenAI. I see a search bar at the top, but it is currently "
+                         "empty. I should type 'OpenAI' into the search bar to populate it and press enter to initiate the search."),
+             "actions": [{"name": "agentType",
+                          "args": {"value": "OpenAI", "box": "<box>480,490,514,892</box>", "pressEnter": '{"pressEnter": true}'}},
+                         {"name": "waitForPageToSettle", "args": {}},
+                         {"name": "takeObservation", "args": {}}],
+             "screenshot": None},
+            {"url": "https://en.wikipedia.org/wiki/OpenAI",
+             "thought": ("I am now on the Wikipedia page for OpenAI, which means my last action was successful. I have successfully "
+                         "searched for OpenAI. My task is complete, and I was not asked to provide any information, so I will empty "
+                         "return."),
+             "actions": [], "screenshot": None},
+        ],
+        "result": {"value": ""}, "error": None, "time_worked_s": 26.921343088150024})
 
 
 def test_real_output_has_is_return_false_everywhere_so_we_map_by_name():
@@ -92,10 +107,9 @@ def test_missing_trajectory_json_reads_as_none(tmp_path):
 
 def test_error_act_keeps_prompt_and_cost_with_empty_frames():
     rec = ev.ActRecord(index=0, prompt="点击登录", error="ActTimeoutError: 超时", time_worked_s=12.0)
-    act = ev.act_evidence(rec, None)
-    assert act["frames"] == [] and act["url"] is None and act["result"] is None
-    assert act["error"] == "ActTimeoutError: 超时"
-    assert act["prompt"] == "点击登录" and act["time_worked_s"] == 12.0
+    assert typed(ev.act_evidence(rec, None)) == typed({
+        "index": 0, "prompt": "点击登录", "vote": None, "url": None, "frames": [], "result": None, "error": "ActTimeoutError: 超时",
+        "time_worked_s": 12.0})
 
 
 # ---- 文档骨架：键名与 ADR 0042 决策一的 schema 逐字一致 ----
@@ -105,10 +119,17 @@ def test_step_evidence_schema_keys():
         keyword="Then", text="页面显示「登录成功」", status="failed", message="AI 断言未过多数票（0/1）：…",
         acts=[ev.ActRecord(index=0, prompt="页面显示「登录成功」", vote=False)],
         trajectories=[_fixture("nova_assert_traj.json")])
+    assert typed(doc) == typed({
+        "schema_version": 1, "engine": "novaact", "scope_id": "features/login.feature:6", "scenario_id": "features/login.feature:12",
+        "step_index": 2, "step": {"keyword": "Then", "text": "页面显示「登录成功」"}, "status": "failed",
+        "message": "AI 断言未过多数票（0/1）：…",
+        "acts": [{"index": 0, "prompt": "页面显示「登录成功」", "vote": False, "url": "https://en.wikipedia.org/wiki/OpenAI",
+                  "frames": [{"url": "https://en.wikipedia.org/wiki/OpenAI", "thought": _ASSERT_THOUGHT, "actions": [],
+                              "screenshot": None}],
+                  "result": {"value": "true"}, "error": None, "time_worked_s": 9.82057785987854}]})
+    # 键的先后也是 schema 的一部分（上一句的比较不比先后）
     assert list(doc) == ["schema_version", "engine", "scope_id", "scenario_id", "step_index",
                          "step", "status", "message", "acts"]
-    assert doc["schema_version"] == 1 and doc["engine"] == "novaact"
-    assert doc["step"] == {"keyword": "Then", "text": "页面显示「登录成功」"}
     assert list(doc["acts"][0]) == ["index", "prompt", "vote", "url", "frames", "result",
                                     "error", "time_worked_s"]
     assert list(doc["acts"][0]["frames"][0]) == ["url", "thought", "actions", "screenshot"]
@@ -117,13 +138,20 @@ def test_step_evidence_schema_keys():
 def test_missing_trajectory_for_an_act_is_tolerated():
     doc = ev.step_evidence(scope_id=None, scenario_id=None, step_index=0, keyword=None, text=None,
                            status="error", acts=[ev.ActRecord(index=0)], trajectories=[])
-    assert doc["acts"][0]["frames"] == []
+    assert typed(doc) == typed({
+        "schema_version": 1, "engine": "novaact", "scope_id": None, "scenario_id": None, "step_index": 0,
+        "step": {"keyword": None, "text": None}, "status": "error", "message": None,
+        "acts": [{"index": 0, "prompt": None, "vote": None, "url": None, "frames": [], "result": None, "error": None,
+                  "time_worked_s": None}]})
 
 
 # ---- 截图选择的上界（ADR 0042 决策一 截图策略）----
+_JPG = b"\xff\xd8\xff\xd9jpg"  # _synthetic 每一帧的图解码出的字节
+
+
 def _synthetic(n_frames: int, thought_at=()) -> dict:
     """n 帧的合成 trajectory：thought_at 里的帧带 think call，每帧都有可解的 data URL 图。"""
-    img = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xff\xd9jpg").decode()
+    img = "data:image/jpeg;base64," + base64.b64encode(_JPG).decode()
     steps = []
     for j in range(n_frames):
         calls = [{"name": "agentClick", "kwargs": {"box": f"<box>{j}</box>"}}]
@@ -131,6 +159,19 @@ def _synthetic(n_frames: int, thought_at=()) -> dict:
             calls.insert(0, {"name": "think", "kwargs": {"value": f"thought {j}"}})
         steps.append({"active_url": f"https://x/{j}", "image": img, "program": {"calls": calls}})
     return {"steps": steps}
+
+
+def _frames(n_frames: int, thought_at=(), screenshots: dict[int, str] | None = None) -> list[dict]:
+    """`_synthetic(n_frames, thought_at)` 在 evidence 里的各帧：screenshots 是被选中的帧到截图 URI，其余帧的截图为 null。"""
+    return [{"url": f"https://x/{j}", "thought": f"thought {j}" if j in thought_at else None,
+             "actions": [{"name": "agentClick", "args": {"box": f"<box>{j}</box>"}}], "screenshot": (screenshots or {}).get(j)}
+            for j in range(n_frames)]
+
+
+def _evidence_json(doc: dict) -> File:
+    """目录快照里期望的 evidence.json：按 JSON 读出与 doc 整份相等。缩进与键的先后不在比较之内，读 evidence 的一方拿到的是值。"""
+    return File(matching("按 JSON 读出与期望的文档整份相等的 evidence.json",
+                         lambda data: json_doc(data.decode("utf-8"), end="") == doc))
 
 
 def _picks(status: str, trajs) -> list[tuple[int, int]]:
@@ -141,64 +182,60 @@ def _picks(status: str, trajs) -> list[tuple[int, int]]:
 
 
 def test_passed_step_keeps_only_last_frame_per_act():
-    assert _picks("passed", [_synthetic(5, thought_at=(1, 4)), _synthetic(3, thought_at=(0,))]) == [(0, 4), (1, 2)]
+    assert typed(_picks("passed", [_synthetic(5, thought_at=(1, 4)), _synthetic(3, thought_at=(0,))])) == [(0, 4), (1, 2)]
 
 
 def test_failed_step_takes_last_frame_and_first_frame_with_thought():
-    assert _picks("failed", [_synthetic(5, thought_at=(1, 4))]) == [(0, 4), (0, 1)]
+    assert typed(_picks("failed", [_synthetic(5, thought_at=(1, 4))])) == [(0, 4), (0, 1)]
 
 
 def test_error_step_uses_same_bounds_as_failed():
-    assert _picks("error", [_synthetic(3, thought_at=(2,))]) == [(0, 2)]  # 末帧即首个含 thought 帧 → 去重后一张
+    assert typed(_picks("error", [_synthetic(3, thought_at=(2,))])) == [(0, 2)]  # 末帧即首个含 thought 帧 → 去重后一张
 
 
 def test_no_thought_frames_yields_only_last_frame():
-    assert _picks("failed", [_synthetic(4)]) == [(0, 3)]
+    assert typed(_picks("failed", [_synthetic(4)])) == [(0, 3)]
 
 
 def test_failed_act_candidates_are_last_frame_and_first_thought_only():
     # Nova 侧候选恒 ≤ 2（末帧 + 首个含 thought 帧；第三项「出错帧」无对应物：抛错 act 无 json、frame 无出错标记），
     # 故 K=3 的截断分支在本引擎不可达——锁定候选集形状，候选若膨胀成「所有含 thought 帧」立刻变红。
-    picks = _picks("failed", [_synthetic(30, thought_at=tuple(range(30)))])
-    assert picks == [(0, 29), (0, 0)]
-    assert len(picks) <= ev.MAX_SHOTS_PER_ACT
+    assert typed((_picks("failed", [_synthetic(30, thought_at=tuple(range(30)))]), ev.MAX_SHOTS_PER_ACT)) == ([(0, 29), (0, 0)], 3)
 
 
 def test_per_step_cap_truncates_at_twelve():
-    picks = _picks("failed", [_synthetic(5, thought_at=(1, 4)) for _ in range(9)])  # 9 act 各 2 张、共 18 张候选
-    assert len(picks) == ev.MAX_SHOTS_PER_STEP == 12
-    assert picks[-1] == (5, 1)                       # 逐 act 依序取满即停（第 6 个 act 的第二张为止）
-    assert not any(i >= 6 for i, _ in picks)
+    # 9 act 各 2 张、共 18 张候选：逐 act 依序取满 12 张即停（第 6 个 act 的第二张为止）
+    assert typed((_picks("failed", [_synthetic(5, thought_at=(1, 4)) for _ in range(9)]), ev.MAX_SHOTS_PER_STEP)) == (
+        [(0, 4), (0, 1), (1, 4), (1, 1), (2, 4), (2, 1), (3, 4), (3, 1), (4, 4), (4, 1), (5, 4), (5, 1)], 12)
 
 
 def test_empty_frames_act_contributes_no_screenshot():
-    assert _picks("error", [None, _synthetic(2)]) == [(1, 1)]
+    assert typed(_picks("error", [None, _synthetic(2)])) == [(1, 1)]
 
 
 # ---- scenario 键：确定性、不二次撞名、不用显示名（ADR 0042 决策一）----
+# 键的末段是 scenario id 按 UTF-8 编码之后 sha256 的前 8 位，另算后写死
 def test_scenario_key_is_deterministic_and_escapes_separators():
-    k = ev.scenario_key("features/login.feature:12")
-    assert k == ev.scenario_key("features/login.feature:12")
-    assert "/" not in k and ":" not in k and " " not in k
+    assert [ev.scenario_key("features/login.feature:12"), ev.scenario_key("features/login.feature:12")] == [
+        "features-login.feature-12-9b62d555", "features-login.feature-12-9b62d555"]
 
 
 def test_scenario_key_no_collision_after_escaping():
     """转义会把这两个 id 压成同一串（uri 里的分隔符差异），短哈希把它们分开——撞了就会让 evidence 静默互相覆盖。"""
-    a = ev.scenario_key("features/login.feature:12")
-    b = ev.scenario_key("features-login.feature-12")
-    assert a != b
-    assert ev.scenario_key("a/b:1:2") != ev.scenario_key("a/b:1-2")
+    assert [ev.scenario_key(s) for s in ("features/login.feature:12", "features-login.feature-12", "a/b:1:2", "a/b:1-2")] == [
+        "features-login.feature-12-9b62d555", "features-login.feature-12-98a136c7", "a-b-1-2-41a7b066", "a-b-1-2-00459dde"]
 
 
 def test_scenario_key_survives_non_ascii_and_empty_ids():
-    assert ev.scenario_key("特性/登录.feature:12") != ev.scenario_key("特性/登录.feature:13")
-    assert ev.scenario_key("") and ev.scenario_key(None)     # 容缺：至少给出哈希段
-    assert ev.scenario_key("///") not in (".", "..", "")      # 不产出危险目录名
+    # 非 ASCII 的部分转义掉、靠哈希区分；空与缺省至少给出哈希段；只有分隔符的 id 不产出危险目录名
+    assert [ev.scenario_key(s) for s in ("特性/登录.feature:12", "特性/登录.feature:13", "", None, "///")] == [
+        "feature-12-6c36ad42", "feature-13-9cac21bc", "e3b0c442", "e3b0c442", "732c4e97"]
 
 
 def test_scenario_key_does_not_use_display_name():
     """同一份显示名可属不同 scenario（同文件重名 / @scope 跨文件合并）→ 键只由 id 派生。"""
-    assert ev.scenario_key("features/a.feature:3") != ev.scenario_key("features/b.feature:3")
+    assert [ev.scenario_key("features/a.feature:3"), ev.scenario_key("features/b.feature:3")] == [
+        "features-a.feature-3-d60b1753", "features-b.feature-3-153efae2"]
 
 
 # ---- 落盘：目录形态 + 截图文件名 + 只有被选中的 frame 带 URI ----
@@ -212,21 +249,22 @@ def test_write_step_evidence_layout_and_screenshots(tmp_path):
         acts=[ev.ActRecord(index=0, prompt="页面显示「登录成功」", vote=False,
                            trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    path = written.json_path
-    out = ev.step_dir(tmp_path, "features/login.feature:12", 2)
-    assert Path(path) == out / "evidence.json"
-    # 回传的截图清单就是真写下的那些（调用方拿它入队，ADR 0042 决策一）：与目录里的 .jpg 一一对应、顺序即帧序
-    assert [Path(x).name for x in written.screenshots] == ["act-0-frame-4.jpg", "act-0-frame-1.jpg"]
-    assert sorted(written.screenshots) == sorted(str(x) for x in out.glob("*.jpg"))
-    assert out.parent.parent == tmp_path / "evidence" and out.name == "step-2"
-    assert sorted(p.name for p in out.iterdir()) == [
-        "act-0-frame-1.jpg", "act-0-frame-4.jpg", "evidence.json"]
-    doc = json.loads(Path(path).read_text(encoding="utf-8"))
-    shots = [f["screenshot"] for f in doc["acts"][0]["frames"]]
-    assert shots[1].endswith("act-0-frame-1.jpg") and shots[4].endswith("act-0-frame-4.jpg")
-    assert shots[0] is None and shots[2] is None and shots[3] is None   # 未选中的 frame 仍留 thought/actions
-    assert doc["acts"][0]["frames"][0]["actions"][0]["name"] == "agentClick"
-    assert (out / "act-0-frame-4.jpg").read_bytes().startswith(b"\xff\xd8")
+    key = "features-login.feature-12-9b62d555"
+    out = f"{tmp_path}/evidence/{key}/step-2"
+    # 回传的截图清单就是真写下的那些（调用方拿它入队，ADR 0042 决策一）：与目录里的 .jpg 一一对应、顺序即选中的先后
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{out}/evidence.json",
+                                         screenshots=[f"{out}/act-0-frame-4.jpg", f"{out}/act-0-frame-1.jpg"])
+    # 只有选中的 frame 带截图 URI，未选中的 frame 仍留 thought/actions
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "features/login.feature:6",
+           "scenario_id": "features/login.feature:12", "step_index": 2, "step": {"keyword": "Then", "text": "页面显示「登录成功」"},
+           "status": "failed", "message": "AI 断言未过多数票（0/1）：页面显示「登录成功」",
+           "acts": [{"index": 0, "prompt": "页面显示「登录成功」", "vote": False, "url": "https://x/4",
+                     "frames": _frames(5, thought_at=(1, 4), screenshots={1: f"file://{out}/act-0-frame-1.jpg",
+                                                                          4: f"file://{out}/act-0-frame-4.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(tmp_path / "evidence")) == {
+        ".": Dir(), key: Dir(), f"{key}/step-2": Dir(), f"{key}/step-2/act-0-frame-1.jpg": File(_JPG),
+        f"{key}/step-2/act-0-frame-4.jpg": File(_JPG), f"{key}/step-2/evidence.json": _evidence_json(doc)}
 
 
 def test_undecodable_image_leaves_screenshot_null(tmp_path):
@@ -238,10 +276,16 @@ def test_undecodable_image_leaves_screenshot_null(tmp_path):
         status="failed", message=None,
         acts=[ev.ActRecord(index=0, prompt="t", vote=False, trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    doc = json.loads(Path(written.json_path).read_text(encoding="utf-8"))
-    assert doc["acts"][0]["frames"][0]["screenshot"] is None
-    assert not list(ev.step_dir(tmp_path, "sc:1", 0).glob("*.jpg"))
-    assert written.screenshots == []   # 没写下的图不入队（队列里不许有幻影文件）
+    # 没写下的图不入队（队列里不许有幻影文件）
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{tmp_path}/evidence/sc-1-32d3b688/step-0/evidence.json", screenshots=[])
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": "t"}, "status": "failed", "message": None,
+           "acts": [{"index": 0, "prompt": "t", "vote": False, "url": "https://en.wikipedia.org/wiki/OpenAI",
+                     "frames": [{"url": "https://en.wikipedia.org/wiki/OpenAI", "thought": _ASSERT_THOUGHT, "actions": [],
+                                 "screenshot": None}],
+                     "result": {"value": "true"}, "error": None, "time_worked_s": 9.82057785987854}]}
+    assert typed(tree(tmp_path / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 # SDK 轨迹里的非有限数：动作参数里标量、数组里、嵌套对象里各一，act 的返回值与元数据里的耗时各一。json.dumps 的缺省写法把它们写成 NaN、
@@ -304,7 +348,50 @@ def test_written_evidence_writes_lone_surrogates_from_the_trajectory_as_json_esc
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="输入", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
     text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
-    assert ('"thought": "看到😀和\\ud83d"' in text, '"\\udc00键": "输入"' in text) == (True, True)
+    # 文件的原文：两个代理项写成 JSON 转义，中文与表情照原样
+    assert text == (
+        '{\n'
+        '  "schema_version": 1,\n'
+        '  "engine": "novaact",\n'
+        '  "scope_id": "s",\n'
+        '  "scenario_id": "sc:1",\n'
+        '  "step_index": 0,\n'
+        '  "step": {\n'
+        '    "keyword": "When",\n'
+        '    "text": "输入"\n'
+        '  },\n'
+        '  "status": "passed",\n'
+        '  "message": null,\n'
+        '  "acts": [\n'
+        '    {\n'
+        '      "index": 0,\n'
+        '      "prompt": "输入",\n'
+        '      "vote": null,\n'
+        '      "url": "https://app.example/",\n'
+        '      "frames": [\n'
+        '        {\n'
+        '          "url": "https://app.example/",\n'
+        '          "thought": "看到😀和\\ud83d",\n'
+        '          "actions": [\n'
+        '            {\n'
+        '              "name": "agentType",\n'
+        '              "args": {\n'
+        '                "\\udc00键": "输入"\n'
+        '              }\n'
+        '            }\n'
+        '          ],\n'
+        '          "screenshot": null\n'
+        '        }\n'
+        '      ],\n'
+        '      "result": {\n'
+        '        "value": "ok"\n'
+        '      },\n'
+        '      "error": null,\n'
+        '      "time_worked_s": null\n'
+        '    }\n'
+        '  ]\n'
+        '}'
+    )
     assert json_doc(text, end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "输入"}, "status": "passed", "message": None,
@@ -329,17 +416,19 @@ def test_write_step_evidence_masks_tunnel_credentials(tmp_path):
         text=f'打开 "{cred}login"', status="failed", message=f"页面停在 {cred}home 未跳转",
         acts=[ev.ActRecord(index=0, prompt=f"确认 {cred}home 已加载", vote=False, trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    raw = Path(written.json_path).read_bytes().decode("utf-8")
-    assert "u1:p1@" not in raw
-    assert "***@" in raw
-    doc = json.loads(raw)
-    assert doc["step"]["text"] == '打开 "https://***@h.example/login"'
-    assert doc["message"] == "页面停在 https://***@h.example/home 未跳转"
-    act = doc["acts"][0]
-    assert act["prompt"] == "确认 https://***@h.example/home 已加载"
-    assert act["url"] == "https://***@h.example/home"
-    assert act["frames"][0]["url"] == "https://***@h.example/login"
-    assert act["frames"][1]["thought"] == "已打开 https://***@h.example/home"
+    out = f"{tmp_path}/evidence/sc-1-32d3b688/step-0"
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{out}/evidence.json", screenshots=[f"{out}/act-0-frame-1.jpg"])
+    assert json_doc(Path(written.json_path).read_bytes().decode("utf-8"), end="") == {
+        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+        "step": {"keyword": "Given", "text": '打开 "https://***@h.example/login"'}, "status": "failed",
+        "message": "页面停在 https://***@h.example/home 未跳转",
+        "acts": [{"index": 0, "prompt": "确认 https://***@h.example/home 已加载", "vote": False, "url": "https://***@h.example/home",
+                  "frames": [{"url": "https://***@h.example/login", "thought": None,
+                              "actions": [{"name": "agentClick", "args": {"box": "<box>0</box>"}}], "screenshot": None},
+                             {"url": "https://***@h.example/home", "thought": "已打开 https://***@h.example/home",
+                              "actions": [{"name": "agentClick", "args": {"box": "<box>1</box>"}}],
+                              "screenshot": f"file://{out}/act-0-frame-1.jpg"}],
+                  "result": None, "error": None, "time_worked_s": None}]}
 
 
 # 凭据的取值里夹着不成对的代理项（令牌本身是 ASCII，这样的取值只能是人为构造的）：frame 地址是 Device Farm Appium 端点，路径令牌里夹着
@@ -409,10 +498,6 @@ class _Sink(list):
         self.append(obj)
 
 
-def _done(sink):
-    return next(e for e in sink if e["type"] == "step_done")
-
-
 @pytest.fixture
 def logs_dir(tmp_path, monkeypatch):
     """注入产物落点（NOVA_LOGS_DIR），并重置 uploader 单例（no-op 路径：ref 报 file://、不连 AWS）。"""
@@ -431,54 +516,87 @@ def _write_traj(logs_dir: Path, name: str, doc: dict) -> str:
     return str(p)
 
 
+def _traj_ref(path: str, label: str = "trajectory") -> dict:
+    return {"kind": "trajectory", "ref": f"file://{path}", "label": label}
+
+
+def _evidence_ref(step_dir: str) -> dict:
+    return {"kind": "evidence", "ref": f"file://{step_dir}/evidence.json", "label": "evidence"}
+
+
 def test_step_done_carries_evidence_ref_appended_after_trajectory(logs_dir):
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(2, thought_at=(0,)))
     sink = _Sink()
-    assert rs._run_step(_Nova(traj=traj), "features/login.feature:12",
-                        {"index": 2, "keyword": "Then", "text": '"页面显示登录成功"'}, 1, sink,
-                        scope_id="features/login.feature:6") == "passed"
-    refs = _done(sink)["reportRefs"]
-    assert [r["kind"] for r in refs] == ["trajectory", "evidence"]   # 两者组合、不互相覆盖
-    assert refs[1]["label"] == "evidence"
-    doc = json.loads(Path(refs[1]["ref"][len("file://"):]).read_text(encoding="utf-8"))
-    assert doc["scope_id"] == "features/login.feature:6"
-    assert doc["scenario_id"] == "features/login.feature:12" and doc["step_index"] == 2
-    assert doc["status"] == "passed" and doc["step"]["keyword"] == "Then"
-    assert doc["acts"][0]["vote"] is True and doc["acts"][0]["prompt"] == "页面显示登录成功"
-    assert doc["acts"][0]["frames"][1]["screenshot"].endswith("act-0-frame-1.jpg")  # passed → 每 act 末帧一张
+    key = "features-login.feature-12-9b62d555"
+    out = f"{logs_dir}/evidence/{key}/step-2"
+    # trajectory 与 evidence 两者组合、不互相覆盖
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj), "features/login.feature:12",
+                            {"index": 2, "keyword": "Then", "text": '"页面显示登录成功"'}, 1, sink, scope_id="features/login.feature:6"),
+                  list(sink))) == (CallExit("passed", "", ""), [
+        {"type": "step_started", "scenarioId": "features/login.feature:12", "stepIndex": 2},
+        {"type": "step_done", "scenarioId": "features/login.feature:12", "stepIndex": 2, "status": "passed",
+         "votes": {"yes": 1, "total": 1}, "reportRefs": [_traj_ref(traj), _evidence_ref(out)]}])
+    # passed → 每 act 末帧一张
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "features/login.feature:6",
+           "scenario_id": "features/login.feature:12", "step_index": 2, "step": {"keyword": "Then", "text": '"页面显示登录成功"'},
+           "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "页面显示登录成功", "vote": True, "url": "https://x/1",
+                     "frames": _frames(2, thought_at=(0,), screenshots={1: f"file://{out}/act-0-frame-1.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), key: Dir(), f"{key}/step-2": Dir(), f"{key}/step-2/act-0-frame-1.jpg": File(_JPG),
+        f"{key}/step-2/evidence.json": _evidence_json(doc)}
 
 
 def test_failed_assertion_evidence_has_all_votes_and_message(logs_dir):
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     sink = _Sink()
-    assert rs._run_step(_Nova(traj=traj, value=False), "sc:1",
-                        {"index": 0, "keyword": "Then", "text": '"对吗"'}, 3, sink, scope_id="sc") == "failed"
-    doc = json.loads(Path(_done(sink)["reportRefs"][-1]["ref"][len("file://"):]).read_text(encoding="utf-8"))
-    assert doc["status"] == "failed" and doc["message"].startswith("AI 断言未过多数票（0/3）")
-    assert [a["index"] for a in doc["acts"]] == [0, 1, 2]           # N 票对应 N 个 act
-    assert all(a["vote"] is False for a in doc["acts"])
+    out = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj, value=False), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 3, sink,
+                            scope_id="sc"),
+                  list(sink))) == (CallExit("failed", "", ""), [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "failed", "votes": {"yes": 0, "total": 3},
+         "errorType": "assertion_failed", "message": 'AI 断言未过多数票（0/3）："对吗"',
+         "reportRefs": [_traj_ref(traj, "trajectory 1"), _traj_ref(traj, "trajectory 2"), _traj_ref(traj, "trajectory 3"),
+                        _evidence_ref(out)]}])
+    # N 票对应 N 个 act，每票都记 no；failed 的每个 act 取末帧与首个含 thought 的帧，这里是同一帧
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": '"对吗"'}, "status": "failed", "message": 'AI 断言未过多数票（0/3）："对吗"',
+           "acts": [{"index": i, "prompt": "对吗", "vote": False, "url": "https://x/0",
+                     "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{out}/act-{i}-frame-0.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None} for i in range(3)]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/act-1-frame-0.jpg": File(_JPG), "sc-1-32d3b688/step-0/act-2-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
-def test_long_failure_message_is_bounded_before_evidence_and_logged_once(logs_dir, capsys):
+def test_long_failure_message_is_bounded_before_evidence_and_logged_once(logs_dir):
     """AI 断言未过的说明拼进了 step 原文：超出事件的上限时在产 evidence 之前截断（ADR 0024「字段语义」节「单条事件的大小」条），
     evidence.json 冗余记下的说明与 step_done 的一致（ADR 0042 决策一）；完整说明只写一次日志（sink 那一次不再重复）。"""
-    import io
-    from gherkai_worker_novaact.lib.event_bounds import MESSAGE_MAX_BYTES
     from gherkai_worker_novaact.lib.event_sink import EventSink
 
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     text = '"页面显示' + "很长的断言" * 1000 + '"'
     out = io.StringIO()
     sink = EventSink(out=out, log=rs.log)
-    assert rs._run_step(_Nova(traj=traj, value=False), "sc:1", {"index": 0, "keyword": "Then", "text": text}, 1, sink,
-                        scope_id="sc") == "failed"
-    done = [json.loads(x) for x in out.getvalue().splitlines() if '"step_done"' in x][0]
-    assert len(done["message"].encode("utf-8")) <= MESSAGE_MAX_BYTES
-    assert done["message"].startswith("AI 断言未过多数票（0/1）：")
-    doc = json.loads(Path(done["reportRefs"][-1]["ref"][len("file://"):]).read_text(encoding="utf-8"))
-    assert doc["message"] == done["message"]
-    err = capsys.readouterr().err
-    assert err.count("完整说明：") == 1 and err.rstrip("\n").endswith(text), err[-200:]
+    full = f"AI 断言未过多数票（0/1）：{text}"  # 15050 字节
+    bounded = full[:2735]  # 8192 字节的上限之内放得下的整字符：前 2735 个字符共 8191 字节
+    step_dir = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
+    assert typed(call_exit(rs._run_step, _Nova(traj=traj, value=False), "sc:1", {"index": 0, "keyword": "Then", "text": text}, 1, sink,
+                           scope_id="sc")) == CallExit(
+        "failed", "", f"worker: scenario sc:1 的 step 0 的说明长 15050 字节，超过 8192 字节的上限，上报的说明只保留开头部分；完整说明：{full}\n")
+    assert json_lines(out.getvalue()) == [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "failed", "votes": {"yes": 0, "total": 1},
+         "reportRefs": [_traj_ref(traj), _evidence_ref(step_dir)], "errorType": "assertion_failed", "message": bounded}]
+    assert json_doc(Path(f"{step_dir}/evidence.json").read_bytes().decode("utf-8"), end="") == {
+        "schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+        "step": {"keyword": "Then", "text": text}, "status": "failed", "message": bounded,
+        "acts": [{"index": 0, "prompt": text[1:-1], "vote": False, "url": "https://x/0",
+                  "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{step_dir}/act-0-frame-0.jpg"}),
+                  "result": None, "error": None, "time_worked_s": None}]}
 
 
 def test_raised_act_evidence_records_error_with_empty_frames(logs_dir):
@@ -486,30 +604,37 @@ def test_raised_act_evidence_records_error_with_empty_frames(logs_dir):
     boom.metadata = type("M", (), {"time_worked_s": 3.5,
                                    "trajectory_file_path": str(logs_dir / "act_9_trajectory.json")})()
     sink = _Sink()
-    assert rs._run_step(_Nova(act_raises=boom), "sc:1",
-                        {"index": 1, "keyword": "When", "text": '"点击登录"'}, 1, sink, scope_id="sc") == "error"
-    doc = json.loads(Path(_done(sink)["reportRefs"][-1]["ref"][len("file://"):]).read_text(encoding="utf-8"))
-    assert doc["status"] == "error"
-    assert doc["acts"][0]["error"] == "RuntimeError: act 挂了"      # 抛出的异常 type: message
-    assert doc["acts"][0]["frames"] == [] and doc["acts"][0]["prompt"] == "点击登录"
-    assert doc["acts"][0]["time_worked_s"] == 3.5                   # 异常 metadata 仍带费用
+    # 发出的事件不在比较之内：SDK 报出的轨迹文件不存在时，本机给出指向这个文件的引用，云端上传失败、不给引用，两种方式的写法不一致，
+    # 这一项不写进期望
+    assert typed(call_exit(rs._run_step, _Nova(act_raises=boom), "sc:1", {"index": 1, "keyword": "When", "text": '"点击登录"'}, 1, sink,
+                           scope_id="sc")) == CallExit("error", "", "")
+    # act 的 error 是抛出的异常 type: message；异常的 metadata 仍带费用
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 1,
+           "step": {"keyword": "When", "text": '"点击登录"'}, "status": "error", "message": "RuntimeError: act 挂了",
+           "acts": [{"index": 0, "prompt": "点击登录", "vote": None, "url": None, "frames": [], "result": None,
+                     "error": "RuntimeError: act 挂了", "time_worked_s": 3.5}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-1": Dir(), "sc-1-32d3b688/step-1/evidence.json": _evidence_json(doc)}
 
 
 def test_deterministic_and_nav_steps_produce_no_evidence(logs_dir):
     sink = _Sink()
-    rs._run_step(_Nova(), "sc:1", {"index": 0, "keyword": "Given", "text": '"https://example.com"'},
-                 1, sink, scope_id="sc")
-    assert "reportRefs" not in _done(sink)
-    assert not (logs_dir / "evidence").exists()
+    assert typed((call_exit(rs._run_step, _Nova(), "sc:1", {"index": 0, "keyword": "Given", "text": '"https://example.com"'}, 1, sink,
+                            scope_id="sc"),
+                  list(sink), tree(logs_dir))) == (CallExit("passed", "", ""), [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed"}], {".": Dir()})
 
 
 def test_no_artifacts_skips_evidence(logs_dir, monkeypatch):
     monkeypatch.setenv("GHERKAI_NO_ARTIFACTS", "1")
     sink = _Sink()
-    rs._run_step(_Nova(traj=_write_traj(logs_dir, "a_trajectory.json", _synthetic(1))), "sc:1",
-                 {"index": 0, "keyword": "When", "text": '"做事"'}, 1, sink, scope_id="sc")
-    assert "reportRefs" not in _done(sink)
-    assert not (logs_dir / "evidence").exists()
+    traj = _write_traj(logs_dir, "a_trajectory.json", _synthetic(1))
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "When", "text": '"做事"'}, 1, sink, scope_id="sc"),
+                  list(sink), tree(logs_dir))) == (CallExit("passed", "", ""), [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed"}],
+        {".": Dir(), "a_trajectory.json": File(json.dumps(_synthetic(1)).encode("utf-8"))})
 
 
 def test_evidence_skipped_when_logs_dir_unset(monkeypatch, tmp_path):
@@ -517,13 +642,14 @@ def test_evidence_skipped_when_logs_dir_unset(monkeypatch, tmp_path):
     monkeypatch.delenv("GHERKAI_NO_ARTIFACTS", raising=False)
     monkeypatch.setattr(rs, "_uploader_singleton", None)
     sink = _Sink()
-    rs._run_step(_Nova(traj=None), "sc:1", {"index": 0, "keyword": "When", "text": '"做事"'}, 1, sink)
-    assert "reportRefs" not in _done(sink)
+    assert typed((call_exit(rs._run_step, _Nova(traj=None), "sc:1", {"index": 0, "keyword": "When", "text": '"做事"'}, 1, sink), list(sink))) == (
+        CallExit("passed", "", ""), [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+                                     {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed"}])
 
 
 # ---- best-effort（ADR 0042 决策二）：evidence 任一环失败 → 判定/事件照常、一行日志、无 evidence ref ----
 @pytest.mark.parametrize("status_case", ["passed", "failed", "error"])
-def test_evidence_failure_never_changes_verdict(logs_dir, monkeypatch, capsys, status_case):
+def test_evidence_failure_never_changes_verdict(logs_dir, monkeypatch, status_case):
     def _boom(**kwargs):
         raise OSError("磁盘满了")
 
@@ -535,16 +661,21 @@ def test_evidence_failure_never_changes_verdict(logs_dir, monkeypatch, capsys, s
         nova = _Nova(traj=traj, value=(status_case == "passed"))
         step = {"index": 0, "keyword": "Then", "text": '"对吗"'}
     sink = _Sink()
-    assert rs._run_step(nova, "sc:1", step, 1, sink, scope_id="sc") == status_case
-    done = _done(sink)
-    assert done["status"] == status_case                      # 判定不因 evidence 失败改变（不翻 engine_error）
-    assert all(r["kind"] != "evidence" for r in done.get("reportRefs", []))
-    err = capsys.readouterr().err
-    assert len([ln for ln in err.splitlines() if "本步证据未能保存" in ln]) == 1  # 只一行
-    assert "磁盘满了" in err
+    # 判定不因 evidence 失败改变（不翻 engine_error）
+    done = {
+        "passed": {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
+                   "reportRefs": [_traj_ref(traj)]},
+        "failed": {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "failed", "votes": {"yes": 0, "total": 1},
+                   "reportRefs": [_traj_ref(traj)], "errorType": "assertion_failed", "message": 'AI 断言未过多数票（0/1）："对吗"'},
+        "error": {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "error", "errorType": "engine_error",
+                  "message": "RuntimeError: boom"},
+    }[status_case]
+    assert typed((call_exit(rs._run_step, nova, "sc:1", step, 1, sink, scope_id="sc"), list(sink))) == (
+        CallExit(status_case, "", "本步证据未能保存（不影响本步判定）：OSError: 磁盘满了\n"),
+        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0}, done])
 
 
-def test_evidence_upload_failure_is_swallowed(logs_dir, monkeypatch, capsys):
+def test_evidence_upload_failure_is_swallowed(logs_dir, monkeypatch):
     """evidence.json 的即时上传失败也只丢 ref（to_report_ref 的「失败即抛」契约不动，兜法在调用方）。
 
     只让 evidence.json 那次上传失败：同 step 的 trajectory 上传仍按 ADR 0029 原规则（失败即抛 → step 变
@@ -562,10 +693,12 @@ def test_evidence_upload_failure_is_swallowed(logs_dir, monkeypatch, capsys):
     monkeypatch.setattr(rs, "_uploader_singleton", real)
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     sink = _Sink()
-    assert rs._run_step(_Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'},
-                        1, sink, scope_id="sc") == "passed"
-    assert all(r["kind"] != "evidence" for r in _done(sink).get("reportRefs", []))
-    assert "本步证据未能保存" in capsys.readouterr().err
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 1, sink,
+                            scope_id="sc"),
+                  list(sink))) == (CallExit("passed", "", "本步证据未能保存（不影响本步判定）：RuntimeError: s3 挂了\n"), [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
+         "reportRefs": [_traj_ref(traj)]}])
 
 
 def test_error_text_prefers_sdk_message_and_is_single_line():
@@ -579,7 +712,7 @@ def test_error_text_prefers_sdk_message_and_is_single_line():
 
     assert _error_text(ActTimeoutError()) == "ActTimeoutError: Timed out; try increasing the 'timeout' kwarg on the 'act' call"
     assert _error_text(RuntimeError("boom\nsecond line")) == "RuntimeError: boom"
-    assert _error_text(RuntimeError("x" * 500)).endswith("x" * 10) and len(_error_text(RuntimeError("x" * 500))) == len("RuntimeError: ") + 300
+    assert _error_text(RuntimeError("x" * 500)) == "RuntimeError: " + "x" * 300
     assert _error_text(RuntimeError("")) == "RuntimeError"
 
 
@@ -602,16 +735,24 @@ def test_screenshots_enqueued_only_after_step_done_emit(logs_dir, monkeypatch):
     monkeypatch.setattr(u, "enqueue", lambda paths: trace.append(("enqueue", list(paths))))
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(2, thought_at=(0,)))
     sink = _TracingSink(trace)
-    assert rs._run_step(_Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'},
-                        1, sink, scope_id="sc") == "passed"
-    assert [t[0] for t in trace] == ["emit", "emit", "enqueue"]   # step_started, step_done, 然后才入队
-    assert trace[1][1] == "step_done"
-    queued = trace[2][1]
-    # 入队的正是本步真写下的截图（绝对路径），与 evidence.json 里的 URI 同一批文件
-    doc = json.loads(Path(_done(sink)["reportRefs"][-1]["ref"][len("file://"):]).read_text(encoding="utf-8"))
-    uris = [f["screenshot"] for f in doc["acts"][0]["frames"] if f["screenshot"]]
-    assert queued and [f"file://{q}" for q in queued] == uris
-    assert all(Path(q).is_absolute() and Path(q).exists() for q in queued)
+    out = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
+    # step_started、step_done，然后才入队；入队的正是本步真写下的截图（绝对路径），与 evidence.json 里的 URI 同一批文件
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 1, sink,
+                            scope_id="sc"),
+                  trace, list(sink))) == (
+        CallExit("passed", "", ""),
+        [("emit", "step_started"), ("emit", "step_done"), ("enqueue", [f"{out}/act-0-frame-1.jpg"])],
+        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
+          "reportRefs": [_traj_ref(traj), _evidence_ref(out)]}])
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": '"对吗"'}, "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "对吗", "vote": True, "url": "https://x/1",
+                     "frames": _frames(2, thought_at=(0,), screenshots={1: f"file://{out}/act-0-frame-1.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-1.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 def test_no_enqueue_when_step_wrote_no_screenshot(logs_dir, monkeypatch):
@@ -620,9 +761,9 @@ def test_no_enqueue_when_step_wrote_no_screenshot(logs_dir, monkeypatch):
     u = rs._get_uploader()
     monkeypatch.setattr(u, "enqueue", lambda paths: trace.append(("enqueue", list(paths))))
     sink = _TracingSink(trace)
-    rs._run_step(_Nova(), "sc:1", {"index": 0, "keyword": "Given", "text": '"https://example.com"'},
-                 1, sink, scope_id="sc")
-    assert [t[0] for t in trace] == ["emit", "emit"]
+    assert typed((call_exit(rs._run_step, _Nova(), "sc:1", {"index": 0, "keyword": "Given", "text": '"https://example.com"'}, 1, sink,
+                            scope_id="sc"),
+                  trace)) == (CallExit("passed", "", ""), [("emit", "step_started"), ("emit", "step_done")])
 
 
 class _NovaRaisesAfterFirstVote:
@@ -647,14 +788,20 @@ def test_error_step_also_enqueues_only_after_emit(logs_dir, monkeypatch):
     monkeypatch.setattr(u, "enqueue", lambda paths: trace.append(("enqueue", list(paths))))
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(2, thought_at=(0,)))
     sink = _TracingSink(trace)
-    assert rs._run_step(_NovaRaisesAfterFirstVote(traj, RuntimeError("第二票挂了")), "sc:1",
-                        {"index": 0, "keyword": "Then", "text": '"对吗"'}, 2, sink, scope_id="sc") == "error"
-    assert [t[0] for t in trace] == ["emit", "emit", "enqueue"]   # step_started, step_done, 然后才入队
-    assert trace[1][1] == "step_done" and sink[-1]["status"] == "error"
-    assert trace[2][1], "已写下的截图仍要入队（error 出口不因异常丢掉字节）"
+    out = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
+    # 已写下的截图仍要入队（error 出口不因异常丢掉字节）：error 判定按 failed 的上界取末帧与首个含 thought 的帧
+    assert typed((call_exit(rs._run_step, _NovaRaisesAfterFirstVote(traj, RuntimeError("第二票挂了")), "sc:1",
+                            {"index": 0, "keyword": "Then", "text": '"对吗"'}, 2, sink, scope_id="sc"),
+                  trace, list(sink))) == (
+        CallExit("error", "", ""),
+        [("emit", "step_started"), ("emit", "step_done"),
+         ("enqueue", [f"{out}/act-0-frame-1.jpg", f"{out}/act-0-frame-0.jpg"])],
+        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "error", "errorType": "engine_error",
+          "message": "RuntimeError: 第二票挂了", "reportRefs": [_traj_ref(traj), _evidence_ref(out)]}])
 
 
-def test_enqueue_failure_never_changes_verdict(logs_dir, monkeypatch, capsys):
+def test_enqueue_failure_never_changes_verdict(logs_dir, monkeypatch):
     """入队本身抛（不该发生，但 best-effort 不留缺口，ADR 0042 决策二）→ 判定与事件照常、一行日志。"""
     u = rs._get_uploader()
 
@@ -664,12 +811,12 @@ def test_enqueue_failure_never_changes_verdict(logs_dir, monkeypatch, capsys):
     monkeypatch.setattr(u, "enqueue", _boom)
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     sink = _Sink()
-    assert rs._run_step(_Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'},
-                        1, sink, scope_id="sc") == "passed"
-    done = _done(sink)
-    assert done["status"] == "passed" and any(r["kind"] == "evidence" for r in done["reportRefs"])
-    err = capsys.readouterr().err
-    assert len([ln for ln in err.splitlines() if "未能排入上传队列" in ln]) == 1
+    assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 1, sink,
+                            scope_id="sc"),
+                  list(sink))) == (CallExit("passed", "", "本步证据截图未能排入上传队列（不影响本步判定）：RuntimeError: 队列坏了\n"), [
+        {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
+         "reportRefs": [_traj_ref(traj), _evidence_ref(f"{logs_dir}/evidence/sc-1-32d3b688/step-0")]}])
 
 
 # ---- 收尾排空（ADR 0042 决策一：scope 末 30s / 提前退出 6s，位置在会话释放之后、flush 之前）----
@@ -693,34 +840,28 @@ class _RecUploader:
         raise AssertionError("本用例不该走到 summary 上传")
 
 
-def test_drain_noop_when_uploader_never_used(monkeypatch, capsys):
+def test_drain_noop_when_uploader_never_used(monkeypatch):
     """零 evidence（单例还没造）→ 直接返回；且**不在退出路径上现造上传器**（半注入会 fail-loud 抛）。"""
     monkeypatch.setattr(rs, "_uploader_singleton", None)
     monkeypatch.setenv("ARTIFACT_S3_BUCKET", "bkt")
     monkeypatch.delenv("NOVA_LOGS_DIR", raising=False)
-    rs._drain_evidence_uploads(6.0, flush_follows=False)      # 不抛
-    assert rs._uploader_singleton is None
-    assert capsys.readouterr().err == ""
+    assert typed((call_exit(rs._drain_evidence_uploads, 6.0, flush_follows=False), rs._uploader_singleton)) == (CallExit(None, "", ""), None)
 
 
-def test_drain_logs_one_line_when_not_fully_drained(monkeypatch, capsys):
+def test_drain_logs_one_line_when_not_fully_drained(monkeypatch):
     """提前退出路径（其后不 flush）：超时提示只说已放弃与不影响什么——不承诺任何后续兜底（与 Midscene 同一句）。"""
     trace: list = []
     monkeypatch.setattr(rs, "_uploader_singleton", _RecUploader(trace, drained=False))
-    rs._drain_evidence_uploads(6.0, flush_follows=False)
-    assert trace == [("drain", 6.0)]
-    err = capsys.readouterr().err.splitlines()
-    assert len(err) == 1 and "部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）" in err[0]
-    assert "改由收尾统一上传" not in err[0]
+    assert typed((call_exit(rs._drain_evidence_uploads, 6.0, flush_follows=False), trace)) == (
+        CallExit(None, "", "部分证据截图未能在收尾预算内传完（已放弃，不影响判定结果；仍可看引擎原生报告）\n"), [("drain", 6.0)])
 
 
-def test_drain_timeout_before_flush_promises_flush_not_abandonment(monkeypatch, capsys):
+def test_drain_timeout_before_flush_promises_flush_not_abandonment(monkeypatch):
     """scope 末（其后紧跟整目录 flush）：超时不等于丢，提示只说改由收尾统一上传、不吓人。"""
     trace: list = []
     monkeypatch.setattr(rs, "_uploader_singleton", _RecUploader(trace, drained=False))
-    rs._drain_evidence_uploads(6.0, flush_follows=True)
-    err = capsys.readouterr().err.splitlines()
-    assert len(err) == 1 and "改由收尾统一上传" in err[0] and "已放弃" not in err[0]
+    assert typed((call_exit(rs._drain_evidence_uploads, 6.0, flush_follows=True), trace)) == (
+        CallExit(None, "", "部分证据截图未能在收尾预算内传完（剩余的改由收尾统一上传；判定与报告不受影响）\n"), [("drain", 6.0)])
 
 
 # ---- main() 三条收尾路径的接线（fake 掉 SDK：不建会话、零费用）----
@@ -735,7 +876,8 @@ class _FakeCm:
 
 
 class _FakeBrowserClient:
-    """BrowserClient 的替身：start 时调 on_start（置停止信号）或抛 raises（建连失败、无会话）；stop 记 ("session_stop",)。"""
+    """BrowserClient 的替身：start 记 ("session_start", 参数)，再调 on_start（置停止信号）或抛 raises（建连失败、无会话）；stop 记
+    ("session_stop",)。"""
 
     def __init__(self, on_start=None, raises=None, trace=None):
         self._on_start, self._raises, self._trace = on_start, raises, trace
@@ -743,9 +885,7 @@ class _FakeBrowserClient:
         self.identifier = None
 
     def start(self, **kw):
-        # 起会话只带请求名：没有 profile 配置、用默认浏览器标识，会话从干净状态起步（ADR 0028「Nova 会话由 worker 自己持有」）；
-        # 请求名的规则见 test_session_events.py
-        assert set(kw) == {"name"}, kw
+        self._trace.append(("session_start", kw))
         if self._raises is not None:
             raise self._raises
         if self._on_start:
@@ -757,8 +897,7 @@ class _FakeBrowserClient:
         return ("ws://fake", {})
 
     def stop(self):
-        if self._trace is not None:
-            self._trace.append(("session_stop",))
+        self._trace.append(("session_stop",))
         self.session_id = self.identifier = None
         return True
 
@@ -793,26 +932,40 @@ class _RaisingSink:
         pass
 
 
+_MAIN_RUN = "20260629T141207Z-a3f9c1"
+# job 行的必有键都要带；scenarios 空 → 只执行到收尾序列
+_MAIN_JOB = {"schemaVersion": 2, "scope": {"id": "x", "name": "x"}, "engine": "novaact", "scenarios": [], "assertionVotes": 1,
+             "timeoutS": None, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": None}
+# 起会话只带请求名：没有 profile 配置、用默认浏览器标识，会话从干净状态起步（ADR 0028「Nova 会话由 worker 自己持有」）；
+# 请求名的规则见 test_session_events.py
+_SESSION_START = ("session_start", {"name": f"gherkai:{_MAIN_RUN}:{hashlib.sha256(b'x').hexdigest()[:16]}:1:x"})
+_SESSION_STDERR = ("worker: AgentCore browser session started: sess-fake\n"
+                   "worker: AgentCore session sess-fake uses Nova Act session nova-sess-fake (trajectory directory name)\n")
+
+
 @pytest.fixture
 def main_fakes(monkeypatch, logs_dir):
-    """把 main() 的 SDK 面全 fake 掉（job 走 stdin、scenarios 空 → 只执行到收尾序列）。"""
+    """把 main() 的 SDK 面全 fake 掉（事件写到标准输出）。"""
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: None)
-    job = {"schemaVersion": 2, "scope": {"id": "x", "name": "x"}, "engine": "novaact", "scenarios": [], "assertionVotes": 1,
-           "timeoutS": None, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": None}  # job 行的必有键都要带
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"buffer": io.BytesIO(json.dumps(job).encode("utf-8") + b"\n")})())
+    monkeypatch.setattr(rs, "_stop_signum", None)  # 停止信号由用例经真实的信号处理函数送到；别的用例留下的信号号不带进来
     monkeypatch.setattr(rs, "ensure_workflow_definition", lambda *a, **k: None)
     monkeypatch.setattr(rs, "Workflow", lambda **k: _FakeCm())      # with wf: 用同一个上下文管理器形状
     monkeypatch.setattr(rs, "get_current_workflow", lambda: None)
     monkeypatch.setattr(rs, "set_current_workflow", lambda w: None)
     monkeypatch.setattr(rs, "NovaAct", lambda **k: _FakeNovaAct())
-    monkeypatch.setenv("RUN_ID", "20260629T141207Z-a3f9c1")  # 起 worker 的一方总会注入它（浏览器会话的请求名要用）
+    monkeypatch.setenv("RUN_ID", _MAIN_RUN)  # 起 worker 的一方总会注入它（浏览器会话的请求名要用）
     rs._stop.clear()
     yield monkeypatch
     rs._stop.clear()
 
 
-def _install_browser_client(monkeypatch, on_enter=None, raises=None, trace=None):
-    """装 AgentCore 会话面的替身：BrowserClient（Start / 取 CDP 连接头 / Stop）。"""
+def _main():
+    """以 job 模式从 worker 的入口执行一次：标准输入是 _MAIN_JOB 这一行。"""
+    return main_exit(rs.main, [], stdin=json.dumps(_MAIN_JOB).encode("utf-8") + b"\n")
+
+
+def _install_browser_client(monkeypatch, trace, on_enter=None, raises=None):
+    """装 AgentCore 会话面的替身：BrowserClient（Start / 取 CDP 连接头 / Stop），调用记进 trace。"""
     monkeypatch.setattr(rs, "BrowserClient", lambda region=None: _FakeBrowserClient(on_enter, raises=raises, trace=trace))
 
 
@@ -820,9 +973,16 @@ def test_scope_end_drains_before_flush(main_fakes, logs_dir):
     """正常完成：先有界排空队列（30s）、再整目录 flush（flush 只兜漏网的）。顺序反了就等于没有队列。"""
     trace: list = []
     main_fakes.setattr(rs, "_uploader_singleton", _RecUploader(trace))
-    _install_browser_client(main_fakes)
-    assert rs.main() == 0
-    assert trace == [("drain", rs.EVIDENCE_DRAIN_SCOPE_END_S), ("flush", str(logs_dir))]
+    _install_browser_client(main_fakes, trace)
+    got = _main()
+    assert typed((got.code, json_lines(got.out), got.err, trace)) == (
+        0,
+        [{"type": "session_opened", "scopeId": "x", "sessionId": "sess-fake", "name": "sess-fake", "origin": "created"},
+         {"type": "scope_started", "scopeId": "x", "sessionId": "sess-fake"},
+         {"type": "session_closed", "scopeId": "x", "sessionId": "sess-fake", "name": "sess-fake", "release": "confirmed"},
+         {"type": "scope_done", "scopeId": "x", "sessionId": "sess-fake"}],
+        _SESSION_STDERR,
+        [_SESSION_START, ("session_stop",), ("drain", 30.0), ("flush", str(logs_dir))])
 
 
 def test_stop_signal_path_drains_after_session_release(main_fakes):
@@ -832,13 +992,19 @@ def test_stop_signal_path_drains_after_session_release(main_fakes):
     main_fakes.setattr(rs, "_uploader_singleton", _RecUploader(trace))
 
     def _nova_then_stop(**k):
-        rs._stop.set()  # 停止信号在 NovaAct 连接建立时到达（Start 返回时就到达的情形不建 NovaAct 连接，见 test_session_events.py）
+        # 停止信号在 NovaAct 连接建立时到达（Start 返回时就到达的情形不建 NovaAct 连接，见 test_session_events.py）
+        rs._on_signal(signal.SIGTERM, None)
         return _FakeNovaAct(trace=trace)
 
     main_fakes.setattr(rs, "NovaAct", _nova_then_stop)
-    _install_browser_client(main_fakes, trace=trace)
-    assert rs.main() == 0
-    assert trace == [("nova_exit",), ("session_stop",), ("drain", rs.EVIDENCE_DRAIN_EXIT_S)]
+    _install_browser_client(main_fakes, trace)
+    got = _main()
+    assert typed((got.code, json_lines(got.out), got.err, trace)) == (
+        0,
+        [{"type": "session_opened", "scopeId": "x", "sessionId": "sess-fake", "name": "sess-fake", "origin": "created"},
+         {"type": "session_closed", "scopeId": "x", "sessionId": "sess-fake", "name": "sess-fake", "release": "confirmed"}],
+        _SESSION_STDERR + "worker: signal 15 received, cooperative stop — session shutdown complete\n",
+        [_SESSION_START, ("nova_exit",), ("session_stop",), ("drain", 6.0)])
 
 
 def test_network_exhausted_path_drains(main_fakes):
@@ -846,22 +1012,31 @@ def test_network_exhausted_path_drains(main_fakes):
     main_fakes.setattr(rs, "_uploader_singleton", _RecUploader(trace))
     main_fakes.setattr(rs, "_is_transient_network", lambda e, connecting=False: True)
     main_fakes.setattr(rs, "_backoff_interrupted", lambda attempt: False)
-    _install_browser_client(main_fakes, raises=OSError("dns 抖了"))
-    assert rs.main() == rs.EX_WORKER_NETWORK
-    assert trace == [("drain", rs.EVIDENCE_DRAIN_EXIT_S)]
+    _install_browser_client(main_fakes, trace, raises=OSError("dns 抖了"))
+    names = [f"gherkai:{_MAIN_RUN}:{hashlib.sha256(b'x').hexdigest()[:16]}:{n}:x" for n in (1, 2, 3, 4)]
+    assert typed((_main(), trace)) == (
+        Exit(80, "", "worker: 建连失败（attempt 1），退避后重试：dns 抖了\n"
+                     "worker: 建连失败（attempt 2），退避后重试：dns 抖了\n"
+                     "worker: 建连失败（attempt 3），退避后重试：dns 抖了\n"
+                     "worker: 建连重试耗尽（4 次），网络/SSL 瞬时故障：dns 抖了\n"
+                     "worker: connect retries exhausted, exiting with network code\n"),
+        [("session_start", {"name": name}) for name in names] + [("drain", 6.0)])
 
 
-def test_exception_path_drains_and_still_raises(main_fakes):
-    """异常退出路径（第三条）：会话已起后才抛异常 → 先释放会话（两个 __exit__）、再排空一次，异常仍原样冒泡。"""
+def test_exception_path_drains_and_still_raises(main_fakes, capsys):
+    """异常退出路径（第三条）：会话已起后才抛异常 → 先释放会话（两个 __exit__）、再排空一次，异常仍原样冒泡。
+
+    异常从入口冒出，真实进程里由解释器写回溯、以 1 退出；执行入口不仿真这一段，所以这里比冒出的异常，与它冒出之前两条流上写出的
+    全文（执行入口把它们写回测试进程的两条流，由 capsys 读回）。"""
     trace: list = []
     main_fakes.setattr(rs, "_uploader_singleton", _RecUploader(trace))
     main_fakes.setattr(rs, "_is_transient_network", lambda e, connecting=False: False)
     main_fakes.setattr(rs, "NovaAct", lambda **k: _FakeNovaAct(trace=trace))
     main_fakes.setattr(rs, "EventSink", type("E", (), {"from_env": staticmethod(lambda *, log: _RaisingSink(RuntimeError("会话炸了")))}))
-    _install_browser_client(main_fakes, trace=trace)
-    with pytest.raises(RuntimeError, match="会话炸了"):
-        rs.main()
-    assert trace == [("nova_exit",), ("session_stop",), ("drain", rs.EVIDENCE_DRAIN_EXIT_S)]
+    _install_browser_client(main_fakes, trace)
+    got = outcome(_main)
+    assert typed((got, trace, tuple(capsys.readouterr()))) == (
+        Raised(RuntimeError, "会话炸了"), [_SESSION_START, ("nova_exit",), ("session_stop",), ("drain", 6.0)], ("", _SESSION_STDERR))
 
 
 def test_error_text_redacts_before_truncation():
@@ -869,6 +1044,4 @@ def test_error_text_redacts_before_truncation():
     from gherkai_worker_novaact.run_scope import _error_text
     pad = "x" * 280
     e = RuntimeError(f"{pad} https://Ab12Cd34:XyZ09PqRsTuVw@h.ngrok.example/?lang=en")
-    out = _error_text(e)
-    assert "Ab12Cd34" not in out and "XyZ09" not in out
-    assert "https://***@" in out
+    assert _error_text(e) == f"RuntimeError: {pad} https://***@h.ngrok"

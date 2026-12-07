@@ -2,18 +2,17 @@
 
 别的 submit 用例把后台推进进程换成线程（`_inline_children`）；这里不换：submit 在测试进程里经 `cli_exit` 执行，`_start_background` 照常
 以 `-P`、新会话、`pass_fds` 与接在 fd 2 上的两条流起 `python -m gherkai_cli _reconcile`，子进程从继承来的环境里找 worker（指向本文件
-写下的假 worker），建 run、回报、改接日志、推进到 run 结束、生成报告、退出。用例等到 run 目录上的生命期锁放开（子进程退出时随之放开），
-再整份比对 submit 的出口、reconcile.log 的全文与 run 目录的整份快照。
+写下的假 worker），建 run、回报、改接日志、推进到 run 结束、生成报告、退出。用例整份比对 submit 的出口，等到 run 目录上的生命期锁
+放开（子进程退出时随之放开；出口比不上时同样等），再整份比对 reconcile.log 的全文与 run 目录的整份快照。
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import re
 import shlex
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from importlib import metadata
 from pathlib import Path
 
@@ -22,7 +21,7 @@ import pytest
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-from _exits import Exit, File, cli_exit, json_doc, matching, tree
+from _exits import Exit, File, cli_exit, json_doc, matching, matching_text, tree, typed
 from _fake_worker import FAKE_DETERMINISTIC_STEPS, FAKE_MIN_GRACE_S, FAKE_MODEL_ID
 
 _ECHO = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "echo_worker.py"
@@ -61,12 +60,12 @@ def _wait_for_the_advancer_to_exit(path: Path, timeout: float = 60.0) -> None:
         time.sleep(0.05)
 
 
-def _instant(after: "str | None" = None):
-    """按要素比的时刻：带时区的 ISO 8601 时刻文字，且不早于 `after`（时刻每次执行都不同）。"""
+def _instant(since: datetime, until: datetime):
+    """按要素比的时刻：带时区的 ISO 8601 时刻文字，落在 [since, until] 之内（时刻每次执行都不同）。"""
     def holds(text: str) -> bool:
         at = datetime.fromisoformat(text)
-        return at.tzinfo is not None and (after is None or at >= datetime.fromisoformat(after))
-    return matching("<时刻>" if after is None else f"<不早于 {after} 的时刻>", holds)
+        return at.tzinfo is not None and since <= at <= until
+    return matching(f"<{since.isoformat()} 与 {until.isoformat()} 之间的时刻>", holds)
 
 
 # 按要素比的耗时：非负的浮点数（耗时每次执行都不同）
@@ -86,10 +85,49 @@ def _record(entry: File):
     return json_doc(entry.data.decode("utf-8"), end="")
 
 
-def _report_body(entry: File) -> str:
-    """报告页 `<body>` 之后的全文，各处时长写成 `<时长>`（每次执行不同）；页头的样式表是排版，不在比较之内。"""
-    html = entry.data.decode("utf-8")
-    return re.sub(r'(墙钟 |<span class="t">)\d+\.\ds', r"\1<时长>", html[html.index("<body>"):])
+def _report_page(entry: File) -> str:
+    """报告页的全文，各处时长写成 `<时长>`（每次执行不同）。"""
+    return re.sub(r'(墙钟 |<span class="t">)\d+\.\ds', r"\1<时长>", entry.data.decode("utf-8"))
+
+
+def _page_head(run_id: str) -> str:
+    """报告页 `<body>` 之前的全文：标题带 run 标识，样式表按总状态取色（passed 是绿色）。"""
+    return ('<!doctype html>\n<html lang="zh"><head><meta charset="utf-8">\n'
+            f'<title>运行报告 {run_id}</title>\n'
+            '<style>\n'
+            '  body { font: 14px/1.5 -apple-system, system-ui, sans-serif; margin: 2rem; color: #1f2328; }\n'
+            '  h1 { font-size: 1.2rem; }\n'
+            '  h2 { font-size: 1rem; margin: 1.4rem 0 .5rem; }\n'
+            '  .summary { padding: .6rem .9rem; border-left: 4px solid #1a7f37; background: #f6f8fa; margin: 1rem 0; }\n'
+            '  .status { font-weight: 700; color: #1a7f37; text-transform: uppercase; }\n'
+            '  .job { margin: .8rem 0; padding: .5rem .8rem; border: 1px solid #e1e4e8; border-radius: 6px; }\n'
+            '  .jobhd b { text-transform: uppercase; font-size: .85em; }\n'
+            '  .jobmeta { color: #57606a; font-size: .85em; margin: .2rem 0 .3rem 1.1rem; }\n'
+            '  ul.scns, ul.steps { list-style: none; padding-left: 1.1rem; margin: .2rem 0; }\n'
+            '  ul.steps { padding-left: 1.6rem; }\n'
+            '  ul.scns li, ul.steps li { padding: .15rem 0; }\n'
+            '  .scn { color: #1f2328; }\n'
+            '  .stp { color: #57606a; }\n'
+            '  .t { color: #8c959f; font-size: .85em; }\n'
+            '  .votes { color: #0969da; font-size: .85em; }\n'
+            '  .err { color: #cf222e; font-size: .85em; }\n'
+            '  .note { color: #57606a; font-size: .85em; }\n'
+            '  .taint { color: #9a6700; font-size: .85em; }\n'
+            '  ul.refs { list-style: none; padding: 0; }\n'
+            '  ul.refs li { padding: .35rem 0; border-bottom: 1px solid #eee; }\n'
+            '  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .5rem; '
+            'vertical-align: middle; }\n'
+            '  .eng { color: #57606a; }\n'
+            '  .kind { color: #8250df; font-size: .85em; }\n'
+            '  code { background: #eff1f3; padding: .1rem .3rem; border-radius: 4px; }\n'
+            '  .empty { color: #57606a; }\n'
+            '  /* 判定明细树 ↔ 产物列表的双向关联：📎（树→产物）、↑（产物→树），点击平滑滚动 + 高亮落点 */\n'
+            '  .clip, .uplink { text-decoration: none; font-size: .85em; }\n'
+            '  .clip { color: #8250df; }\n'
+            '  .uplink { color: #57606a; }\n'
+            '  html { scroll-behavior: smooth; }\n'
+            '  :target { background: #fff8c5; border-radius: 4px; box-shadow: 0 0 0 4px #fff8c5; }\n'
+            '</style></head>\n')
 
 
 @pytest.mark.real_filesystem
@@ -100,21 +138,26 @@ def test_local_submit_starts_a_real_background_advancer_that_finishes_the_run(tm
     run 标识每次不同，按要素比。"""
     from gherkai_core.adapters.event_log import SqliteEventReader
     from gherkai_core.model import ScenarioDone, ScenarioStarted, ScopeDone, ScopeStarted, Status, StepDone
-    from gherkai_core.project import TaskExited
+    from gherkai_core.project import EventRecord, TaskExited
 
     _novaact_worker(tmp_path, monkeypatch)
     feature = tmp_path / "demo.feature"
     feature.write_text('Feature: demo\n  Scenario: s\n    When "打开首页"\n', encoding="utf-8")
     scope = f"{feature}:2"
     reports = tmp_path / "reports"
+    before = datetime.now(timezone.utc)
     got = cli_exit(["submit", str(feature), "--report-dir", str(reports)])
-    # run 标识每次不同，按要素比：建立时刻（UTC，到秒）接 6 位十六进制
-    assert re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}\n", got.out), got
+    # run 标识每次不同，按要素比：建立时刻（UTC，到秒）接 6 位十六进制；标准错误里的 run 标识与标准输出的是同一个
     run_id = got.out[:-1]
-    _wait_for_the_advancer_to_exit(reports / run_id)
+    try:
+        assert typed(got) == Exit(0, matching_text(r"\d{8}T\d{6}Z-[0-9a-f]{6}\n"),
+                                  "plan: 1 job(s)  (default_engine=novaact)\n已提交（本机后台推进中）。查进度："
+                                  f"gherkai status {run_id} --backend local --report-dir {reports.resolve()}\n")
+    finally:   # 比不上时也等后台推进进程退出，它不在用例结束之后还往 tmp_path 下写
+        _wait_for_the_advancer_to_exit(reports / run_id)
+    # 记录里的各个时刻都落在 submit 开始之前与后台推进进程退出之后的两次读钟之间
+    after = datetime.now(timezone.utc)
     records = tree(reports / run_id)
-    assert got == Exit(0, f"{run_id}\n", "plan: 1 job(s)  (default_engine=novaact)\n已提交（本机后台推进中）。查进度："
-                                         f"gherkai status {run_id} --backend local --report-dir {reports.resolve()}\n")
     state = _record(records["run_state.json"])
     result_id = state.value["jobs"][0]["result_id"]
     assert {name: type(entry).__name__ for name, entry in records.items()} == {
@@ -123,40 +166,50 @@ def test_local_submit_starts_a_real_background_advancer_that_finishes_the_run(tm
         "run_state.json": "File"}
     meta = _record(records["run_meta.json"])
     created = meta.value["created_at"]
+    since = datetime.fromisoformat(created)
     assert (records[".runstate.lock"], records["reconcile.log"]) == (File(b""), File(b""))
+    # 期限比创建时刻晚 1510 秒：这个 job 的预算 300 秒加上本机 submit 按 novaact 的停止宽限算出的尾段与一次性余量
     assert meta == {
         "schema_version": 2, "cli_version": metadata.version("gherkai"), "worker_protocol_version": 2,
-        "run_id": run_id, "created_at": _instant(), "deadline_at": _instant(created), "jobs": [_job(scope)],
-        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
-        "session_warmup_url": None}
-    # 期限比创建时刻晚 1510 秒：这个 job 的预算 300 秒加上本机 submit 按 novaact 的停止宽限算出的尾段与一次性余量
-    assert datetime.fromisoformat(meta.value["deadline_at"]) - datetime.fromisoformat(created) == timedelta(seconds=1510)
+        "run_id": run_id, "created_at": _instant(before, after), "deadline_at": (since + timedelta(seconds=1510)).isoformat(),
+        "jobs": [_job(scope)], "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None,
+        "worker_task_defs": None, "session_warmup_url": None}
     assert state == {
-        "detached": True, "run_id": run_id, "status": "passed", "started_at": _instant(created),
-        "ended_at": _instant(created), "high_water_mark": 5, "claim_count": 1,
-        "jobs": [{"scope_id": scope, "status": "passed", "session_id": "echo-sess", "claimed_at": _instant(created),
-                  "result_id": result_id}]}
-    assert re.fullmatch(r"[0-9a-f]{16}", result_id), result_id
+        "detached": True, "run_id": run_id, "status": "passed", "started_at": _instant(since, after),
+        "ended_at": _instant(since, after), "high_water_mark": 5, "claim_count": 1,
+        "jobs": [{"scope_id": scope, "status": "passed", "session_id": "echo-sess", "claimed_at": _instant(since, after),
+                  "result_id": matching_text(r"[0-9a-f]{16}")}]}
     assert _record(records[f"jobs/{result_id}.json"]) == {
         "job": _job(scope), "status": "passed", "duration_ms": _DURATION, "total_tokens": None, "total_time_worked_s": None,
         "session_id": "echo-sess", "error_type": None, "message": None, "report_refs": [],
         "scenarios": [{"scenario_id": scope, "status": "passed", "duration_ms": _DURATION, "report_refs": [],
                        "steps": [{"index": 0, "status": "passed", "duration_ms": None, "votes": None, "error_type": None,
                                   "message": None, "report_refs": [], "shortcircuited": False}]}]}
-    assert _record(records["manifest.json"]) == {"schema_version": 1, "run_id": run_id, "created_at": _instant(created),
+    assert _record(records["manifest.json"]) == {"schema_version": 1, "run_id": run_id, "created_at": _instant(since, after),
                                                "report_index": []}
-    events = SqliteEventReader(reports / run_id / "events.db").records()
-    # 到达时刻与退出时刻每次不同，不在比较之内；其余各项整份比对
-    assert [(r.scope_id, r.kind, r.seq, r.event, r.exited and dataclasses.replace(r.exited, exited_at=None), r.reason)
-            for r in events] == [
-        (scope, "event", 1, ScopeStarted(scope_id=scope, session_id="echo-sess"), None, None),
-        (scope, "event", 2, ScenarioStarted(scenario_id=scope), None, None),
-        (scope, "event", 3, StepDone(scenario_id=scope, step_index=0, status=Status.PASSED), None, None),
-        (scope, "event", 4, ScenarioDone(scenario_id=scope, status=Status.PASSED), None, None),
-        (scope, "event", 5, ScopeDone(scope_id=scope, session_id="echo-sess"), None, None),
-        (scope, "exit", None, None, TaskExited(scope_id=scope, exit_code=0, timed_out=False, exited_at=None), None)]
+    # 到达时刻与退出时刻每次不同，按要素比：都在创建时刻与后台推进进程退出之后那次读钟之间；其余各项整份比对
+    arrived = matching(f"<{created} 与 {after.isoformat()} 之间的到达时刻（秒）>",
+                       lambda value: type(value) is float and since.timestamp() <= value <= after.timestamp())
+    exited_at = matching(f"<{created} 与 {after.isoformat()} 之间的退出时刻>",
+                         lambda value: type(value) is datetime and value.tzinfo is not None and since <= value <= after)
+
+    def event(seq: int, payload) -> EventRecord:
+        return EventRecord(scope_id=scope, kind="event", seq=seq, event=payload, emit_ts=arrived, exited=None, reason=None)
+
+    assert typed(SqliteEventReader(reports / run_id / "events.db").records()) == [
+        event(1, ScopeStarted(scope_id=scope, session_id="echo-sess", type="scope_started")),
+        event(2, ScenarioStarted(scenario_id=scope, type="scenario_started")),
+        event(3, StepDone(scenario_id=scope, step_index=0, status=Status.PASSED, votes=None, cost=None, error_type=None,
+                          message=None, report_refs=(), type="step_done")),
+        event(4, ScenarioDone(scenario_id=scope, status=Status.PASSED, report_refs=(), type="scenario_done")),
+        event(5, ScopeDone(scope_id=scope, session_id="echo-sess", report_refs=(), status=None, error_type=None, message=None,
+                           type="scope_done")),
+        EventRecord(scope_id=scope, kind="exit", seq=None, event=None, emit_ts=None,
+                    exited=TaskExited(scope_id=scope, exit_code=0, timed_out=False, reason=None, exited_at=exited_at,
+                                      truncation=None),
+                    reason=None)]
     dot = '<span class="dot" style="background:#1a7f37"></span>'
-    assert _report_body(records["index.html"]) == (
+    assert _report_page(records["index.html"]) == _page_head(run_id) + (
         f'<body>\n<h1>运行报告</h1>\n<div class="summary">\n  <div>run_id: <code>{run_id}</code></div>\n'
         '  <div>总状态: <span class="status">passed</span> · 墙钟 <时长> · 成本 —</div>\n</div>\n<h2>判定明细（1 job）</h2>\n'
         f'<div class="job" id="node-j0"><div class="jobhd">{dot}<code>{scope}</code> <b>passed</b><div class="jobmeta">novaact · 墙钟 '

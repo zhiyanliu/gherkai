@@ -11,11 +11,12 @@ Local 专属、不在此。复用 test_stores 的 _sample_run/_initial_state 造
 """
 from __future__ import annotations
 
+import itertools
 import json
-import re
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,6 @@ import pytest
 from gherkai_core.errors import RunAlreadyExists
 from gherkai_core.model import JobState, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
-from gherkai_core.serialize import instant_from_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.test_stores import (
     _STATE_WRITES,
@@ -37,7 +37,7 @@ from tests.test_stores import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, Raised, aws_requests, outcome, typed  # noqa: E402
+from _exits import AwsRequest, Raised, aws_requests, json_doc, matching_text, outcome, typed  # noqa: E402
 
 
 # ---- create/load round-trip（对拍 test_run_store_create_load）----
@@ -45,21 +45,16 @@ def test_create_load_round_trip(ddb_run_store):
     r = _sample_run("run-1")
     ddb_run_store.create_run(r.run_meta, r.state)
 
-    # definition 读回
-    meta = ddb_run_store.load_run_meta("run-1")
-    assert meta is not None and meta.run_id == "run-1" and meta.created_at == "2026-06-29T00:00:00Z"
-    assert len(meta.jobs) == 2 and meta.jobs[0].scope_id == "features/wiki.feature:6"
-    # definition 深树完整重建（含 assertion_votes 非默认值）
-    assert meta.jobs[0].scenarios[0].steps[1].text == "搜索 OpenAI"
-    assert meta.jobs[0].assertion_votes == 3
-
+    # definition 读回：深树完整重建（含 assertion_votes 非默认值），与写入的相同
+    assert typed(ddb_run_store.load_run_meta("run-1")) == r.run_meta
     # 运行态读回（jobs 是 Map，按 scope_id 取）
-    state = ddb_run_store.load_run_state("run-1")
-    assert state is not None and state.status == Status.FAILED
-    j0 = state.jobs["features/wiki.feature:6"]
-    j1 = state.jobs["登录场景"]
-    assert j0.status == Status.PASSED and j0.session_id == "sess-1"
-    assert j1.status == Status.FAILED
+    assert typed(ddb_run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.FAILED,
+        jobs={"features/wiki.feature:6": JobState(scope_id="features/wiki.feature:6", status=Status.PASSED, session_id="sess-1",
+                                                  claimed_at=None, result_id=None, message=None),
+              "登录场景": JobState(scope_id="登录场景", status=Status.FAILED, session_id=None, claimed_at=None, result_id=None,
+                                  message=None)},
+        started_at=None, ended_at=None, high_water_mark=None, message=None, claim_count=0)
 
 
 def test_load_missing_returns_none(ddb_run_store):
@@ -89,37 +84,87 @@ def _jobs_object_keys(aws, run_id: str) -> list[str]:
     return sorted(o["Key"] for o in listed.get("Contents", []))
 
 
-def test_run_meta_deep_argument_round_trip_through_the_jobs_object(aws, ddb_run_store):
+# ---- 期望里的云端记录：随机段固定住之后，头、STATE 条目与 jobs 对象都写得出字面量 ----
+_SEGMENT = "0" * 32
+
+
+def _fixed_segments(monkeypatch, *segments: str) -> None:
+    """jobs 对象键的随机段换成依次给出的 segments，用完之后一直是最后一个：键与头里的 jobs_ref 写得出字面量。"""
+    from gherkai_core.adapters.run_store import jobs_object
+
+    given = itertools.chain(segments, itertools.repeat(segments[-1]))
+    monkeypatch.setattr(jobs_object, "_new_segment", lambda: next(given))
+
+
+def _key(run_id: str, segment: str = _SEGMENT) -> str:
+    """run_id 的 jobs 对象在随机段为 segment 时的键。"""
+    return f"definitions/{run_id}/{segment}.json"
+
+
+def _short_meta_json(run_id: str, **present) -> dict:
+    """创建时刻为 t、期限为 2026-01-01T01:00:00+00:00 的运行定义（`_deep_meta`、`_pending_run`、`_doc_meta`）写在头的 meta_json 里的
+    内容：run 级可省的各项除 present 给出的之外都没有值。"""
+    return {"schema_version": 2, "cli_version": None, "worker_protocol_version": 2, "run_id": run_id, "created_at": "t",
+            "deadline_at": "2026-01-01T01:00:00+00:00", "extra_http_headers": None, "max_concurrency": None, "steps_dir": None,
+            "worker_variant": None, "worker_task_defs": None, "session_warmup_url": None, **present}
+
+
+def _short_head(run_id: str, key: str, **present) -> dict:
+    """这类运行定义写下的头（meta_json 读成值，见 `_values`）：顶层的三个副本、指向 key 的 jobs_ref 与 meta_json。"""
+    return {"run_id": run_id, "item_type": "META", "schema_version": Decimal(2), "cli_version": None,
+            "deadline_at": "2026-01-01T01:00:00+00:00", "jobs_ref": f"s3://gherkai-artifacts/{key}",
+            "meta_json": _short_meta_json(run_id, **present)}
+
+
+def _pending_item(run_id: str, scope_ids: tuple[str, ...] = ("s",), *, started_at: str | None = "t") -> dict:
+    """create_run 写下的 STATE 条目：各 job 都 pending，认领计数与写入序号为 0；started_at 为 None 时没有这个属性。"""
+    item = {"run_id": run_id, "item_type": "STATE", "status": "pending", "status_group": "live", "claim_count": Decimal(0),
+            "write_seq": Decimal(0), "jobs": {s: {"status": "pending"} for s in scope_ids}}
+    if started_at is not None:
+        item["started_at"] = started_at
+    return item
+
+
+def _pending_state(run_id: str, scope_ids: tuple[str, ...] = ("s",), *, started_at: str | None = "t") -> RunState:
+    """各 job 都 pending、没有认领过的运行态读回。"""
+    return RunState(run_id=run_id, status=Status.PENDING,
+                    jobs={s: JobState(scope_id=s, status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None)
+                          for s in scope_ids},
+                    started_at=started_at, ended_at=None, high_water_mark=None, message=None, claim_count=0)
+
+
+# `_deep_meta` 的 job 列表写在 jobs 对象里的内容
+_DEEP_JOBS = [
+    {"scope_id": "features/表单.feature:3", "scope_name": "s", "engine": "midscene",
+     "scenarios": [{"id": "features/表单.feature:3", "name": "sc", "steps": [
+         {"index": 0, "keyword": "When", "text": "填表", "argument": {"kind": "dataTable", "rows": [["k", "v"], ["", "空cell"]]}},
+         {"index": 1, "keyword": "Then", "text": "看结果", "argument": {"kind": "docString", "content": "第一段正文\n多行\n内容"}},
+         {"index": 2, "keyword": "Then", "text": "再看", "argument": {"kind": "docString", "content": "同一 scenario 的第二段正文"}},
+     ]}],
+     "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None},
+]
+
+
+def test_run_meta_deep_argument_round_trip_through_the_jobs_object(aws, ddb_run_store, monkeypatch):
     """运行定义经 jobs 对象往返：读回的与写入的相同（空 cell、多行正文原样）；jobs 对象读回整份，与逐键写出的 job 列表相等，step
-    参数原样内联其中；头的 meta_json 里没有 jobs。"""
+    参数原样内联其中；头的 meta_json 里没有 jobs，也没有 step 正文。"""
+    _fixed_segments(monkeypatch, _SEGMENT)
     meta, state = _deep_meta("deep")
     ddb_run_store.create_run(meta, state)
 
-    assert ddb_run_store.load_run_meta("deep") == meta
-    [key] = _jobs_object_keys(aws, "deep")
-    body = aws["s3"].get_object(Bucket=aws["bucket"], Key=key)["Body"].read()
-    assert json.loads(body) == [
-        {"scope_id": "features/表单.feature:3", "scope_name": "s", "engine": "midscene",
-         "scenarios": [{"id": "features/表单.feature:3", "name": "sc", "steps": [
-             {"index": 0, "keyword": "When", "text": "填表", "argument": {"kind": "dataTable", "rows": [["k", "v"], ["", "空cell"]]}},
-             {"index": 1, "keyword": "Then", "text": "看结果", "argument": {"kind": "docString", "content": "第一段正文\n多行\n内容"}},
-             {"index": 2, "keyword": "Then", "text": "再看",
-              "argument": {"kind": "docString", "content": "同一 scenario 的第二段正文"}},
-         ]}],
-         "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None},
-    ]
-    head = aws["ddb"].Table(aws["table_name"]).get_item(Key={"run_id": "deep", "item_type": "META"})["Item"]
-    assert "jobs" not in json.loads(head["meta_json"])
-    assert "填表" not in head["meta_json"] and "空cell" not in head["meta_json"]
+    assert typed(ddb_run_store.load_run_meta("deep")) == meta
+    assert typed(_values(aws, "deep")) == (_short_head("deep", _key("deep")), _pending_item("deep", ("features/表单.feature:3",), started_at=None),
+                                           {_key("deep"): _DEEP_JOBS})
 
 
-def test_head_carries_the_top_level_attributes_and_does_not_grow_with_jobs(aws, ddb_run_store):
+def test_head_carries_the_top_level_attributes_and_does_not_grow_with_jobs(aws, ddb_run_store, monkeypatch):
     """头的顶层属性恰是键属性、三个副本、jobs_ref 与 meta_json；jobs_ref 指向 definitions/<run_id>/ 下的 jobs 对象；job 数从 1 到 200，
-    头的大小不变。"""
+    头只在 run 标识与 jobs 对象的键上不同，不随 job 数变大。"""
     import dataclasses
-    import re
 
     from gherkai_core.model import Job, Scenario, Step
+
+    _fixed_segments(monkeypatch, _SEGMENT)
 
     table = aws["ddb"].Table(aws["table_name"])
 
@@ -131,10 +176,10 @@ def test_head_carries_the_top_level_attributes_and_does_not_grow_with_jobs(aws, 
         return table.get_item(Key={"run_id": run_id, "item_type": "META"})["Item"]
 
     small, large = head_of("h-1", 1), head_of("h-200", 200)
-    assert set(small) == {"run_id", "item_type", "schema_version", "cli_version", "deadline_at", "jobs_ref", "meta_json"}
-    assert re.fullmatch(r"s3://gherkai-artifacts/definitions/h-1/[0-9a-f]{32}\.json", small["jobs_ref"])
-    assert small["jobs_ref"] == f"s3://{aws['bucket']}/{_jobs_object_keys(aws, 'h-1')[0]}"
-    assert len(small["meta_json"]) == len(large["meta_json"].replace("h-200", "h-1"))
+    assert (typed({**small, "meta_json": json_doc(small["meta_json"], end="")}),
+            typed({**large, "meta_json": json_doc(large["meta_json"], end="")})) == (
+        _short_head("h-1", _key("h-1")), _short_head("h-200", _key("h-200")))
+    assert (_jobs_object_keys(aws, "h-1"), _jobs_object_keys(aws, "h-200")) == ([_key("h-1")], [_key("h-200")])
 
 
 def _pending_full(run_id: str) -> RunState:
@@ -143,20 +188,19 @@ def _pending_full(run_id: str) -> RunState:
                     jobs={s: JobState(s, Status.PENDING) for s in ("features/wiki.feature:6", "登录场景")})
 
 
-def test_a_cloud_commit_record_reads_back_whole_as_written(aws, ddb_run_store):
+def test_a_cloud_commit_record_reads_back_whole_as_written(aws, ddb_run_store, monkeypatch):
     """云端建 run 写下的提交记录读回整份（ADR 0037 决策 7「机械护栏（暂不做）」的前提；形态见 ADR 0030 决定六「云端提交记录」条）：
     头的全部属性、头里 meta_json 的内容与 jobs 对象的内容，与逐键写出的字面量相等。头的三个顶层副本与 meta_json 里的同名键同值；jobs
-    对象的键在 definitions/<run_id>/ 下、带一段随机的 32 位十六进制，头的 jobs_ref 指向它。"""
+    对象的键在 definitions/<run_id>/ 下、带一段随机的 32 位十六进制（这里固定住），头的 jobs_ref 指向它。"""
+    _fixed_segments(monkeypatch, "0123456789abcdef" * 2)
     ddb_run_store.create_run(_full_meta("run-w"), _pending_full("run-w"))
-    [key] = _jobs_object_keys(aws, "run-w")
-    head = aws["ddb"].Table(aws["table_name"]).get_item(Key={"run_id": "run-w", "item_type": "META"}, ConsistentRead=True)["Item"]
-    body = aws["s3"].get_object(Bucket=aws["bucket"], Key=key)["Body"].read()
+    key = "definitions/run-w/0123456789abcdef0123456789abcdef.json"
     record = _full_meta_record("run-w")
     jobs = record.pop("jobs")
-    assert re.fullmatch(r"definitions/run-w/[0-9a-f]{32}\.json", key)
-    assert ({**head, "meta_json": json.loads(head["meta_json"])}, json.loads(body)) == (
-        {"run_id": "run-w", "item_type": "META", "schema_version": 2, "cli_version": "1.5.0",
-         "deadline_at": "2026-06-29T02:15:00+00:00", "jobs_ref": f"s3://gherkai-artifacts/{key}", "meta_json": record}, jobs)
+    head, _state, objects = _values(aws, "run-w")
+    assert (typed(head), typed(objects)) == (
+        {"run_id": "run-w", "item_type": "META", "schema_version": Decimal(2), "cli_version": "1.5.0",
+         "deadline_at": "2026-06-29T02:15:00+00:00", "jobs_ref": f"s3://gherkai-artifacts/{key}", "meta_json": record}, {key: jobs})
 
 
 def test_reading_a_cloud_commit_record_ignores_keys_it_does_not_know(aws, ddb_run_store):
@@ -180,9 +224,12 @@ def test_reading_a_cloud_commit_record_ignores_keys_it_does_not_know(aws, ddb_ru
         table.put_item(Item={**written, **extra, "meta_json": json.dumps(record, ensure_ascii=False)})
         aws["s3"].put_object(Bucket=aws["bucket"], Key=key, Body=json.dumps(jobs, ensure_ascii=False).encode("utf-8"))
         got[name] = reads()
+    from gherkai_core.model import DefinitionHeader
+
     deadline = datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)
-    assert got["with-unknown"] == got["plain"] == (_full_meta("run-w"), (2, "1.5.0", deadline),
-                                                   (2, "1.5.0", deadline, _full_meta("run-w")))
+    expected = (_full_meta("run-w"), DefinitionHeader(schema_version=2, cli_version="1.5.0", deadline_at=deadline),
+                (2, "1.5.0", deadline, _full_meta("run-w")))
+    assert (typed(got["with-unknown"]), typed(got["plain"])) == (expected, expected)
 
 
 # ---- 实时写生命周期（对拍 test_realtime_write_lifecycle）----
@@ -190,38 +237,40 @@ def test_realtime_write_lifecycle(ddb_run_store):
     meta = _sample_run("rt-run").run_meta
     scope_ids = ["features/wiki.feature:6", "登录场景"]
 
-    # 1) 开始：全 pending
-    ddb_run_store.create_run(meta, _initial_state("rt-run", scope_ids))
-    s0 = ddb_run_store.load_run_state("rt-run")
-    assert s0 is not None and s0.status == Status.PENDING
-    assert all(js.status == Status.PENDING for js in s0.jobs.values())
-    assert ddb_run_store.load_run_meta("rt-run") is not None  # definition 也落了
+    def job(scope_id: str, status: Status, session_id: str | None = None) -> JobState:
+        """期望里的条目：这条用例里的写都不带认领时刻、标识与说明。"""
+        return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=None, result_id=None, message=None)
 
-    # 2) 一个 job 开始运行 → running（带血缘）；中途读到部分完成态（Map 单元素刷不互相污染）
+    def state(status: Status, wiki: JobState, login: JobState, ended_at: str | None = None) -> RunState:
+        """期望里的运行态：create_run 填的起点一直保留，这条用例里没有认领、投影与 run 级说明。"""
+        return RunState(run_id="rt-run", status=status, jobs={"features/wiki.feature:6": wiki, "登录场景": login},
+                        started_at="2026-07-01T00:00:00Z", ended_at=ended_at, high_water_mark=None, message=None, claim_count=0)
+
+    # 1) 开始：全 pending；definition 也落了
+    ddb_run_store.create_run(meta, _initial_state("rt-run", scope_ids))
+    assert typed(ddb_run_store.load_run_state("rt-run")) == state(
+        Status.PENDING, job("features/wiki.feature:6", Status.PENDING), job("登录场景", Status.PENDING))
+    assert typed(ddb_run_store.load_run_meta("rt-run")) == meta
+
+    # 2) 一个 job 开始运行 → running（带血缘）；中途读到部分完成态（Map 单元素刷不互相污染，另一个没动）；job 记为 running 时 run 级
+    # 随之为 running
     ddb_run_store.update_job_state("rt-run", JobState("features/wiki.feature:6", Status.RUNNING, session_id="sess-1"))
-    mid = ddb_run_store.load_run_state("rt-run")
-    assert mid.jobs["features/wiki.feature:6"].status == Status.RUNNING
-    assert mid.jobs["features/wiki.feature:6"].session_id == "sess-1"
-    assert mid.jobs["登录场景"].status == Status.PENDING   # 另一个没动
-    assert mid.status == Status.RUNNING                      # job 记为 running 时 run 级随之为 running
+    assert typed(ddb_run_store.load_run_state("rt-run")) == state(
+        Status.RUNNING, job("features/wiki.feature:6", Status.RUNNING, "sess-1"), job("登录场景", Status.PENDING))
 
     # 3) 第一个 job 完成：终态写记下它，run 仍 running、没有结束时刻
     assert ddb_run_store.commit_job_states(
         "rt-run", [JobState("features/wiki.feature:6", Status.PASSED, session_id="sess-1")],
         ended_at="2026-07-01T00:04:00Z") is CommitOutcome.OPEN
-    s2 = ddb_run_store.load_run_state("rt-run")
-    assert s2.jobs["features/wiki.feature:6"].status == Status.PASSED
-    assert (s2.status, s2.ended_at) == (Status.RUNNING, None)
+    assert typed(ddb_run_store.load_run_state("rt-run")) == state(
+        Status.RUNNING, job("features/wiki.feature:6", Status.PASSED, "sess-1"), job("登录场景", Status.PENDING))
 
     # 4) 最后一个 job 完成：这次终态写使 run 成为终态，run 状态按取法写下，同一次写下结束时刻；各 job 态保留
     assert ddb_run_store.commit_job_states("rt-run", [JobState("登录场景", Status.FAILED)],
                                            ended_at="2026-07-01T00:05:00Z") is CommitOutcome.ENDED_RUN
-    final = ddb_run_store.load_run_state("rt-run")
-    assert final.status == Status.FAILED
-    assert final.ended_at == "2026-07-01T00:05:00Z"
-    assert final.started_at == "2026-07-01T00:00:00Z"  # create_run 填的起点保留
-    assert final.jobs["features/wiki.feature:6"] == JobState("features/wiki.feature:6", Status.PASSED, session_id="sess-1")
-    assert final.jobs["登录场景"].status == Status.FAILED
+    assert typed(ddb_run_store.load_run_state("rt-run")) == state(
+        Status.FAILED, job("features/wiki.feature:6", Status.PASSED, "sess-1"), job("登录场景", Status.FAILED),
+        ended_at="2026-07-01T00:05:00Z")
 
 
 _TOKEN_A, _TOKEN_B = "a1a1a1a1a1a1a1a1", "b2b2b2b2b2b2b2b2"
@@ -229,38 +278,39 @@ _EXITED = "执行这个 run 的 gherkai 进程已退出"
 _RID = "0123456789abcdef"
 _ARN_TD = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
 
-# 云端 STATE 条目在 `_STATE_WRITES` 每一步之后的全部属性（建 run 的实例带后台执行标记）。认领标记取自替换掉的随机源，依次是 a 与 b 的
+# 云端 STATE 条目在 `_STATE_WRITES` 每一步之后的全部属性（建 run 的实例带后台执行标记），数值按 DynamoDB 读回的 Decimal 写。认领标记取自
+# 替换掉的随机源，依次是 a 与 b 的
 _CLOUD_STATE_AFTER = {
     "create_run": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                   "status": "pending", "status_group": "live", "started_at": _T0, "claim_count": 0, "write_seq": 0,
+                   "status": "pending", "status_group": "live", "started_at": _T0, "claim_count": Decimal(0), "write_seq": Decimal(0),
                    "jobs": {"a": {"status": "pending"}, "b": {"status": "pending"}, "c": {"status": "pending"}}},
     "try_claim_job a": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                        "status": "running", "status_group": "live", "started_at": _T0, "claim_count": 1, "write_seq": 1,
+                        "status": "running", "status_group": "live", "started_at": _T0, "claim_count": Decimal(1), "write_seq": Decimal(1),
                         "jobs": {"a": {"status": "running", "claimed_at": _T1, "claim_token": _TOKEN_A},
                                  "b": {"status": "pending"}, "c": {"status": "pending"}}},
     "try_claim_job b": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                        "status": "running", "status_group": "live", "started_at": _T0, "claim_count": 2, "write_seq": 2,
+                        "status": "running", "status_group": "live", "started_at": _T0, "claim_count": Decimal(2), "write_seq": Decimal(2),
                         "jobs": {"a": {"status": "running", "claimed_at": _T1, "claim_token": _TOKEN_A},
                                  "b": {"status": "running", "claimed_at": _T1, "claim_token": _TOKEN_B}, "c": {"status": "pending"}}},
     "update_job_state": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                         "status": "running", "status_group": "live", "started_at": _T0, "claim_count": 2, "write_seq": 3,
+                         "status": "running", "status_group": "live", "started_at": _T0, "claim_count": Decimal(2), "write_seq": Decimal(3),
                          "jobs": {"a": {"status": "running", "session_id": "sess-a", "claimed_at": _T1, "claim_token": _TOKEN_A},
                                   "b": {"status": "running", "claimed_at": _T1, "claim_token": _TOKEN_B}, "c": {"status": "pending"}}},
     "project_state": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                      "status": "running", "status_group": "live", "started_at": _T0, "high_water_mark": 3, "claim_count": 2,
-                      "write_seq": 4,
+                      "status": "running", "status_group": "live", "started_at": _T0, "high_water_mark": Decimal(3), "claim_count": Decimal(2),
+                      "write_seq": Decimal(4),
                       "jobs": {"a": {"status": "running", "session_id": "sess-a", "claimed_at": _T1, "claim_token": _TOKEN_A},
                                "b": {"status": "running", "session_id": "sess-b", "claimed_at": _T1, "claim_token": _TOKEN_B},
                                "c": {"status": "pending"}}},
     "commit_job_states": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
-                          "status": "running", "status_group": "live", "started_at": _T0, "high_water_mark": 3, "claim_count": 2,
-                          "write_seq": 5,
+                          "status": "running", "status_group": "live", "started_at": _T0, "high_water_mark": Decimal(3), "claim_count": Decimal(2),
+                          "write_seq": Decimal(5),
                           "jobs": {"a": {"status": "passed", "session_id": "sess-a", "claimed_at": _T1, "result_id": _RID},
                                    "b": {"status": "running", "session_id": "sess-b", "claimed_at": _T1, "claim_token": _TOKEN_B},
                                    "c": {"status": "pending"}}},
     "end_run": {"run_id": "run-s", "item_type": "STATE", "detached": True, "worker_task_def_arns": [_ARN_TD],
                 "status": "aborted", "status_group": "aborted", "started_at": _T0, "ended_at": "2026-07-01T00:10:00Z",
-                "high_water_mark": 3, "message": f"{_EXITED}（已记为已结束）", "claim_count": 2, "write_seq": 6,
+                "high_water_mark": Decimal(3), "message": f"{_EXITED}（已记为已结束）", "claim_count": Decimal(2), "write_seq": Decimal(6),
                 "jobs": {"a": {"status": "passed", "session_id": "sess-a", "claimed_at": _T1, "result_id": _RID},
                          "b": {"status": "aborted", "session_id": "sess-b", "claimed_at": _T1,
                                "message": f"{_EXITED}，job 没有结果（已记为已结束）"},
@@ -291,13 +341,13 @@ def test_each_cloud_write_entry_leaves_the_whole_state_item_as_written(aws, jobs
     written = []
     for name, write, returned in _STATE_WRITES:
         written.append((name, write(store), table.get_item(Key={"run_id": "run-s", "item_type": "STATE"}, ConsistentRead=True)["Item"]))
-    assert written == [(name, returned, _CLOUD_STATE_AFTER[name]) for name, _write, returned in _STATE_WRITES]
+    assert typed(written) == [(name, returned, _CLOUD_STATE_AFTER[name]) for name, _write, returned in _STATE_WRITES]
 
 
 # 别的写方写下、本版本不认识的属性：STATE 顶层一个，每个 jobs 条目各一个（属性名或值各不相同，带回到别的条目或顶层时照得出）
-_UNKNOWN_TOP_LEVEL = {"launcher": {"pid_namespace": "ns-1", "pid": 4242, "start_time": "123456", "host": "dev-box"}}
-_UNKNOWN_IN_ENTRY = {"a": {"future_note": {"origin": "future-writer", "n": 1}}, "b": {"future_note": {"origin": "future-writer", "n": 2}},
-                     "c": {"future_flag": True}}
+_UNKNOWN_TOP_LEVEL = {"launcher": {"pid_namespace": "ns-1", "pid": Decimal(4242), "start_time": "123456", "host": "dev-box"}}
+_UNKNOWN_IN_ENTRY = {"a": {"future_note": {"origin": "future-writer", "n": Decimal(1)}},
+                     "b": {"future_note": {"origin": "future-writer", "n": Decimal(2)}}, "c": {"future_flag": True}}
 
 
 def _with_unknown_cloud_attrs(item: dict) -> dict:
@@ -321,7 +371,7 @@ def test_each_cloud_write_entry_carries_back_attributes_it_does_not_know(aws, jo
     written = []
     for name, write, _returned in rewrites:
         written.append((name, write(store), table.get_item(Key={"run_id": "run-s", "item_type": "STATE"}, ConsistentRead=True)["Item"]))
-    assert written == [(name, returned, _with_unknown_cloud_attrs(_CLOUD_STATE_AFTER[name])) for name, _write, returned in rewrites]
+    assert typed(written) == [(name, returned, _with_unknown_cloud_attrs(_CLOUD_STATE_AFTER[name])) for name, _write, returned in rewrites]
 
 
 def test_the_error_ending_leaves_the_whole_state_item_as_written(aws, jobs_objects, monkeypatch):
@@ -337,10 +387,10 @@ def test_the_error_ending_leaves_the_whole_state_item_as_written(aws, jobs_objec
     _create_abc(store, "run-e")
     assert store.try_claim_job("run-e", "b", claimed_at=_T1) is True
     assert store.end_run_as_error("run-e", DEFINITION_CONTRACT_REASON, ended_at="2026-07-01T00:10:00Z") is True
-    assert table.get_item(Key={"run_id": "run-e", "item_type": "STATE"}, ConsistentRead=True)["Item"] == {
+    assert typed(table.get_item(Key={"run_id": "run-e", "item_type": "STATE"}, ConsistentRead=True)["Item"]) == {
         "run_id": "run-e", "item_type": "STATE", "worker_task_def_arns": [_ARN_TD], "status": "error", "status_group": "error",
-        "started_at": _T0, "ended_at": "2026-07-01T00:10:00Z", "message": DEFINITION_CONTRACT_REASON, "claim_count": 1,
-        "write_seq": 2,
+        "started_at": _T0, "ended_at": "2026-07-01T00:10:00Z", "message": DEFINITION_CONTRACT_REASON, "claim_count": Decimal(1),
+        "write_seq": Decimal(2),
         "jobs": {"a": {"status": "error", "message": DEFINITION_CONTRACT_REASON},
                  "b": {"status": "error", "message": DEFINITION_CONTRACT_REASON, "claimed_at": _T1, "claim_token": _TOKEN_B},
                  "c": {"status": "error", "message": DEFINITION_CONTRACT_REASON}}}
@@ -374,21 +424,25 @@ def test_reading_a_cloud_state_item_ignores_attributes_it_does_not_know(aws, job
     for name, item in (("plain", plain), ("with-unknown", unknown)):
         table.put_item(Item=item)
         got[name] = reads()
-    state = RunState(run_id="run-u", status=Status.RUNNING, started_at=_T0, high_water_mark=3, claim_count=1, jobs={
-        "a": JobState("a", Status.RUNNING, session_id="sess-a", claimed_at=_T1), "b": JobState("b", Status.PENDING),
-        "c": JobState("c", Status.PENDING)})
-    assert got["with-unknown"] == got["plain"] == (state, RunStateRead(status=Status.RUNNING, state=state), (Status.RUNNING, state), [
+    state = RunState(run_id="run-u", status=Status.RUNNING, started_at=_T0, ended_at=None, high_water_mark=3, message=None, claim_count=1,
+                     jobs={"a": JobState(scope_id="a", status=Status.RUNNING, session_id="sess-a", claimed_at=_T1, result_id=None,
+                                         message=None),
+                           "b": JobState(scope_id="b", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None),
+                           "c": JobState(scope_id="c", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None,
+                                         message=None)})
+    expected = (state, RunStateRead(status=Status.RUNNING, state=state, error=None), (Status.RUNNING, state), [
         RunListing(run_id="run-u", status=Status.RUNNING, state=state, detached=False, header=(2, None),
                    deadline_at=datetime(2026, 7, 1, 2, 0, tzinfo=timezone.utc))])
+    assert (typed(got["with-unknown"]), typed(got["plain"])) == (expected, expected)
 
 
 def test_writes_before_create_raise_or_write_nothing(ddb_run_store):
     # 未 create_run 就写 → 执行中的写与终态写报错（对拍 local：条件不成立且带回的条目为空 → FileNotFoundError）；结束写写不成；
     # 都不臆造 STATE
-    with pytest.raises(FileNotFoundError):
-        ddb_run_store.update_job_state("nope", JobState("s", Status.RUNNING))
-    with pytest.raises(FileNotFoundError):
-        ddb_run_store.commit_job_states("nope", [JobState("s", Status.PASSED)], ended_at="t")
+    assert outcome(ddb_run_store.update_job_state, "nope", JobState("s", Status.RUNNING)) == Raised(
+        FileNotFoundError, "update_job_state：STATE 不存在（须先 create_run）：nope")
+    assert outcome(ddb_run_store.commit_job_states, "nope", [JobState("s", Status.PASSED)], ended_at="t") == Raised(
+        FileNotFoundError, "commit_job_states：STATE 不存在（须先 create_run）：nope")
     assert ddb_run_store.end_run("nope", RUN_ENDINGS["deadline"], ended_at="t") is False
     assert ddb_run_store.load_run_state("nope") is None
 
@@ -398,8 +452,18 @@ def test_session_id_none_omitted_and_roundtrips(ddb_run_store):
     meta = _sample_run("s-run").run_meta
     ddb_run_store.create_run(meta, _initial_state("s-run", ["features/wiki.feature:6", "登录场景"]))
     assert ddb_run_store.update_job_state("s-run", JobState("登录场景", Status.RUNNING, session_id=None)) is True
-    js = ddb_run_store.load_run_state("s-run").jobs["登录场景"]
-    assert js.status == Status.RUNNING and js.session_id is None
+    # 条目里没有 session_id 这个键
+    assert typed(_state_item(ddb_run_store, "s-run")) == {
+        "run_id": "s-run", "item_type": "STATE", "status": "running", "status_group": "live", "started_at": "2026-07-01T00:00:00Z",
+        "claim_count": Decimal(0), "write_seq": Decimal(1),
+        "jobs": {"features/wiki.feature:6": {"status": "pending"}, "登录场景": {"status": "running"}}}
+    assert typed(ddb_run_store.load_run_state("s-run")) == RunState(
+        run_id="s-run", status=Status.RUNNING,
+        jobs={"features/wiki.feature:6": JobState(scope_id="features/wiki.feature:6", status=Status.PENDING, session_id=None,
+                                                  claimed_at=None, result_id=None, message=None),
+              "登录场景": JobState(scope_id="登录场景", status=Status.RUNNING, session_id=None, claimed_at=None, result_id=None,
+                                  message=None)},
+        started_at="2026-07-01T00:00:00Z", ended_at=None, high_water_mark=None, message=None, claim_count=0)
 
 
 def test_started_ended_omit_when_none_round_trip(ddb_run_store):
@@ -407,13 +471,14 @@ def test_started_ended_omit_when_none_round_trip(ddb_run_store):
     meta = _sample_run("ts-run").run_meta
     # 初始态 started 填、ended 缺
     ddb_run_store.create_run(meta, _initial_state("ts-run", ["s"]))
-    got = ddb_run_store.load_run_state("ts-run")
-    assert got.started_at == "2026-07-01T00:00:00Z" and got.ended_at is None
+    assert typed(ddb_run_store.load_run_state("ts-run")) == _pending_state("ts-run", started_at="2026-07-01T00:00:00Z")
     # 使 run 成为终态的那次写之后 ended 出现
     assert ddb_run_store.commit_job_states("ts-run", [JobState("s", Status.PASSED)],
                                            ended_at="2026-07-01T01:00:00Z") is CommitOutcome.ENDED_RUN
-    got2 = ddb_run_store.load_run_state("ts-run")
-    assert got2.ended_at == "2026-07-01T01:00:00Z"
+    assert typed(ddb_run_store.load_run_state("ts-run")) == RunState(
+        run_id="ts-run", status=Status.PASSED,
+        jobs={"s": JobState(scope_id="s", status=Status.PASSED, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at="2026-07-01T00:00:00Z", ended_at="2026-07-01T01:00:00Z", high_water_mark=None, message=None, claim_count=0)
 
 
 def test_detached_flag_on_state_item(aws, jobs_objects):
@@ -435,12 +500,12 @@ def test_detached_flag_on_state_item(aws, jobs_objects):
     meta, state = _mk("det-1")
     DynamoDBRunStore(table, jobs_objects=jobs_objects, detached=True).create_run(meta, state)
     item = table.get_item(Key={"run_id": "det-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert item.get("detached") is True
+    assert typed(item) == {**_pending_item("det-1"), "detached": True}
 
     meta, state = _mk("sync-1")
     DynamoDBRunStore(table, jobs_objects=jobs_objects).create_run(meta, state)  # 默认不带
     item = table.get_item(Key={"run_id": "sync-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert "detached" not in item
+    assert typed(item) == _pending_item("sync-1")
 
 
 def test_worker_task_def_arns_on_state_item(aws, jobs_objects):
@@ -474,41 +539,50 @@ def test_worker_task_def_arns_on_state_item(aws, jobs_objects):
     meta, state = _mk("wk-1", {"novaact": nova, "midscene": mid})
     DynamoDBRunStore(table, jobs_objects=jobs_objects).create_run(meta, state)
     item = table.get_item(Key={"run_id": "wk-1", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert item[ATTR] == sorted([nova, mid])  # list of ARN、稳定排序（item 可比对）
+    assert typed(item) == {**_pending_item("wk-1"), ATTR: [mid, nova]}  # list of ARN、稳定排序（item 可比对）
 
     # 两引擎共用同一 revision（同一 variant 名跨引擎、极端下 ARN 相同）→ 去重，不留重复项
     meta, state = _mk("wk-dup", {"novaact": nova, "midscene": nova})
     DynamoDBRunStore(table, jobs_objects=jobs_objects).create_run(meta, state)
     item = table.get_item(Key={"run_id": "wk-dup", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert item[ATTR] == [nova]
+    assert typed(item) == {**_pending_item("wk-dup"), ATTR: [nova]}
 
     # 旧 definition / 本机后端（无该字段）→ 属性缺席
     meta, state = _mk("wk-none")
     DynamoDBRunStore(table, jobs_objects=jobs_objects).create_run(meta, state)
     item = table.get_item(Key={"run_id": "wk-none", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert ATTR not in item
+    assert typed(item) == _pending_item("wk-none")
 
 
 # ---- run 记录格式版本摊成 META 顶层属性 + 轻量读头（ADR 0037 决策 7）----
-def test_meta_item_carries_schema_header_top_level_and_peek_reads_only_it(ddb_run_store):
+def test_meta_item_carries_schema_header_top_level_and_peek_reads_only_it(ddb_run_store, monkeypatch):
     import dataclasses
 
     from gherkai_core.errors import UnsupportedDefinitionSchema
+    from gherkai_core.model import DefinitionHeader
+
+    _fixed_segments(monkeypatch, _SEGMENT)
     r = _sample_run("hdr")
-    ddb_run_store.create_run(dataclasses.replace(r.run_meta, cli_version="1.5.0"), r.state)
-    assert ddb_run_store.peek_definition_header("hdr") == (2, "1.5.0", instant_from_iso(r.run_meta.deadline_at))
+    meta = dataclasses.replace(r.run_meta, cli_version="1.5.0")
+    ddb_run_store.create_run(meta, r.state)
+    assert typed(ddb_run_store.peek_definition_header("hdr")) == DefinitionHeader(
+        schema_version=2, cli_version="1.5.0", deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc))
     assert ddb_run_store.peek_definition_header("nope") is None
     raw = ddb_run_store._table.get_item(Key={"run_id": "hdr", "item_type": "META"})["Item"]
-    assert int(raw["schema_version"]) == 2 and raw["cli_version"] == "1.5.0"   # 顶层属性与 meta_json 同值
-    # 运行期限同样摊成顶层属性（ADR 0054 决策二），值与 meta_json 里的同名键恒同，读回的 definition 也带着它
-    assert raw["deadline_at"] == json.loads(raw["meta_json"])["deadline_at"] == r.run_meta.deadline_at
-    assert ddb_run_store.load_run_meta("hdr").deadline_at == r.run_meta.deadline_at
+    # 记录格式版本、写出版本与运行期限（ADR 0054 决策二）摊成顶层属性，值与 meta_json 里的同名键恒同，读回的 definition 也带着它
+    assert typed({**raw, "meta_json": json_doc(raw["meta_json"], end="")}) == {
+        "run_id": "hdr", "item_type": "META", "schema_version": Decimal(2), "cli_version": "1.5.0",
+        "deadline_at": "2026-06-29T02:15:00+00:00", "jobs_ref": f"s3://gherkai-artifacts/{_key('hdr')}",
+        "meta_json": {"schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": "hdr",
+                      "created_at": "2026-06-29T00:00:00Z", "deadline_at": "2026-06-29T02:15:00+00:00", "extra_http_headers": None,
+                      "max_concurrency": None, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
+                      "session_warmup_url": None}}
+    assert typed(ddb_run_store.load_run_meta("hdr")) == meta
     # 没有顶层属性的 META（没有这个号的记录）：读头得 (0, None)，整读按记录格式版本不同拒绝
     ddb_run_store._table.put_item(Item={"run_id": "old", "item_type": "META",
                                         "meta_json": '{"run_id": "old", "created_at": "", "jobs": []}'})
-    assert ddb_run_store.peek_definition_header("old") == (0, None, None)
-    with pytest.raises(UnsupportedDefinitionSchema):
-        ddb_run_store.load_run_meta("old")
+    assert typed(ddb_run_store.peek_definition_header("old")) == DefinitionHeader(schema_version=0, cli_version=None, deadline_at=None)
+    assert outcome(ddb_run_store.load_run_meta, "old") == Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 0，本读端读写的是 2")
 
 
 @pytest.mark.parametrize("bad", ["1", True], ids=["string", "bool"])
@@ -516,20 +590,20 @@ def test_peek_rejects_non_integer_schema_attribute(ddb_run_store, bad):
     from gherkai_core.errors import DefinitionContractError
 
     ddb_run_store._table.put_item(Item={"run_id": "weird", "item_type": "META", "schema_version": bad, "meta_json": "{}"})
-    with pytest.raises(DefinitionContractError, match="schema_version 须为整数"):
-        ddb_run_store.peek_definition_header("weird")
+    assert outcome(ddb_run_store.peek_definition_header, "weird") == Raised(
+        DefinitionContractError, f"META 的 schema_version 须为整数，现为 {bad!r}")
 
 
 def test_peek_rejects_fractional_and_accepts_integral_decimal(ddb_run_store):
-    from decimal import Decimal
-
     from gherkai_core.errors import DefinitionContractError
 
     ddb_run_store._table.put_item(Item={"run_id": "frac", "item_type": "META", "schema_version": Decimal("1.9"), "meta_json": "{}"})
-    with pytest.raises(DefinitionContractError):
-        ddb_run_store.peek_definition_header("frac")
+    assert outcome(ddb_run_store.peek_definition_header, "frac") == Raised(
+        DefinitionContractError, "META 的 schema_version 须为整数，现为 Decimal('1.9')")
+    from gherkai_core.model import DefinitionHeader
+
     ddb_run_store._table.put_item(Item={"run_id": "whole", "item_type": "META", "schema_version": Decimal("1"), "cli_version": "1.5.0", "meta_json": "{}"})
-    assert ddb_run_store.peek_definition_header("whole") == (1, "1.5.0", None)
+    assert typed(ddb_run_store.peek_definition_header("whole")) == DefinitionHeader(schema_version=1, cli_version="1.5.0", deadline_at=None)
 
 
 # ---- 云端后端各入口共用的闸用到的两种读（ADR 0054 决策九「落实时，后端各入口先过同一道闸」）----
@@ -556,24 +630,28 @@ def test_read_state_common_gives_the_four_outcomes_from_one_strongly_consistent_
     real = ddb_run_store._table.get_item
     monkeypatch.setattr(ddb_run_store._table, "get_item", lambda **kw: reads.append(kw) or real(**kw))
 
+    from gherkai_core.adapters.run_store.ddb import StateCommonPart
+
     assert ddb_run_store.read_state_common("nope") is None
     meta, state = _pending_run("open")
     ddb_run_store.create_run(meta, state)
     reads.clear()
     common = ddb_run_store.read_state_common("open")
-    assert (common.status, common.ended) == ("pending", False)
-    assert len(reads) == 1 and reads[0]["ConsistentRead"] is True and reads[0]["Key"]["item_type"] == "STATE"
-    item = _state_item(ddb_run_store, "open")
-    assert common.item == item
+    item = _pending_item("open")
+    assert (typed(common), common.ended) == (StateCommonPart(run_id="open", status=Status.PENDING, item=item), False)
+    assert typed(reads) == [{"Key": {"run_id": "open", "item_type": "STATE"}, "ConsistentRead": True}]
 
     # 未结束的条目缺状态分组与写入序号同样读得出：状态分组只供索引查询，写入序号缺席时写入口以「仍没有这个属性」为条件
-    ddb_run_store._table.put_item(Item={k: v for k, v in item.items() if k not in ("status_group", "write_seq")})
+    trimmed = {k: v for k, v in item.items() if k not in ("status_group", "write_seq")}
+    ddb_run_store._table.put_item(Item=trimmed)
     common = ddb_run_store.read_state_common("open")
-    assert (common.status, common.ended) == ("pending", False)
+    assert (typed(common), common.ended) == (StateCommonPart(run_id="open", status=Status.PENDING, item=trimmed), False)
 
     item.pop("status_group")
-    ddb_run_store._table.put_item(Item={**item, "status": "passed", "jobs": {"s": {"status": "passed"}}})
-    assert ddb_run_store.read_state_common("open").ended is True
+    ended = {**item, "status": "passed", "jobs": {"s": {"status": "passed"}}}
+    ddb_run_store._table.put_item(Item=ended)
+    common = ddb_run_store.read_state_common("open")
+    assert (typed(common), common.ended) == (StateCommonPart(run_id="open", status=Status.PASSED, item=ended), True)
 
     for broken in ({"status": "unknown-status"}, {"jobs": "不是 Map"}, {"jobs": {"s": {"status": "?"}}},
                    {"write_seq": "x"}):
@@ -582,9 +660,10 @@ def test_read_state_common_gives_the_four_outcomes_from_one_strongly_consistent_
             ddb_run_store.read_state_common("open")
         # 同样的损坏落在 run 级状态已是终态的记录上：先读 run 级状态，已结束即到此为止，不算读不出
         if "status" not in broken:
-            ddb_run_store._table.put_item(Item={**item, **broken, "status": "failed"})
+            failed = {**item, **broken, "status": "failed"}
+            ddb_run_store._table.put_item(Item=failed)
             common = ddb_run_store.read_state_common("open")
-            assert (common.status, common.ended) == (Status.FAILED, True)
+            assert (typed(common), common.ended) == (StateCommonPart(run_id="open", status=Status.FAILED, item=failed), True)
 
 
 def test_state_from_common_reads_the_rest_from_the_same_item_and_reports_it_unreadable(ddb_run_store, monkeypatch):
@@ -596,7 +675,7 @@ def test_state_from_common_reads_the_rest_from_the_same_item_and_reports_it_unre
     ddb_run_store.create_run(meta, state)
     common = ddb_run_store.read_state_common("r")
     monkeypatch.setattr(ddb_run_store._table, "get_item", lambda **kw: pytest.fail("不另读"))
-    assert ddb_run_store.state_from_common(common) == state
+    assert typed(ddb_run_store.state_from_common(common)) == _pending_state("r")
     monkeypatch.undo()
 
     ddb_run_store._table.put_item(Item={**_state_item(ddb_run_store, "r"), "claim_count": "许多"})
@@ -615,7 +694,7 @@ def test_the_gate_reads_a_pending_state_item_without_jobs_as_unreadable(ddb_run_
     ddb_run_store._table.put_item(Item=item)
     with pytest.raises(RunStateUnreadable):
         ddb_run_store.read_state_common("nojobs")
-    assert _state_item(ddb_run_store, "nojobs") == item
+    assert typed(_state_item(ddb_run_store, "nojobs")) == {k: v for k, v in _pending_item("nojobs").items() if k != "jobs"}
 
 
 def _advance_cloud_run(store, run_id: str, status: str) -> None:
@@ -643,7 +722,14 @@ def test_a_state_item_without_jobs_is_unreadable_until_finished_and_never_ended_
 
     _advance_cloud_run(ddb_run_store, "nojobs", status)
     item = {k: v for k, v in _state_item(ddb_run_store, "nojobs").items() if k != "jobs"}
-    assert item["status"] == status  # 构造的前提
+    # 构造的前提：经写入口推到的 STATE 条目去掉 jobs（认领标记只在 jobs 里）
+    without_jobs = {
+        "pending": {k: v for k, v in _pending_item("nojobs").items() if k != "jobs"},
+        "running": {"run_id": "nojobs", "item_type": "STATE", "status": "running", "status_group": "live", "started_at": "t",
+                    "claim_count": Decimal(1), "write_seq": Decimal(1)},
+        "passed": {"run_id": "nojobs", "item_type": "STATE", "status": "passed", "status_group": "passed", "started_at": "t",
+                   "ended_at": "2026-07-01T00:01:00Z", "claim_count": Decimal(1), "write_seq": Decimal(2)}}[status]
+    assert typed(item) == without_jobs
     ddb_run_store._table.put_item(Item=item)
     calls = {"load_run_state": lambda: ddb_run_store.load_run_state("nojobs"),
              "end_run": lambda: ddb_run_store.end_run("nojobs", RUN_ENDINGS["settle-past-deadline"],
@@ -659,7 +745,7 @@ def test_a_state_item_without_jobs_is_unreadable_until_finished_and_never_ended_
     seen = list(requests)
     assert typed((got, seen)) == typed((expected[(status, call)], [AwsRequest("dynamodb", "GetItem", {
         "TableName": "gherkai-runs", "Key": {"run_id": "nojobs", "item_type": "STATE"}, "ConsistentRead": True})]))
-    assert typed(_state_item(ddb_run_store, "nojobs")) == typed(item)
+    assert typed(_state_item(ddb_run_store, "nojobs")) == without_jobs
 
 
 def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_store, monkeypatch):
@@ -668,10 +754,10 @@ def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_stor
 
     强一致只能在调用参数上核：替身不模拟最终一致。真实的表上退回最终一致时，kicker 由 STATE 的新建触发、META 只早一次写，可能读到
     「头不在」，闸会以 error 变体结束一个刚提交的正常 run。"""
-    from decimal import Decimal
-
+    from gherkai_core.adapters.run_store.ddb import SubmissionHead
     from gherkai_core.errors import DefinitionContractError
 
+    _fixed_segments(monkeypatch, _SEGMENT)
     meta, state = _deep_meta("h")
     ddb_run_store.create_run(meta, state)
     fetched = _recording_get_object(aws, monkeypatch)
@@ -680,57 +766,55 @@ def test_read_head_reads_the_head_once_without_the_jobs_object(aws, ddb_run_stor
     monkeypatch.setattr(ddb_run_store._table, "get_item", lambda **kw: reads.append(kw) or real(**kw))
     assert ddb_run_store.read_head("nope") is None
     head = ddb_run_store.read_head("h")
-    assert (head.schema_version(), head.cli_version) == (2, meta.cli_version)
+    # 读头带回整个 META 条目
+    assert typed((type(head), head.run_id, {**head.item, "meta_json": json_doc(head.item["meta_json"], end="")})) == (
+        SubmissionHead, "h", _short_head("h", _key("h")))
+    assert typed((head.schema_version(), head.cli_version)) == (2, None)
     assert fetched == []
     meta_reads = [{"Key": {"run_id": rid, "item_type": "META"}, "ConsistentRead": True} for rid in ("nope", "h")]
-    assert reads == meta_reads
+    assert typed(reads) == meta_reads
     monkeypatch.setattr(ddb_run_store._table, "get_item", lambda **kw: pytest.fail("头不另读"))
-    assert ddb_run_store.meta_from_head(head) == meta
-    assert len(fetched) == 1
+    assert typed(ddb_run_store.meta_from_head(head)) == meta
+    assert typed(fetched) == [{"Bucket": "gherkai-artifacts", "Key": _key("h")}]
     reads.clear()
     monkeypatch.setattr(ddb_run_store._table, "get_item", lambda **kw: reads.append(kw) or real(**kw))
-    assert ddb_run_store.load_run_meta("h") == meta
-    assert reads == meta_reads[1:]
+    assert typed(ddb_run_store.load_run_meta("h")) == meta
+    assert typed(reads) == meta_reads[1:]
     monkeypatch.setattr(ddb_run_store._table, "get_item", real)
 
     raw = _head(aws, "h")
-    for value, want in ((None, 0), ("2", DefinitionContractError), (Decimal("2.5"), DefinitionContractError),
-                        (True, DefinitionContractError)):
+    for value, want in ((None, 0), ("2", Raised(DefinitionContractError, "META 的 schema_version 须为整数，现为 '2'")),
+                        (Decimal("2.5"), Raised(DefinitionContractError, "META 的 schema_version 须为整数，现为 Decimal('2.5')")),
+                        (True, Raised(DefinitionContractError, "META 的 schema_version 须为整数，现为 True"))):
         item = {k: v for k, v in raw.items() if k != "schema_version"}
         if value is not None:
             item["schema_version"] = value
         ddb_run_store._table.put_item(Item=item)
-        head = ddb_run_store.read_head("h")
-        if want is DefinitionContractError:
-            with pytest.raises(DefinitionContractError):
-                head.schema_version()
-        else:
-            assert head.schema_version() == want
+        assert typed(outcome(ddb_run_store.read_head("h").schema_version)) == want
 
 
 def test_the_head_carries_the_deadline_without_the_jobs_object(aws, ddb_run_store, monkeypatch):
     """头顶层的运行期限（ADR 0054 决策二「落点是运行定义」一段）随读头带回：运行态读不出时后端到期结束只读头里的记录格式版本与期限，
     不取 jobs 对象、不拼回运行定义（ADR 0054 决策九「落实时」一段第一步）。与运行定义里的期限是同一个时刻；缺失、不是字符串、不带时区、
     读不出，或由它推出的时刻越出可表示范围的，都是定义违约（与读整份运行定义同一取法，`run_deadline.deadline_from_iso`）。"""
-    from decimal import Decimal
-
     from gherkai_core.errors import DefinitionContractError
-    from gherkai_core.run_deadline import deadline_of
 
     meta, state = _pending_run("d")
     ddb_run_store.create_run(meta, state)
     fetched = _recording_get_object(aws, monkeypatch)
-    assert ddb_run_store.read_head("d").deadline() == deadline_of(meta)
+    # 运行定义里的期限 2026-01-01T01:00:00+00:00
+    assert typed(ddb_run_store.read_head("d").deadline()) == datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
     assert fetched == []
 
     raw = _head(aws, "d")
-    for value in (None, Decimal(7), "2026-11-08T10:00:00", "不是时刻", "9999-12-31T23:59:00+00:00"):
-        item = {k: v for k, v in raw.items() if k != "deadline_at"}
-        if value is not None:
-            item["deadline_at"] = value
-        ddb_run_store._table.put_item(Item=item)
-        with pytest.raises(DefinitionContractError, match="deadline_at"):
-            ddb_run_store.read_head("d").deadline()
+    ddb_run_store._table.put_item(Item={k: v for k, v in raw.items() if k != "deadline_at"})
+    with pytest.raises(DefinitionContractError, match="deadline_at"):
+        ddb_run_store.read_head("d").deadline()
+    for value in (Decimal(7), "2026-11-08T10:00:00", "不是时刻", "9999-12-31T23:59:00+00:00"):
+        ddb_run_store._table.put_item(Item={**raw, "deadline_at": value})
+        # 说明里带着读到的值
+        assert outcome(ddb_run_store.read_head("d").deadline) == Raised(
+            DefinitionContractError, f"提交记录的头里的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 {value!r}）")
 
 
 @pytest.mark.parametrize("meta_json", [None, 7], ids=["absent", "not-a-string"])
@@ -744,8 +828,8 @@ def test_meta_from_head_reports_a_head_without_meta_json_as_a_contract_error(aws
     if meta_json is not None:
         item["meta_json"] = meta_json
     ddb_run_store._table.put_item(Item=item)
-    with pytest.raises(DefinitionContractError, match="meta_json"):
-        ddb_run_store.meta_from_head(ddb_run_store.read_head("m"))
+    assert outcome(ddb_run_store.meta_from_head, ddb_run_store.read_head("m")) == Raised(
+        DefinitionContractError, "提交记录的头缺 meta_json，或它不是字符串")
 
 
 @pytest.mark.parametrize("read", ["read_state_common", "read_head"])
@@ -762,9 +846,9 @@ def test_the_gate_reads_raise_a_failed_get_item_as_it_is(ddb_run_store, monkeypa
         raise throttled
 
     monkeypatch.setattr(ddb_run_store._table, "get_item", get_item)
-    with pytest.raises(ClientError) as exc:
-        getattr(ddb_run_store, read)("t")
-    assert exc.value is throttled
+    got = outcome(getattr(ddb_run_store, read), "t")
+    assert (got, got.error is throttled) == (
+        Raised(ClientError, "An error occurred (ProvisionedThroughputExceededException) when calling the GetItem operation: slow down"), True)
 
 
 # ---- 读整份运行定义（ADR 0030 决定六「云端提交记录」条的「读整份定义」「jobs 对象取不到时」两项）----
@@ -799,6 +883,7 @@ def test_load_run_meta_checks_the_schema_before_fetching_the_jobs_object(aws, dd
     的 jobs 对象，说明前面没有取是因为版本。异常的各项、读回的运行定义与发出的请求都按值连同类型比。"""
     from gherkai_core.errors import UnsupportedDefinitionSchema
 
+    _fixed_segments(monkeypatch, _SEGMENT)
     meta, state = _deep_meta("future")
     ddb_run_store.create_run(meta, state)
     head = _head(aws, "future")
@@ -819,9 +904,8 @@ def test_load_run_meta_checks_the_schema_before_fetching_the_jobs_object(aws, dd
     requests.clear()
     assert typed(ddb_run_store.load_run_meta("future")) == typed(meta)
     seen = list(requests)
-    [key] = _jobs_object_keys(aws, "future")
     assert typed(seen) == typed([_meta_get_item(aws, "future"),
-                                   AwsRequest("s3", "GetObject", {"Bucket": aws["bucket"], "Key": key})])
+                                   AwsRequest("s3", "GetObject", {"Bucket": "gherkai-artifacts", "Key": _key("future")})])
 
 
 @pytest.mark.parametrize("meta_json", ["a-copy-of-3", "{不是 JSON", None], ids=["copy", "broken", "absent"])
@@ -831,8 +915,6 @@ def test_load_run_meta_compares_the_top_level_version_before_reading_meta_json(a
     记录格式版本是 3，本读端读写的是 2」的异常，found 为 3，写出版本原样带出 17（不是字符串也不核）；不解析 meta_json，写坏或缺席时
     同样给出别的格式，而不是定义违约。发出的请求整份比对，只有读头的那一次 GetItem，不取 jobs 对象。异常的各项与请求都按值连同类型比：
     found 是整数 3，写出版本是 DynamoDB 读回的 Decimal("17")。"""
-    from decimal import Decimal
-
     from gherkai_core.errors import UnsupportedDefinitionSchema
 
     meta, state = _deep_meta("other")
@@ -882,15 +964,37 @@ def test_load_run_meta_treats_a_disagreeing_copy_in_meta_json_as_a_contract_erro
                                           [_meta_get_item(aws, "copy")]))
 
 
-@pytest.mark.parametrize("corrupt", ["no_ref", "ref_not_s3", "ref_without_key", "ref_not_text", "jobs_in_head",
-                                     "body_not_json", "body_not_array", "headers_a_list", "task_defs_a_string",
-                                     "task_defs_a_list", "scenarios_null"])
-def test_load_run_meta_reports_malformed_records_as_contract_errors(aws, ddb_run_store, corrupt):
+def _python_says(call) -> str:
+    """解释器对 call 报的错，写成「类型：原文」。拼回运行定义时形态不对的说明转述这一段，它的原文随 Python 版本而变，期望按执行测试的
+    解释器取。"""
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001 —— 取的就是解释器自己的说明
+        return f"{type(exc).__name__}：{exc}"
+    raise AssertionError(f"{call} 没有抛出")
+
+
+# 拼回运行定义时形态不对的说明的前一半
+_SHAPE_WRONG = "提交记录里的运行定义形态不对"
+
+
+@pytest.mark.parametrize("corrupt, message", [
+    ("no_ref", "提交记录的头缺 jobs_ref，找不到其中的 job 列表"),
+    ("ref_not_s3", "提交记录头里的 jobs_ref 须为 s3:// 地址，现为 str"),
+    ("ref_without_key", "提交记录头里的 jobs_ref 缺桶名或键：'s3://gherkai-artifacts'"),
+    ("ref_not_text", "提交记录头里的 jobs_ref 须为 s3:// 地址，现为 Decimal"),
+    ("jobs_in_head", "提交记录的头里不应有 job 列表"),
+    ("body_not_json", "提交记录里的 job 列表不是合法的 JSON"),
+    ("body_not_array", "提交记录里的 job 列表须为 JSON 数组，现为 dict"),
+    ("headers_a_list", f"{_SHAPE_WRONG}（{_python_says(lambda: ['x'].items())}）"),
+    ("task_defs_a_string", f"{_SHAPE_WRONG}（{_python_says(lambda: dict('abc'))}）"),
+    ("task_defs_a_list", f"{_SHAPE_WRONG}（{_python_says(lambda: dict([1]))}）"),
+    ("scenarios_null", f"{_SHAPE_WRONG}（{_python_says(lambda: tuple(None))}）"),
+])
+def test_load_run_meta_reports_malformed_records_as_contract_errors(aws, ddb_run_store, corrupt, message):
     """头缺 jobs_ref、地址不是 s3://<桶>/<键>、meta_json 里另有 jobs、jobs 对象的内容不是 JSON 数组，以及拼回运行定义时字段的形态不对
     （额外请求头是数组、worker 修订表是字符串或数组、job 的 scenarios 为 null）：都是定义违约，不漏成 KeyError、TypeError、ValueError
     或 AttributeError。漏出去的话，云端推进器把它当成读取失败、对这条记录一再重试，这个 run 永远结束不了。"""
-    from decimal import Decimal
-
     from gherkai_core.errors import DefinitionContractError
 
     meta, state = _deep_meta("bad")
@@ -920,8 +1024,7 @@ def test_load_run_meta_reports_malformed_records_as_contract_errors(aws, ddb_run
     else:
         body = b"{not json" if corrupt == "body_not_json" else b'{"jobs": []}'
         aws["s3"].put_object(Bucket=aws["bucket"], Key=key, Body=body)
-    with pytest.raises(DefinitionContractError):
-        ddb_run_store.load_run_meta("bad")
+    assert outcome(ddb_run_store.load_run_meta, "bad") == Raised(DefinitionContractError, message)
 
 
 def _client_error(code: str, status: int):
@@ -934,46 +1037,53 @@ def _client_error(code: str, status: int):
 def test_load_run_meta_marks_jobs_object_read_failures_with_their_kind(aws, ddb_run_store, monkeypatch, case):
     """取 jobs 对象的那一次读失败：抛 JobsObjectUnreadable，类别区分键不存在、拒绝访问与别的错误（错误码另带，没有收到响应时为
     None），原异常在 __cause__；它不落在「内容不合法」的口径里，调用方不会把它当成定义违约。缺键在替身上真实删去对象，拒绝访问与
-    没有响应由替换后的 get_object 抛出（替身在没有列举权限时取缺键的行为不等价，真实的表上另核）。"""
-    from botocore.exceptions import BotoCoreError, ClientError, EndpointConnectionError, ReadTimeoutError
+    没有响应由替换后的 get_object 抛出（替身在没有列举权限时取缺键的行为不等价，真实的表上另核）。jobs 对象键的随机段固定住，地址
+    写得出字面量。"""
+    from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 
     from gherkai_core.adapters.run_store.jobs_object import JobsObjectFailure, JobsObjectUnreadable
     from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
 
+    _fixed_segments(monkeypatch, _SEGMENT)
     meta, state = _deep_meta("gone")
     ddb_run_store.create_run(meta, state)
-    [key] = _jobs_object_keys(aws, "gone")
-    ref = _head(aws, "gone")["jobs_ref"]
+    key = _key("gone")
+    assert _jobs_object_keys(aws, "gone") == [key]
+    ref = f"s3://gherkai-artifacts/{key}"
     real_get = aws["s3"].get_object
     if case == "missing":
         aws["s3"].delete_object(Bucket=aws["bucket"], Key=key)
-        want = (JobsObjectFailure.MISSING, "NoSuchKey", ClientError)
+        want = (JobsObjectFailure.MISSING, "NoSuchKey", "对象不存在",
+                Raised(aws["s3"].exceptions.NoSuchKey,
+                       "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist."))
     elif case == "access_denied":
         monkeypatch.setattr(aws["s3"], "get_object", lambda **kw: (_ for _ in ()).throw(_client_error("AccessDenied", 403)))
-        want = (JobsObjectFailure.ACCESS_DENIED, "AccessDenied", ClientError)
+        want = (JobsObjectFailure.ACCESS_DENIED, "AccessDenied", "被拒绝访问",
+                Raised(ClientError, "An error occurred (AccessDenied) when calling the GetObject operation: AccessDenied"))
     elif case == "no_such_bucket":
-        ref = "s3://no-such-bucket-gherkai-x/" + key
+        ref = f"s3://no-such-bucket-gherkai-x/{key}"
         ddb_run_store._table.put_item(Item={**_head(aws, "gone"), "jobs_ref": ref})
-        want = (JobsObjectFailure.OTHER, "NoSuchBucket", ClientError)
+        bucket_missing = "An error occurred (NoSuchBucket) when calling the GetObject operation: The specified bucket does not exist"
+        want = (JobsObjectFailure.OTHER, "NoSuchBucket", bucket_missing, Raised(aws["s3"].exceptions.NoSuchBucket, bucket_missing))
     elif case == "no_response":
         monkeypatch.setattr(aws["s3"], "get_object",
                             lambda **kw: (_ for _ in ()).throw(EndpointConnectionError(endpoint_url="https://s3")))
-        want = (JobsObjectFailure.OTHER, None, BotoCoreError)
+        want = (JobsObjectFailure.OTHER, None, 'Could not connect to the endpoint URL: "https://s3"',
+                Raised(EndpointConnectionError, 'Could not connect to the endpoint URL: "https://s3"'))
     else:
         class _Body:
             def read(self):
                 raise ReadTimeoutError(endpoint_url="https://s3")
 
         monkeypatch.setattr(aws["s3"], "get_object", lambda **kw: {**real_get(**kw), "Body": _Body()})
-        want = (JobsObjectFailure.OTHER, None, BotoCoreError)
+        want = (JobsObjectFailure.OTHER, None, 'Read timeout on endpoint URL: "https://s3"',
+                Raised(ReadTimeoutError, 'Read timeout on endpoint URL: "https://s3"'))
 
-    with pytest.raises(JobsObjectUnreadable) as ei:
-        ddb_run_store.load_run_meta("gone")
-    failure, code, cause_type = want
-    assert (ei.value.failure, ei.value.error_code, ei.value.run_id, ei.value.ref) == (failure, code, "gone", ref)
-    assert isinstance(ei.value.__cause__, cause_type)
-    assert not isinstance(ei.value, UNREADABLE_RECORD_ERRORS)
-    assert "gone" in str(ei.value) and ref in str(ei.value)
+    got = outcome(ddb_run_store.load_run_meta, "gone")
+    failure, code, said, cause = want
+    assert (got, got.error.failure, got.error.error_code, got.error.run_id, got.error.ref, Raised.of(got.error.__cause__)) == (
+        Raised(JobsObjectUnreadable, f"读取 run gone 的提交记录里的 job 列表（{ref}）失败：{said}"), failure, code, "gone", ref, cause)
+    assert not isinstance(got.error, UNREADABLE_RECORD_ERRORS)
 
 
 def test_load_run_meta_lets_non_s3_errors_through_unwrapped(aws, ddb_run_store, monkeypatch):
@@ -983,25 +1093,25 @@ def test_load_run_meta_lets_non_s3_errors_through_unwrapped(aws, ddb_run_store, 
     meta, state = _deep_meta("wired")
     ddb_run_store.create_run(meta, state)
     monkeypatch.setattr(aws["s3"], "get_object", lambda **kw: (_ for _ in ()).throw(AttributeError("not an s3 client")))
-    with pytest.raises(AttributeError) as ei:
-        ddb_run_store.load_run_meta("wired")
-    assert not isinstance(ei.value, JobsObjectUnreadable)
+    # 类型恰为 AttributeError：不是 JobsObjectUnreadable
+    assert outcome(ddb_run_store.load_run_meta, "wired") == Raised(AttributeError, "not an s3 client")
 
 
-def test_tunnel_headers_and_warmup_url_stay_in_the_head(aws, ddb_run_store):
+def test_tunnel_headers_and_warmup_url_stay_in_the_head(aws, ddb_run_store, monkeypatch):
     """会话预热地址（带隧道令牌）与额外请求头留在头的 meta_json 里，jobs 对象里没有它们（ADR 0030 决定六「令牌与额外请求头留在头里」）。"""
     import dataclasses
 
+    _fixed_segments(monkeypatch, _SEGMENT)
     meta, state = _deep_meta("tun")
     meta = dataclasses.replace(meta, extra_http_headers=(("x-gherkai-tunnel", "secret-header-value"),),
                                session_warmup_url="https://edge.example/warmup?token=secret-token-value")
     ddb_run_store.create_run(meta, state)
-    [key] = _jobs_object_keys(aws, "tun")
-    body = aws["s3"].get_object(Bucket=aws["bucket"], Key=key)["Body"].read().decode("utf-8")
-    assert "secret-header-value" not in body and "secret-token-value" not in body
-    head_json = _head(aws, "tun")["meta_json"]
-    assert "secret-header-value" in head_json and "secret-token-value" in head_json
-    assert ddb_run_store.load_run_meta("tun") == meta
+    head, _state, objects = _values(aws, "tun")
+    assert (typed(head), typed(objects)) == (
+        _short_head("tun", _key("tun"), extra_http_headers={"x-gherkai-tunnel": "secret-header-value"},
+                    session_warmup_url="https://edge.example/warmup?token=secret-token-value"),
+        {_key("tun"): _DEEP_JOBS})
+    assert typed(ddb_run_store.load_run_meta("tun")) == meta
 
 
 def test_header_only_reads_never_fetch_the_jobs_object(aws, jobs_objects, monkeypatch):
@@ -1010,19 +1120,24 @@ def test_header_only_reads_never_fetch_the_jobs_object(aws, jobs_objects, monkey
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
     from tests.conftest import STATUS_GROUP_INDEX
 
+    from gherkai_core.model import DefinitionHeader, RunListing
+
+    _fixed_segments(monkeypatch, _SEGMENT)
     store = DynamoDBRunStore(aws["ddb"].Table(aws["table_name"]), jobs_objects=jobs_objects,
                              list_index_name=STATUS_GROUP_INDEX)
     meta, state = _deep_meta("hdr-only")
     store.create_run(meta, state)
     fetched = _recording_get_object(aws, monkeypatch)
 
-    assert store.peek_definition_header("hdr-only")[:2] == (2, None)
-    assert store.load_run_state("hdr-only").status == Status.PENDING
-    [row] = store.list_runs([Status.PENDING], limit=None)
-    assert row.run_id == "hdr-only"
+    deadline = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
+    pending = _pending_state("hdr-only", ("features/表单.feature:3",), started_at=None)
+    assert typed(store.peek_definition_header("hdr-only")) == DefinitionHeader(schema_version=2, cli_version=None, deadline_at=deadline)
+    assert typed(store.load_run_state("hdr-only")) == pending
+    assert typed(store.list_runs([Status.PENDING], limit=None)) == [
+        RunListing(run_id="hdr-only", status=Status.PENDING, state=pending, detached=False, header=(2, None), deadline_at=deadline)]
     assert fetched == []
-    assert store.load_run_meta("hdr-only") == meta
-    assert [c["Key"] for c in fetched] == _jobs_object_keys(aws, "hdr-only")
+    assert typed(store.load_run_meta("hdr-only")) == meta
+    assert typed(fetched) == [{"Bucket": "gherkai-artifacts", "Key": _key("hdr-only")}]
 
 
 # ---- 没有注入 jobs 对象的存取（ADR 0030 决定六「云端提交记录」条的「装配」一项）----
@@ -1045,18 +1160,21 @@ def test_store_without_jobs_objects_refuses_create_and_full_read_for_every_run(a
     other = _sample_run("other").run_meta
     empty = RunMeta(run_id="empty", created_at="t", jobs=(), deadline_at="2026-01-01T01:00:00+00:00",
                     worker_protocol_version=WORKER_PROTOCOL_VERSION)
-    for create in (lambda: bare.create_run(other, _initial_state("other", [j.scope_id for j in other.jobs])),
-                   lambda: bare.create_run(empty, RunState(run_id="empty", status=Status.PENDING, jobs={}))):
-        with pytest.raises(RuntimeError, match="jobs_objects"):
-            create()
+    not_wired = Raised(RuntimeError, "本进程的 RunStore 没有配置提交记录里 job 列表的存取，建不了 run、也读不了整份提交记录"
+                                     "（配置缺失：起 RunStore 的地方须注入 jobs_objects）")
+    assert outcome(bare.create_run, other, _initial_state("other", [j.scope_id for j in other.jobs])) == not_wired
+    assert outcome(bare.create_run, empty, RunState(run_id="empty", status=Status.PENDING, jobs={})) == not_wired
     for run_id in ("plain", "nope"):
-        with pytest.raises(RuntimeError, match="jobs_objects"):
-            bare.load_run_meta(run_id)
+        assert outcome(bare.load_run_meta, run_id) == not_wired
     assert calls == []
 
     monkeypatch.undo()
-    assert bare.peek_definition_header("plain")[:2] == (2, None)
-    assert bare.load_run_state("plain").status == Status.PENDING
+    from gherkai_core.model import DefinitionHeader
+
+    assert typed(bare.peek_definition_header("plain")) == DefinitionHeader(
+        schema_version=2, cli_version=None, deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc))
+    assert typed(bare.load_run_state("plain")) == _pending_state(
+        "plain", ("features/wiki.feature:6", "登录场景"), started_at="2026-07-01T00:00:00Z")
     assert table.get_item(Key={"run_id": "other", "item_type": "META"}).get("Item") is None
     assert _jobs_object_keys(aws, "other") == [] and _jobs_object_keys(aws, "empty") == []
 
@@ -1090,8 +1208,27 @@ def _snapshot(aws, run_id: str) -> tuple[dict | None, dict | None, dict[str, byt
     return items[0], items[1], objects
 
 
-def _first_content(body: bytes) -> str:
-    return json.loads(body)[0]["scenarios"][0]["steps"][0]["argument"]["content"]
+def _values(aws, run_id: str) -> tuple[dict | None, dict | None, dict]:
+    """`_snapshot` 读成值：头的 meta_json 与桶里各对象的正文按 UTF-8 严格解码、读成 JSON 值（两者末尾都没有换行），其余原样。"""
+    head, state, objects = _snapshot(aws, run_id)
+    if head is not None:
+        head = {**head, "meta_json": json_doc(head["meta_json"], end="")}
+    return head, state, {key: json_doc(body.decode("utf-8"), end="") for key, body in objects.items()}
+
+
+def _doc_jobs(content: str, *, extra_scope: bool = False) -> list:
+    """`_doc_meta(…, content, extra_scope=…)` 的 job 列表写在 jobs 对象里的内容。"""
+    return [{"scope_id": s, "scope_name": s, "engine": "midscene",
+             "scenarios": [{"id": f"{s}:1", "name": "sc", "steps": [
+                 {"index": 0, "keyword": "Then", "text": "看结果", "argument": {"kind": "docString", "content": content}}]}],
+             "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}
+            for s in (("s", "t") if extra_scope else ("s",))]
+
+
+def _claimed_item(run_id: str, token: str) -> dict:
+    """`_doc_meta(run_id, …)` 建好之后认领 s（不给认领时刻）、认领标记为 token 时的 STATE 条目。"""
+    return {**_pending_item(run_id), "status": "running", "claim_count": Decimal(1), "write_seq": Decimal(1),
+            "jobs": {"s": {"status": "running", "claim_token": token}}}
 
 
 def test_create_run_writes_the_jobs_object_then_head_then_state_without_reading_first(aws, ddb_run_store, monkeypatch):
@@ -1129,33 +1266,32 @@ def test_create_run_writes_the_jobs_object_then_head_then_state_without_reading_
 
 def test_create_run_twice_writes_jobs_objects_under_different_keys(aws, ddb_run_store):
     """同一个 run 标识的两次建 run 各写一个新键：键形态是 definitions/<run_id>/<32 个十六进制字符>.json，两次的键不同。"""
-    import re
-
     ddb_run_store.create_run(*_doc_meta("twice", "第一版正文"))
-    with pytest.raises(RunAlreadyExists):
-        ddb_run_store.create_run(*_doc_meta("twice", "第二版正文"))
-    keys = _jobs_object_keys(aws, "twice")
-    assert len(keys) == 2 and all(re.fullmatch(r"definitions/twice/[0-9a-f]{32}\.json", k) for k in keys)
+    assert outcome(ddb_run_store.create_run, *_doc_meta("twice", "第二版正文")) == Raised(RunAlreadyExists, "run twice 已存在，不重新建立")
+    # 键里的随机段出自生产的随机源，这条用例核的就是它，固定不了，按形态比；桶里列出两个键即两次的键不同
+    one_key = matching_text(r"definitions/twice/[0-9a-f]{32}\.json")
+    assert typed(_jobs_object_keys(aws, "twice")) == [one_key, one_key]
 
 
-def test_create_run_on_existing_run_leaves_records_and_adds_only_an_unreferenced_jobs_object(aws, ddb_run_store):
+def test_create_run_on_existing_run_leaves_records_and_adds_only_an_unreferenced_jobs_object(aws, ddb_run_store, monkeypatch):
     """对已有的 run 再建（jobs 对象的键不同）：抛 RunAlreadyExists，头、运行态与先前的 jobs 对象都不变，只多出一个没有记录指向的
     jobs 对象（正文是这次的）。读回的仍是先建的那份运行定义。"""
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32)
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
+    first, second = _key("dup", "a" * 32), _key("dup", "b" * 32)
     meta, state = _doc_meta("dup", "第一版正文")
     ddb_run_store.create_run(meta, state)
     assert ddb_run_store.try_claim_job("dup", "s") is True
-    before = _snapshot(aws, "dup")
+    head, claimed = _short_head("dup", first), _claimed_item("dup", _TOKEN_A)
+    assert typed(_values(aws, "dup")) == (head, claimed, {first: _doc_jobs("第一版正文")})
 
-    with pytest.raises(RunAlreadyExists) as ei:
-        ddb_run_store.create_run(*_doc_meta("dup", "第二版正文", extra_scope=True))
+    got = outcome(ddb_run_store.create_run, *_doc_meta("dup", "第二版正文", extra_scope=True))
     # 挡下它的是先建的头：条件不成立时带回了那份头，它指向先建的 jobs 对象，不是这一次写下的
-    assert ei.value.__cause__.response["Item"]["jobs_ref"] == {"S": before[0]["jobs_ref"]}
-    after = _snapshot(aws, "dup")
-    assert after[:2] == before[:2]
-    assert {k: after[2][k] for k in before[2]} == before[2]
-    [orphan] = set(after[2]) - set(before[2])
-    assert after[0]["jobs_ref"] != f"s3://{aws['bucket']}/{orphan}" and _first_content(after[2][orphan]) == "第二版正文"
-    assert ddb_run_store.load_run_meta("dup") == meta
+    assert (got, got.error.__cause__.response["Item"]["jobs_ref"]) == (
+        Raised(RunAlreadyExists, "run dup 已存在，不重新建立"), {"S": f"s3://gherkai-artifacts/{first}"})
+    assert typed(_values(aws, "dup")) == (
+        head, claimed, {first: _doc_jobs("第一版正文"), second: _doc_jobs("第二版正文", extra_scope=True)})
+    assert typed(ddb_run_store.load_run_meta("dup")) == meta
 
 
 def test_create_run_with_the_same_jobs_object_key_is_stopped_by_the_conditional_put(aws, ddb_run_store, monkeypatch):
@@ -1164,26 +1300,28 @@ def test_create_run_with_the_same_jobs_object_key_is_stopped_by_the_conditional_
     运行态都不变，也不多出对象。"""
     from botocore.exceptions import ClientError
 
-    from gherkai_core.adapters.run_store import jobs_object
-
-    monkeypatch.setattr(jobs_object, "_new_segment", lambda: "0" * 32)
+    _fixed_segments(monkeypatch, _SEGMENT)
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     meta, state = _doc_meta("same", "第一版正文")
     ddb_run_store.create_run(meta, state)
     assert ddb_run_store.try_claim_job("same", "s") is True
-    before = _snapshot(aws, "same")
+    recorded = (_short_head("same", _key("same")), _claimed_item("same", _TOKEN_A), {_key("same"): _doc_jobs("第一版正文")})
+    assert typed(_values(aws, "same")) == recorded
     puts: list[str] = []
     s3_puts: list[str] = []
     real_put, real_s3_put = ddb_run_store._table.put_item, aws["s3"].put_object
     monkeypatch.setattr(ddb_run_store._table, "put_item", lambda **kw: puts.append(kw["Item"]["item_type"]) or real_put(**kw))
     monkeypatch.setattr(aws["s3"], "put_object", lambda **kw: s3_puts.append(kw["Key"]) or real_s3_put(**kw))
 
-    with pytest.raises(RunAlreadyExists) as ei:
-        ddb_run_store.create_run(*_doc_meta("same", "第二版正文", extra_scope=True))
-    assert isinstance(ei.value.__cause__, ClientError)
-    assert ei.value.__cause__.response["Error"]["Code"] == "PreconditionFailed"
-    assert s3_puts == [f"definitions/same/{'0' * 32}.json"] * 3
+    got = outcome(ddb_run_store.create_run, *_doc_meta("same", "第二版正文", extra_scope=True))
+    assert (got, Raised.of(got.error.__cause__), got.error.__cause__.response["Error"]["Code"]) == (
+        Raised(RunAlreadyExists, "run same 已存在，不重新建立"),
+        Raised(ClientError, "An error occurred (PreconditionFailed) when calling the PutObject operation: "
+                            "At least one of the pre-conditions you specified did not hold"),
+        "PreconditionFailed")
+    assert s3_puts == [_key("same")] * 3
     assert puts == []
-    assert _snapshot(aws, "same") == before
+    assert typed(_values(aws, "same")) == recorded
 
 
 def test_create_run_head_put_is_conditional_when_another_writer_lands_after_the_jobs_object(aws, ddb_run_store, monkeypatch):
@@ -1199,6 +1337,8 @@ def test_create_run_head_put_is_conditional_when_another_writer_lands_after_the_
     other = DynamoDBRunStore(aws["ddb"].Table(aws["table_name"]),
                              jobs_objects=S3JobsObjects(boto3.client("s3", region_name="us-east-1"), aws["bucket"],
                                                         DEFINITIONS_PREFIX))
+    # 随机段依次取 a、b：本方的 jobs 对象先取到 a，插进来的另一方取到 b
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32)
     other_meta, other_state = _doc_meta("race", "另一方的正文", extra_scope=True)
     real_put = aws["s3"].put_object
     log: list[str] = []
@@ -1210,31 +1350,28 @@ def test_create_run_head_put_is_conditional_when_another_writer_lands_after_the_
         return resp
 
     monkeypatch.setattr(aws["s3"], "put_object", put_object)
-    with pytest.raises(RunAlreadyExists):
-        ddb_run_store.create_run(*_doc_meta("race", "本方的正文"))
+    assert outcome(ddb_run_store.create_run, *_doc_meta("race", "本方的正文")) == Raised(RunAlreadyExists, "run race 已存在，不重新建立")
     monkeypatch.undo()
 
-    [mine] = log
-    head, state, objects = _snapshot(aws, "race")
-    assert head["jobs_ref"] != f"s3://{aws['bucket']}/{mine}"
-    assert set(state["jobs"]) == {"s", "t"}
-    assert sorted(objects) == _jobs_object_keys(aws, "race") and len(objects) == 2
-    assert _first_content(objects[mine]) == "本方的正文"
-    assert ddb_run_store.load_run_meta("race") == other_meta
+    mine, theirs = _key("race", "a" * 32), _key("race", "b" * 32)
+    assert log == [mine]
+    assert typed(_values(aws, "race")) == (
+        _short_head("race", theirs), _pending_item("race", ("s", "t")),
+        {mine: _doc_jobs("本方的正文"), theirs: _doc_jobs("另一方的正文", extra_scope=True)})
+    assert typed(ddb_run_store.load_run_meta("race")) == other_meta
 
 
-def test_create_run_stopped_at_the_head_when_only_the_head_exists(aws, ddb_run_store):
+def test_create_run_stopped_at_the_head_when_only_the_head_exists(aws, ddb_run_store, monkeypatch):
     """只有头在（运行态被绕过端口删去）：再建在头的条件写被挡下，抛 RunAlreadyExists；头不变、运行态仍不在，只多出一个没有记录指向
     的 jobs 对象。"""
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32)
+    first, second = _key("half", "a" * 32), _key("half", "b" * 32)
     ddb_run_store.create_run(*_doc_meta("half", "正文"))
     ddb_run_store._table.delete_item(Key={"run_id": "half", "item_type": "STATE"})
-    before = _snapshot(aws, "half")
+    assert typed(_values(aws, "half")) == (_short_head("half", first), None, {first: _doc_jobs("正文")})
 
-    with pytest.raises(RunAlreadyExists):
-        ddb_run_store.create_run(*_doc_meta("half", "另一份正文"))
-    head, state, objects = _snapshot(aws, "half")
-    assert (head, state) == (before[0], None)
-    assert len(objects) == len(before[2]) + 1
+    assert outcome(ddb_run_store.create_run, *_doc_meta("half", "另一份正文")) == Raised(RunAlreadyExists, "run half 已存在，不重新建立")
+    assert typed(_values(aws, "half")) == (_short_head("half", first), None, {first: _doc_jobs("正文"), second: _doc_jobs("另一份正文")})
 
 
 def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monkeypatch):
@@ -1242,12 +1379,15 @@ def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monk
     与头，到运行态被已有的 STATE 挡下：头是这一次写成的，按「别的调用要先写成头才写得到 STATE」，挡下它的 STATE 被当作这一次先前写成
     的、按建成返回（这一推断以记录只经端口写入为前提，这里的前提已被绕过端口的删除打破）；STATE 仍是原来的内容（含已有的认领）。建
     run 之前不读，所以走得到这一次写。写成的头与 jobs 对象留在原处、不补偿：头指向这次新写的 jobs 对象，桶里只多出这一个对象。"""
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32)
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
+    first, second = _key("race2", "a" * 32), _key("race2", "b" * 32)
     ddb_run_store.create_run(*_doc_meta("race2", "先到的正文"))
     assert ddb_run_store.try_claim_job("race2", "s") is True
     table = aws["ddb"].Table(aws["table_name"])
     table.delete_item(Key={"run_id": "race2", "item_type": "META"})
-    state_before = table.get_item(Key={"run_id": "race2", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    _, _, objects_before = _snapshot(aws, "race2")
+    claimed = _claimed_item("race2", _TOKEN_A)
+    assert typed(_values(aws, "race2")) == (None, claimed, {first: _doc_jobs("先到的正文")})
 
     puts: list[str] = []
     real_put = ddb_run_store._table.put_item
@@ -1255,12 +1395,8 @@ def test_create_run_state_put_is_conditional_on_its_own(aws, ddb_run_store, monk
         mp.setattr(ddb_run_store._table, "put_item", lambda **kw: puts.append(kw["Item"]["item_type"]) or real_put(**kw))
         ddb_run_store.create_run(*_doc_meta("race2", "后到的正文", extra_scope=True))
     assert puts == ["META", "STATE"]
-    head, state, objects = _snapshot(aws, "race2")
-    assert state == state_before
-    assert {k: objects[k] for k in objects_before} == objects_before
-    [new_key] = set(objects) - set(objects_before)
-    assert head is not None and head["jobs_ref"] == f"s3://{aws['bucket']}/{new_key}"
-    assert _first_content(objects[new_key]) == "后到的正文"
+    assert typed(_values(aws, "race2")) == (
+        _short_head("race2", second), claimed, {first: _doc_jobs("先到的正文"), second: _doc_jobs("后到的正文", extra_scope=True)})
 
 
 @pytest.mark.parametrize("kind", ["client_error", "timeout"])
@@ -1283,6 +1419,7 @@ def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, 
         boom = ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "PutObject")
     else:
         boom = ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem")
+    _fixed_segments(monkeypatch, _SEGMENT)
     real_s3_put, real_put = aws["s3"].put_object, ddb_run_store._table.put_item
 
     def put_object(**kw):
@@ -1298,22 +1435,16 @@ def test_create_run_failure_at_a_step_propagates_and_leaves_earlier_writes(aws, 
     with monkeypatch.context() as mp:
         mp.setattr(aws["s3"], "put_object", put_object)
         mp.setattr(ddb_run_store._table, "put_item", put_item)
-        with pytest.raises(Exception) as ei:
-            ddb_run_store.create_run(*_doc_meta("fail", "正文"))
+        got = outcome(ddb_run_store.create_run, *_doc_meta("fail", "正文"))
     if step == "STATE":
-        assert type(ei.value) is RunCreationUncertain and ei.value.run_id == "fail" and ei.value.__cause__ is boom
+        assert (got, got.error.run_id, got.error.__cause__ is boom) == (
+            Raised(RunCreationUncertain, "写入 run fail 的运行状态时出错，不确定这个 run 有没有建成"), "fail", True)
     else:
-        assert ei.value is boom
+        assert (got, got.error is boom) == (Raised.of(boom), True)
 
-    head, state, _ = _snapshot(aws, "fail")
-    keys = _jobs_object_keys(aws, "fail")
-    assert state is None
-    if step == "jobs_object":
-        assert (head, keys) == (None, [])
-    elif step == "META":
-        assert head is None and len(keys) == 1
-    else:
-        assert len(keys) == 1 and head is not None and head["jobs_ref"] == f"s3://{aws['bucket']}/{keys[0]}"
+    written = {_key("fail"): _doc_jobs("正文")}
+    assert typed(_values(aws, "fail")) == {"jobs_object": (None, None, {}), "META": (None, None, written),
+                                           "STATE": (_short_head("fail", _key("fail")), None, written)}[step]
 
 
 # ---- 被这一次自己先前已写成的结果挡下（ADR 0030 决定六「建 run 是条件写」条）：第一次请求已生效、响应丢失，SDK 重发 ----
@@ -1366,20 +1497,10 @@ def _record_operations(aws, ddb_run_store):
             client.meta.events.unregister("before-call", on_call)
 
 
-def _assert_created(aws, ddb_run_store, run_id: str, meta, state, *, objects: int) -> None:
-    """建成的 run 完整：读回的运行定义与运行态与写入的相同，头指向桶里的一个 jobs 对象、取得回，桶里共有 objects 个 jobs 对象。"""
-    head, raw_state, _ = _snapshot(aws, run_id)
-    keys = _jobs_object_keys(aws, run_id)
-    assert len(keys) == objects
-    assert head["jobs_ref"] in {f"s3://{aws['bucket']}/{k}" for k in keys}
-    assert raw_state["write_seq"] == 0 and raw_state["claim_count"] == 0
-    assert ddb_run_store.load_run_meta(run_id) == meta
-    assert ddb_run_store.load_run_state(run_id) == state
-
-
-def test_create_run_rekeys_when_the_resent_jobs_object_put_is_stopped_by_its_own_first_write(aws, ddb_run_store):
+def test_create_run_rekeys_when_the_resent_jobs_object_put_is_stopped_by_its_own_first_write(aws, ddb_run_store, monkeypatch):
     """jobs 对象的写第一次已写成、SDK 重发被它挡下（412）：不读对象、换一个新键再写，建 run 成功。头指向新键上的对象；先前那个对象
-    正文相同、没有记录指向它，留在桶里。"""
+    正文相同、没有记录指向它，留在桶里。读回的运行定义与运行态与写入的相同。"""
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32)
     log = _resend_once_after_success(aws["s3"], "PutObject")
     meta, state = _doc_meta("own-obj", "正文")
     with _record_operations(aws, ddb_run_store) as calls:
@@ -1387,34 +1508,30 @@ def test_create_run_rekeys_when_the_resent_jobs_object_put_is_stopped_by_its_own
 
     assert log == [(1, 200, None), (2, 412, "PreconditionFailed"), (1, 200, None)]
     assert calls == ["PutObject", "PutObject", "PutItem", "PutItem"]
-    _assert_created(aws, ddb_run_store, "own-obj", meta, state, objects=2)
-    head, _, objects = _snapshot(aws, "own-obj")
-    referenced = head["jobs_ref"].removeprefix(f"s3://{aws['bucket']}/")
-    [unreferenced] = [k for k in _jobs_object_keys(aws, "own-obj") if k != referenced]
-    assert objects[unreferenced] == objects[referenced]
+    first, second = _key("own-obj", "a" * 32), _key("own-obj", "b" * 32)
+    assert typed(_values(aws, "own-obj")) == (
+        _short_head("own-obj", second), _pending_item("own-obj"), {first: _doc_jobs("正文"), second: _doc_jobs("正文")})
+    assert typed((ddb_run_store.load_run_meta("own-obj"), ddb_run_store.load_run_state("own-obj"))) == (meta, _pending_state("own-obj"))
 
 
 def test_create_run_tries_three_jobs_object_keys_before_giving_up(aws, ddb_run_store, monkeypatch):
     """前两个键上的写都是第一次已写成、重发被它挡下：至多试三个键（ADR 0030 决定六「建 run 是条件写」条），第三个键写成，建 run
     成功，头指向第三个键上的对象，桶里有这三个对象。上限少于三个时这里抛 RunAlreadyExists。"""
-    from gherkai_core.adapters.run_store import jobs_object
-
-    segments = iter(["a" * 32, "b" * 32, "c" * 32])
-    monkeypatch.setattr(jobs_object, "_new_segment", lambda: next(segments))
+    _fixed_segments(monkeypatch, "a" * 32, "b" * 32, "c" * 32)
     log = _resend_once_after_success(aws["s3"], "PutObject", times=2)
     meta, state = _doc_meta("three", "正文")
     ddb_run_store.create_run(meta, state)
 
-    assert [status for _, status, _ in log] == [200, 412, 200, 412, 200]
-    assert _jobs_object_keys(aws, "three") == [f"definitions/three/{c * 32}.json" for c in "abc"]
-    _assert_created(aws, ddb_run_store, "three", meta, state, objects=3)
-    head, _, _ = _snapshot(aws, "three")
-    assert head["jobs_ref"] == f"s3://{aws['bucket']}/definitions/three/{'c' * 32}.json"
+    assert log == [(1, 200, None), (2, 412, "PreconditionFailed"), (1, 200, None), (2, 412, "PreconditionFailed"), (1, 200, None)]
+    keys = [_key("three", c * 32) for c in "abc"]
+    assert typed(_values(aws, "three")) == (_short_head("three", keys[2]), _pending_item("three"), {k: _doc_jobs("正文") for k in keys})
+    assert typed((ddb_run_store.load_run_meta("three"), ddb_run_store.load_run_state("three"))) == (meta, _pending_state("three"))
 
 
-def test_create_run_takes_a_head_that_points_to_its_own_jobs_object_as_its_own(aws, ddb_run_store):
+def test_create_run_takes_a_head_that_points_to_its_own_jobs_object_as_its_own(aws, ddb_run_store, monkeypatch):
     """头的写第一次已写成、SDK 重发被它挡下：条件不成立时带回的头指向这一次写下的 jobs 对象，认定是这一次的头，接着写运行态，建 run
-    成功；不另读。"""
+    成功；不另读。读回的运行定义与运行态与写入的相同。"""
+    _fixed_segments(monkeypatch, _SEGMENT)
     log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
                                      matches=lambda rd: _item_type_of(rd) == "META")
     meta, state = _doc_meta("own-head", "正文")
@@ -1423,12 +1540,15 @@ def test_create_run_takes_a_head_that_points_to_its_own_jobs_object_as_its_own(a
 
     assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
     assert calls == ["PutObject", "PutItem", "PutItem"]
-    _assert_created(aws, ddb_run_store, "own-head", meta, state, objects=1)
+    assert typed(_values(aws, "own-head")) == (
+        _short_head("own-head", _key("own-head")), _pending_item("own-head"), {_key("own-head"): _doc_jobs("正文")})
+    assert typed((ddb_run_store.load_run_meta("own-head"), ddb_run_store.load_run_state("own-head"))) == (meta, _pending_state("own-head"))
 
 
-def test_create_run_returns_when_the_resent_state_put_is_stopped_by_its_own_first_write(aws, ddb_run_store):
+def test_create_run_returns_when_the_resent_state_put_is_stopped_by_its_own_first_write(aws, ddb_run_store, monkeypatch):
     """运行态的写第一次已写成、SDK 重发被它挡下：头是这一次写成的，挡下它的运行态只可能出自这一次先前的那次写，按建成返回；不读、
-    不抛。"""
+    不抛。读回的运行定义与运行态与写入的相同。"""
+    _fixed_segments(monkeypatch, _SEGMENT)
     log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
                                      matches=lambda rd: _item_type_of(rd) == "STATE")
     meta, state = _doc_meta("own-state", "正文")
@@ -1437,12 +1557,17 @@ def test_create_run_returns_when_the_resent_state_put_is_stopped_by_its_own_firs
 
     assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
     assert calls == ["PutObject", "PutItem", "PutItem"]
-    _assert_created(aws, ddb_run_store, "own-state", meta, state, objects=1)
+    assert typed(_values(aws, "own-state")) == (
+        _short_head("own-state", _key("own-state")), _pending_item("own-state"), {_key("own-state"): _doc_jobs("正文")})
+    assert typed((ddb_run_store.load_run_meta("own-state"), ddb_run_store.load_run_state("own-state"))) == (
+        meta, _pending_state("own-state"))
 
 
-def test_create_run_returns_when_the_state_was_claimed_between_its_first_write_and_the_resend(aws, ddb_run_store):
+def test_create_run_returns_when_the_state_was_claimed_between_its_first_write_and_the_resend(aws, ddb_run_store, monkeypatch):
     """产品里的先后：运行态第一次已写成，流随即触发 kicker 认领了一个 job，之后 SDK 的重发才到、被这个运行态挡下。建 run 按建成
     返回、不覆盖：运行态是认领之后的内容（这个 job 为 running、认领计数 1、写入序号 1），头与 jobs 对象完整。"""
+    _fixed_segments(monkeypatch, _SEGMENT)
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     meta, state = _doc_meta("claimed", "正文")
     claimed: list[bool] = []
     log = _resend_once_after_success(ddb_run_store._table.meta.client, "PutItem",
@@ -1452,14 +1577,18 @@ def test_create_run_returns_when_the_state_was_claimed_between_its_first_write_a
 
     assert claimed == [True]
     assert log == [(1, 200, None), (2, 400, "ConditionalCheckFailedException")]
-    _, raw_state, _ = _snapshot(aws, "claimed")
-    assert raw_state["write_seq"] == 1 and raw_state["claim_count"] == 1
-    assert ddb_run_store.load_run_state("claimed").jobs["s"].status is Status.RUNNING
-    assert ddb_run_store.load_run_meta("claimed") == meta
+    assert typed(_values(aws, "claimed")) == (
+        _short_head("claimed", _key("claimed")), _claimed_item("claimed", _TOKEN_A), {_key("claimed"): _doc_jobs("正文")})
+    assert typed(ddb_run_store.load_run_state("claimed")) == RunState(
+        run_id="claimed", status=Status.RUNNING,
+        jobs={"s": JobState(scope_id="s", status=Status.RUNNING, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at="t", ended_at=None, high_water_mark=None, message=None, claim_count=1)
+    assert typed(ddb_run_store.load_run_meta("claimed")) == meta
 
 
 def test_create_run_reports_an_existing_run_when_the_stopped_head_put_brings_no_item_back(aws, ddb_run_store, monkeypatch):
     """头的条件写被挡下而错误里没有带回条目：认不出是不是这一次的头，按 run 已存在报出（抛 RunAlreadyExists），不再写运行态。"""
+    _fixed_segments(monkeypatch, _SEGMENT)
     table = ddb_run_store._table
     ccf = table.meta.client.exceptions.ConditionalCheckFailedException
     puts: list[str] = []
@@ -1473,11 +1602,14 @@ def test_create_run_reports_an_existing_run_when_the_stopped_head_put_brings_no_
         return real_put(**kw)
 
     monkeypatch.setattr(table, "put_item", put_item)
-    with pytest.raises(RunAlreadyExists) as ei:
-        ddb_run_store.create_run(*_doc_meta("no-item", "正文"))
+    got = outcome(ddb_run_store.create_run, *_doc_meta("no-item", "正文"))
     monkeypatch.undo()
-    assert isinstance(ei.value.__cause__, ccf) and puts == ["META"]
-    assert _snapshot(aws, "no-item")[:2] == (None, None)
+    assert (got, Raised.of(got.error.__cause__), puts) == (
+        Raised(RunAlreadyExists, "run no-item 已存在，不重新建立"),
+        Raised(ccf, "An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed"),
+        ["META"])
+    # 只留下先写的 jobs 对象
+    assert typed(_values(aws, "no-item")) == (None, None, {_key("no-item"): _doc_jobs("正文")})
 
 
 def test_create_run_writes_claim_count_zero_on_the_state_item(aws, ddb_run_store):
@@ -1485,7 +1617,7 @@ def test_create_run_writes_claim_count_zero_on_the_state_item(aws, ddb_run_store
     meta, state = _doc_meta("cc", "正文")
     ddb_run_store.create_run(meta, state)
     item = aws["ddb"].Table(aws["table_name"]).get_item(Key={"run_id": "cc", "item_type": "STATE"}, ConsistentRead=True)["Item"]
-    assert item["claim_count"] == 0
+    assert typed(item) == _pending_item("cc")
 
 
 # ---- 认领被这一次自己先前已生效的那次写挡下（ADR 0034 机制三「run 级状态只进不退」条④的「代价」一项）----
@@ -1554,6 +1686,13 @@ def _two_pending_jobs_run(ddb_run_store, run_id: str) -> None:
     ddb_run_store.create_run(*_doc_meta(run_id, "正文", extra_scope=True))
 
 
+def _two_job_item(run_id: str, s: dict, t: dict, *, claim_count: int, write_seq: int, **run) -> dict:
+    """`_two_pending_jobs_run(run_id)` 建的 run 经若干次写之后的 STATE 条目：s 与 t 的条目、认领计数与写入序号；run 级状态缺省为执行中，
+    run 给出别的顶层属性（结束之后的状态、状态分组、结束时刻与说明，或 HWM）。"""
+    return {**_pending_item(run_id, ("s", "t")), "status": "running", "claim_count": Decimal(claim_count),
+            "write_seq": Decimal(write_seq), "jobs": {"s": s, "t": t}, **run}
+
+
 def test_each_claim_writes_its_own_claim_token(ddb_run_store):
     """认领在这个 job 的条目里写下认领标记：16 个十六进制字符（64 位），每次认领各自随机生成，两个 job 的标记不同；它不是模型键，读回的
     JobState 里没有它。"""
@@ -1561,30 +1700,37 @@ def test_each_claim_writes_its_own_claim_token(ddb_run_store):
     for sid in ("s", "t"):
         assert ddb_run_store.try_claim_job("tokens", sid, claimed_at=_MINE) is True
 
-    jobs = _raw_state(ddb_run_store, "tokens")["jobs"]
-    assert all(re.fullmatch(r"[0-9a-f]{16}", jobs[sid]["claim_token"]) for sid in ("s", "t"))
-    assert jobs["s"]["claim_token"] != jobs["t"]["claim_token"]
-    assert ddb_run_store.load_run_state("tokens").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=_MINE)
+    raw = _raw_state(ddb_run_store, "tokens")
+    # 认领标记出自生产的随机源，这条用例核的就是它，固定不了，按形态比；两个 job 的标记不同
+    token = matching_text(r"[0-9a-f]{16}")
+    assert typed(raw) == _two_job_item("tokens", {"status": "running", "claimed_at": _MINE, "claim_token": token},
+                                       {"status": "running", "claimed_at": _MINE, "claim_token": token}, claim_count=2, write_seq=2)
+    assert raw["jobs"]["s"]["claim_token"] != raw["jobs"]["t"]["claim_token"]
+    claimed = {sid: JobState(scope_id=sid, status=Status.RUNNING, session_id=None, claimed_at=_MINE, result_id=None, message=None)
+               for sid in ("s", "t")}
+    assert typed(ddb_run_store.load_run_state("tokens")) == RunState(
+        run_id="tokens", status=Status.RUNNING, jobs=claimed, started_at="t", ended_at=None, high_water_mark=None, message=None,
+        claim_count=2)
 
 
 @pytest.mark.parametrize("claimed_at", [_MINE, None], ids=["with-claim-time", "without-claim-time"])
-def test_a_claim_stopped_by_its_own_first_write_is_taken_as_claimed(aws, ddb_run_store, claimed_at):
+def test_a_claim_stopped_by_its_own_first_write_is_taken_as_claimed(aws, ddb_run_store, monkeypatch, claimed_at):
     """认领的条件写第一次已写成、SDK 重发被它挡下：带回的条目里这个 job 是 running、认领标记等于这次写下的，认作认领成功、返回 True；
     不给认领时刻的认领同样认得出。认领计数与写入序号只由第一次写加一，条目里是第一次写下的标记。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "own-claim")
     other = _other_claimant(aws)
-    written: list[str] = []
+    written: list[dict] = []
     log = _resend_once_after_success(client, "UpdateItem", matches=_is_claim, before_resend=lambda: written.append(
-        _raw_state(other, "own-claim")["jobs"]["s"]["claim_token"]))
+        _raw_state(other, "own-claim")["jobs"]["s"]))
 
     assert ddb_run_store.try_claim_job("own-claim", "s", claimed_at=claimed_at) is True
 
     assert log == [(1, 200, None), (2, 400, _CCF)]
-    raw = _raw_state(ddb_run_store, "own-claim")
-    assert (raw["claim_count"], raw["write_seq"], raw["status"]) == (1, 1, "running")
-    assert raw["jobs"]["s"] == {"status": "running", "claim_token": written[0],
-                                **({"claimed_at": claimed_at} if claimed_at else {})}
+    entry = {"status": "running", "claim_token": _TOKEN_A, **({"claimed_at": claimed_at} if claimed_at else {})}
+    assert typed((written, _raw_state(ddb_run_store, "own-claim"))) == (
+        [entry], _two_job_item("own-claim", entry, {"status": "pending"}, claim_count=1, write_seq=1))
 
 
 @pytest.mark.parametrize("metadata", [None, {}, {"RetryAttempts": 0}], ids=["no-metadata", "no-retry-attempts", "zero"])
@@ -1593,6 +1739,7 @@ def test_a_claim_stopped_by_its_own_write_is_taken_whatever_the_resend_count(ddb
     认作认领成功，判断只看带回的条目。先照常写成这次认领，再抛出带回写成之后条目的错误。认领计数与写入序号只加一。"""
     from boto3.dynamodb.types import TypeSerializer
 
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     _two_pending_jobs_run(ddb_run_store, "no-count")
     table = ddb_run_store._table
     ccf = table.meta.client.exceptions.ConditionalCheckFailedException
@@ -1610,29 +1757,36 @@ def test_a_claim_stopped_by_its_own_write_is_taken_whatever_the_resend_count(ddb
     monkeypatch.setattr(table, "update_item", update_item)
     assert ddb_run_store.try_claim_job("no-count", "s", claimed_at=_MINE) is True
     monkeypatch.undo()
-    raw = _raw_state(ddb_run_store, "no-count")
-    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
-    assert ddb_run_store.load_run_state("no-count").jobs["s"] == JobState("s", Status.RUNNING, claimed_at=_MINE)
+    assert typed(_raw_state(ddb_run_store, "no-count")) == _two_job_item(
+        "no-count", {"status": "running", "claimed_at": _MINE, "claim_token": _TOKEN_A}, {"status": "pending"}, claim_count=1, write_seq=1)
+    assert typed(ddb_run_store.load_run_state("no-count")) == RunState(
+        run_id="no-count", status=Status.RUNNING,
+        jobs={"s": JobState(scope_id="s", status=Status.RUNNING, session_id=None, claimed_at=_MINE, result_id=None, message=None),
+              "t": JobState(scope_id="t", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at="t", ended_at=None, high_water_mark=None, message=None, claim_count=1)
 
 
 @pytest.mark.parametrize("theirs", [_THEIRS, _MINE], ids=["other-time", "same-time"])
-def test_a_claim_stopped_by_another_claimant_without_a_resend_is_not_taken(aws, ddb_run_store, theirs):
+def test_a_claim_stopped_by_another_claimant_without_a_resend_is_not_taken(aws, ddb_run_store, monkeypatch, theirs):
     """别的认领方抢先、这次请求没有重发：带回的认领标记是对方的，返回 False，认领时刻恰好与这次的相同也一样。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A, _TOKEN_B)  # 对方先认领，取到 a
     _two_pending_jobs_run(ddb_run_store, "other-first")
     assert _other_claimant(aws).try_claim_job("other-first", "s", claimed_at=theirs) is True
-    before = _raw_state(ddb_run_store, "other-first")
+    by_them = _two_job_item("other-first", {"status": "running", "claimed_at": theirs, "claim_token": _TOKEN_A}, {"status": "pending"},
+                            claim_count=1, write_seq=1)
+    assert typed(_raw_state(ddb_run_store, "other-first")) == by_them
 
     assert ddb_run_store.try_claim_job("other-first", "s", claimed_at=_MINE) is False
 
-    assert _raw_state(ddb_run_store, "other-first") == before
-    assert (before["claim_count"], before["write_seq"], before["jobs"]["s"]["claimed_at"]) == (1, 1, theirs)
+    assert typed(_raw_state(ddb_run_store, "other-first")) == by_them
 
 
 @pytest.mark.parametrize("theirs", [_MINE, _THEIRS], ids=["same-time", "other-time"])
-def test_a_resent_claim_stopped_by_another_claimant_is_not_taken(aws, ddb_run_store, theirs):
+def test_a_resent_claim_stopped_by_another_claimant_is_not_taken(aws, ddb_run_store, monkeypatch, theirs):
     """两方认领同一个 job：这一方的第一次请求没有发到表、报成读超时，其间另一方认领写成，SDK 的重发被它挡下。SDK 报告这次重发过，两方
     用同一个认领时刻（同一微秒）时带回的认领时刻也与这次的相同，而认领标记是对方的：返回 False，两方里只有对方返回 True；认领计数与写入
     序号各只由对方那一次加一，条目里是对方的标记。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A, _TOKEN_B)  # 这一方先生成认领标记 a，其间对方取到 b
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "resent-lost")
     other = _other_claimant(aws)
@@ -1647,24 +1801,24 @@ def test_a_resent_claim_stopped_by_another_claimant_is_not_taken(aws, ddb_run_st
 
     assert ddb_run_store.try_claim_job("resent-lost", "s", claimed_at=_MINE) is False
 
-    assert theirs_seen[0] is True
     assert answers == [(_CCF, 1)]  # 前提：SDK 报告这次请求重发过
-    raw = _raw_state(ddb_run_store, "resent-lost")
-    assert (raw["claim_count"], raw["write_seq"]) == (1, 1)
-    assert raw["jobs"]["s"] == theirs_seen[1] == {"status": "running", "claimed_at": theirs,
-                                                  "claim_token": theirs_seen[1]["claim_token"]}
+    by_them = {"status": "running", "claimed_at": theirs, "claim_token": _TOKEN_B}
+    assert typed((theirs_seen, _raw_state(ddb_run_store, "resent-lost"))) == (
+        [True, by_them], _two_job_item("resent-lost", by_them, {"status": "pending"}, claim_count=1, write_seq=1))
 
 
 @pytest.mark.parametrize("change", ["job-ended", "run-ended"])
-def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_run_store, change):
+def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_run_store, monkeypatch, change):
     """这次认领第一次已写成，SDK 重发之前这个 job 被记下终态，或 run 被处置结束：这两种写把这个 job 写成别的状态，同时去掉它的认领标记。
     重发被挡下，带回的条目里这个 job 已不是 running，返回 False，不起 task。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "ended-between")
     other = _other_claimant(aws)
 
     def end_it():
-        assert "claim_token" in _raw_state(other, "ended-between")["jobs"]["s"], "前提：第一次写已写下认领标记"
+        # 前提：第一次写已写下认领标记
+        assert typed(_raw_state(other, "ended-between")["jobs"]["s"]) == {"status": "running", "claimed_at": _MINE, "claim_token": _TOKEN_A}
         if change == "job-ended":
             assert other.commit_job_states("ended-between", [JobState("s", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
         else:
@@ -1675,22 +1829,27 @@ def test_a_resent_claim_whose_job_or_run_ended_in_between_is_not_taken(aws, ddb_
     assert ddb_run_store.try_claim_job("ended-between", "s", claimed_at=_MINE) is False
 
     assert log == [(1, 200, None), (2, 400, _CCF)]
-    entry = _raw_state(ddb_run_store, "ended-between")["jobs"]["s"]
-    assert (entry["status"], entry["claimed_at"]) == ("passed" if change == "job-ended" else "aborted", _MINE)
-    assert "claim_token" not in entry
+    if change == "job-ended":
+        expected = _two_job_item("ended-between", {"status": "passed", "claimed_at": _MINE}, {"status": "pending"}, claim_count=1,
+                                 write_seq=2)
+    else:
+        expected = _two_job_item(
+            "ended-between", {"status": "aborted", "claimed_at": _MINE, "message": f"{_EXITED}，job 没有结果（已记为已结束）"},
+            {"status": "skipped", "message": f"{_EXITED}，job 没有启动（已记为已结束）"}, claim_count=1, write_seq=2, status="aborted",
+            status_group="aborted", ended_at="2026-07-01T00:02:00Z", message=f"{_EXITED}（已记为已结束）")
+    assert typed(_raw_state(ddb_run_store, "ended-between")) == expected
 
 
-def test_a_resent_claim_whose_run_was_ended_as_error_in_between_is_not_taken(aws, ddb_run_store):
+def test_a_resent_claim_whose_run_was_ended_as_error_in_between_is_not_taken(aws, ddb_run_store, monkeypatch):
     """这次认领第一次已写成，SDK 重发之前 run 由结束写的 error 变体结束：它原样复制读到的条目，这个 job 记 error，条目里还留着这次写下的
     认领标记与别的写方写下的不认识的属性。重发被挡下，带回的标记等于这次写下的，而这个 job 已不是 running：返回 False，不起 task。只比较
     标记、不看状态的判断会在这里把它认作认领成功。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "error-between")
     other = _other_claimant(aws)
-    written: list[str] = []
 
     def end_as_error():
-        written.append(_raw_state(other, "error-between")["jobs"]["s"]["claim_token"])
         _set_entry_attr(other, "error-between", "s", "future_note", "kept")
         assert other.end_run_as_error("error-between", "原因", ended_at="2026-07-01T00:02:00Z") is True
 
@@ -1699,14 +1858,18 @@ def test_a_resent_claim_whose_run_was_ended_as_error_in_between_is_not_taken(aws
     assert ddb_run_store.try_claim_job("error-between", "s", claimed_at=_MINE) is False
 
     assert log == [(1, 200, None), (2, 400, _CCF)]
-    assert _raw_state(ddb_run_store, "error-between")["jobs"]["s"] == {
-        "status": "error", "message": "原因", "claimed_at": _MINE, "claim_token": written[0], "future_note": "kept"}
+    assert typed(_raw_state(ddb_run_store, "error-between")) == _two_job_item(
+        "error-between", {"status": "error", "message": "原因", "claimed_at": _MINE, "claim_token": _TOKEN_A, "future_note": "kept"},
+        {"status": "error", "message": "原因"}, claim_count=1, write_seq=2, status="error", status_group="error",
+        ended_at="2026-07-01T00:02:00Z", message="原因")
 
 
-def test_the_claim_token_outlives_writes_that_keep_the_job_running(aws, ddb_run_store):
+def test_the_claim_token_outlives_writes_that_keep_the_job_running(aws, ddb_run_store, monkeypatch):
     """s 与 t 都已认领：这一方认领 s 的第一次已写成，SDK 重发之前另一方依次投影写下 s 的会话、执行中的写再写一次 s、记下 t 的终态。前两种
     写不提及认领标记，s 的标记原样在；终态写把 t 写成别的状态，去掉 t 的标记，s 仍为 running、标记并回。之后迟到的重发被挡下，带回的条目
     里 s 是 running、标记是这次写下的，认作认领成功；认领计数为 2。"""
+    mine, theirs = _TOKEN_B, _TOKEN_A
+    _fixed_claim_tokens(monkeypatch, theirs, mine)  # 另一方先认领 t
     client = ddb_run_store._table.meta.client
     _two_pending_jobs_run(ddb_run_store, "outlive")
     other = _other_claimant(aws)
@@ -1729,27 +1892,34 @@ def test_the_claim_token_outlives_writes_that_keep_the_job_running(aws, ddb_run_
     assert ddb_run_store.try_claim_job("outlive", "s", claimed_at=_MINE) is True
 
     assert log == [(1, 200, None), (2, 400, _CCF)]
-    mine, theirs = seen["claimed"]["s"]["claim_token"], seen["claimed"]["t"]["claim_token"]
-    assert seen["project_state"] == {"status": "running", "claimed_at": _MINE, "session_id": "sess-1", "claim_token": mine}
-    assert seen["update_job_state"] == {"status": "running", "claimed_at": _MINE, "session_id": "sess-2", "claim_token": mine}
-    assert seen["commit_job_states"] == {"s": seen["update_job_state"], "t": {"status": "passed", "claimed_at": _THEIRS}}
-    raw = _raw_state(ddb_run_store, "outlive")
-    assert raw["claim_count"] == 2 and raw["jobs"]["s"]["claim_token"] == mine and mine != theirs
+    s_last = {"status": "running", "claimed_at": _MINE, "session_id": "sess-2", "claim_token": mine}
+    t_done = {"status": "passed", "claimed_at": _THEIRS}
+    assert typed(seen) == {
+        "claimed": {"s": {"status": "running", "claimed_at": _MINE, "claim_token": mine},
+                    "t": {"status": "running", "claimed_at": _THEIRS, "claim_token": theirs}},
+        "project_state": {"status": "running", "claimed_at": _MINE, "session_id": "sess-1", "claim_token": mine},
+        "update_job_state": s_last, "commit_job_states": {"s": s_last, "t": t_done}}
+    assert typed(_raw_state(ddb_run_store, "outlive")) == _two_job_item("outlive", s_last, t_done, claim_count=2, write_seq=5,
+                                                                         high_water_mark=Decimal(1))
 
 
-def test_end_run_drops_the_claim_token_of_the_jobs_it_ends_and_keeps_unknown_attributes(ddb_run_store):
+def test_end_run_drops_the_claim_token_of_the_jobs_it_ends_and_keeps_unknown_attributes(ddb_run_store, monkeypatch):
     """处置的结束写把执行中的 s 记为 aborted、没有启动的 t 记 skipped：s 的认领标记随之去掉，条目里本版本不认识的属性原样在。"""
+    _fixed_claim_tokens(monkeypatch, _TOKEN_A)
     _two_pending_jobs_run(ddb_run_store, "end-drops")
     assert ddb_run_store.try_claim_job("end-drops", "s", claimed_at=_MINE) is True
     _set_entry_attr(ddb_run_store, "end-drops", "s", "future_note", "kept")
-    assert "claim_token" in _raw_state(ddb_run_store, "end-drops")["jobs"]["s"], "前提：执行中的 s 带认领标记"
-    ending = RUN_ENDINGS["settle-advancer-exited"]
+    # 前提：执行中的 s 带认领标记
+    assert typed(_raw_state(ddb_run_store, "end-drops")["jobs"]["s"]) == {
+        "status": "running", "claimed_at": _MINE, "claim_token": _TOKEN_A, "future_note": "kept"}
 
-    assert ddb_run_store.end_run("end-drops", ending, ended_at="2026-07-01T00:02:00Z") is True
+    assert ddb_run_store.end_run("end-drops", RUN_ENDINGS["settle-advancer-exited"], ended_at="2026-07-01T00:02:00Z") is True
 
-    jobs = _raw_state(ddb_run_store, "end-drops")["jobs"]
-    assert jobs["s"] == {"status": "aborted", "message": ending.aborted_message, "claimed_at": _MINE, "future_note": "kept"}
-    assert jobs["t"] == {"status": "skipped", "message": ending.skipped_message}
+    assert typed(_raw_state(ddb_run_store, "end-drops")) == _two_job_item(
+        "end-drops",
+        {"status": "aborted", "message": f"{_EXITED}，job 没有结果（已记为已结束）", "claimed_at": _MINE, "future_note": "kept"},
+        {"status": "skipped", "message": f"{_EXITED}，job 没有启动（已记为已结束）"}, claim_count=1, write_seq=2, status="aborted",
+        status_group="aborted", ended_at="2026-07-01T00:02:00Z", message=f"{_EXITED}（已记为已结束）")
 
 
 # ---- 点名的标识（ADR 0030 决定三「点名」条）：jobs Map 条目里的键，与重读再算时的沿用 ----
@@ -1764,11 +1934,18 @@ def test_job_entries_carry_result_id_only_when_named(aws, ddb_run_store):
                                            ended_at="never") is CommitOutcome.OPEN
     assert ddb_run_store.end_run("rid-run", RUN_ENDINGS["deadline"], ended_at="2026-07-01T00:05:00Z") is True
 
-    raw = aws["ddb"].Table(aws["table_name"]).get_item(Key={"run_id": "rid-run", "item_type": "STATE"})["Item"]["jobs"]
-    assert raw[sid0]["result_id"] == "0123456789abcdef"
-    assert "result_id" not in raw[sid1]
-    got = ddb_run_store.load_run_state("rid-run")
-    assert (got.jobs[sid0].result_id, got.jobs[sid1].result_id) == ("0123456789abcdef", None)
+    run_message, skipped = "已超过允许运行的时间", "这个 run 已超过允许运行的时间，job 没有启动"
+    assert typed(_state_item(ddb_run_store, "rid-run")) == {
+        "run_id": "rid-run", "item_type": "STATE", "status": "aborted", "status_group": "aborted", "started_at": "2026-07-01T00:00:00Z",
+        "ended_at": "2026-07-01T00:05:00Z", "message": run_message, "claim_count": Decimal(1), "write_seq": Decimal(3),
+        "jobs": {sid0: {"status": "passed", "claimed_at": "2026-07-01T00:01:00Z", "result_id": "0123456789abcdef"},
+                 sid1: {"status": "skipped", "message": skipped}}}
+    assert typed(ddb_run_store.load_run_state("rid-run")) == RunState(
+        run_id="rid-run", status=Status.ABORTED,
+        jobs={sid0: JobState(scope_id=sid0, status=Status.PASSED, session_id=None, claimed_at="2026-07-01T00:01:00Z",
+                             result_id="0123456789abcdef", message=None),
+              sid1: JobState(scope_id=sid1, status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None, message=skipped)},
+        started_at="2026-07-01T00:00:00Z", ended_at="2026-07-01T00:05:00Z", high_water_mark=None, message=run_message, claim_count=1)
 
 
 def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws, jobs_objects, monkeypatch):
@@ -1804,7 +1981,10 @@ def test_commit_rejected_by_the_write_seq_names_the_same_id_after_rereading(aws,
     assert store.commit_job_states("seq-run", [given], ended_at="never") is CommitOutcome.OPEN
 
     assert log == ["other", "write-rejected", "write-ok"]
-    got = store.load_run_state("seq-run")
-    assert got.jobs[sid_a] == JobState(sid_a, Status.PASSED, session_id="sess-a", claimed_at="2026-07-01T00:01:00Z",
-                                       result_id="00000000000000a1")
-    assert got.jobs[sid_b] == JobState(sid_b, Status.RUNNING, claimed_at="2026-07-01T00:02:00Z")
+    assert typed(store.load_run_state("seq-run")) == RunState(
+        run_id="seq-run", status=Status.RUNNING,
+        jobs={sid_a: JobState(scope_id=sid_a, status=Status.PASSED, session_id="sess-a", claimed_at="2026-07-01T00:01:00Z",
+                              result_id="00000000000000a1", message=None),
+              sid_b: JobState(scope_id=sid_b, status=Status.RUNNING, session_id=None, claimed_at="2026-07-01T00:02:00Z", result_id=None,
+                              message=None)},
+        started_at="2026-07-01T00:00:00Z", ended_at=None, high_water_mark=None, message=None, claim_count=2)

@@ -6,18 +6,15 @@ env 注入、job 对象的键、tag 与读回的整份 job 行、放置失败的
 """
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from urllib.parse import quote
-
-import pytest
 
 from gherkai_core.adapters.fargate_engine import FargateEngine, events_pk
 from gherkai_core.model import Job, Scenario, Step
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import json_lines  # noqa: E402
+from _exits import Raised, json_lines, matching_text, outcome, typed  # noqa: E402
 
 
 _RUN_ID = "20260707T120000Z-abc123"
@@ -33,30 +30,52 @@ def _job(scope_id: str = "browse") -> Job:
 
 def _engine(fargate, run_id: str = _RUN_ID, region: str | None = None,
             artifact_s3: tuple[str, str] | None = None, sdk_artifact_dir_env: dict | None = None,
-            extra_env: dict | None = None) -> FargateEngine:
+            extra_env: dict | None = None, task_definition: str | None = None,
+            container_name: str | None = None) -> FargateEngine:
+    """task_definition 与 container_name 为 None 时取 `fargate` 夹具注册的 task definition 与它的 container。"""
     return FargateEngine(
         ecs_client=fargate["ecs"], s3_client=fargate["s3"],
-        run_id=run_id, cluster=fargate["cluster"], task_definition=fargate["task_def"],
+        run_id=run_id, cluster=fargate["cluster"],
+        task_definition=fargate["task_def"] if task_definition is None else task_definition,
         network_config=fargate["network_config"], job_s3=(fargate["bucket"], f"{run_id}/jobs-in/"),
-        events_table_name=fargate["events_table_name"], container_name=fargate["container_name"],
+        events_table_name=fargate["events_table_name"],
+        container_name=fargate["container_name"] if container_name is None else container_name,
         artifact_s3=artifact_s3, sdk_artifact_dir_env=sdk_artifact_dir_env, extra_env=extra_env, region=region,
         # 不接 profile——容器用 task role
     )
 
 
-def _spy_run_task(fargate, monkeypatch) -> dict:
-    """拦 ecs.run_task（仍转给 moto 真起 task），返回记下的那次调用参数。"""
+def _spy_run_task(fargate, monkeypatch) -> list[dict]:
+    """拦 ecs.run_task（仍转给 moto 真起 task），返回一个列表：按先后记下每一次调用的整份参数。"""
     real = fargate["ecs"].run_task
-    captured: dict = {}
-    monkeypatch.setattr(fargate["ecs"], "run_task", lambda **kw: captured.update(kw) or real(**kw))
-    return captured
+    calls: list[dict] = []
+    monkeypatch.setattr(fargate["ecs"], "run_task", lambda **kw: calls.append(dict(kw)) or real(**kw))
+    return calls
 
 
-def _start_and_capture_env(fargate, monkeypatch, eng) -> dict:
-    """执行 start_scope、拦 run_task 抓 overrides env → 返回 {name: value} dict。"""
-    captured = _spy_run_task(fargate, monkeypatch)
-    eng.start_scope(_job("browse"))
-    return {e["name"]: e["value"] for e in captured["overrides"]["containerOverrides"][0]["environment"]}
+def _job_line(scope_id: str) -> dict:
+    """`_job(scope_id)` 的 job 行，逐键写出。"""
+    return {"schemaVersion": 2, "scope": {"id": scope_id, "name": scope_id}, "engine": "novaact",
+            "scenarios": [{"id": "sc:0", "name": "s", "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+            "assertionVotes": 1, "timeoutS": 300.0, "target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": None}
+
+
+def _io_env() -> list[dict]:
+    """`_job("browse")` 的 task 都注入的四项：job 对象的位置、events 表、run_id 与 scope_id。"""
+    return [{"name": "JOB_S3_URI", "value": f"s3://gherkai-artifacts/{_RUN_ID}/jobs-in/browse.json"},
+            {"name": "EVENTS_DDB_TABLE", "value": "gherkai-events"},
+            {"name": "RUN_ID", "value": _RUN_ID},
+            {"name": "SCOPE_ID", "value": "browse"}]
+
+
+def _run_task_call(fargate, environment: list[dict], *, task_definition: str | None = None, container: str = "worker") -> dict:
+    """start_scope 发出的 RunTask 的整份参数：注入 container 的环境变量是 environment，其余各项是装配时给出的值（cluster、
+    显式 revision 的 task definition、网络配置原样传入，ADR 0038），startedBy 是 run_id（超时处置按它定位本 run 的 task，ADR 0034
+    「job timeout」节）。task_definition 为 None 时是 `fargate` 夹具注册的那一份，它的 container 叫 worker。"""
+    return {"cluster": fargate["cluster"], "taskDefinition": fargate["task_def"] if task_definition is None else task_definition,
+            "launchType": "FARGATE", "networkConfiguration": {"awsvpcConfiguration": fargate["network_config"]},
+            "overrides": {"containerOverrides": [{"name": container, "environment": environment}]},
+            "count": 1, "startedBy": _RUN_ID}
 
 
 # ---- events_pk：复合键防重复运行相撞（ADR 0024）----
@@ -78,14 +97,13 @@ def test_fargate_engine_offers_only_start_scope_and_no_engine_port():
 # ---- start_scope：PutObject job + RunTask 注入 env（moto 忠实）----
 def test_start_scope_puts_job_to_s3_and_returns_task_arn(fargate):
     eng = _engine(fargate)
-    task_arn = eng.start_scope(_job())
-    # 返回 moto 真起的那个 task 的 ARN（调用方不轮询、不读事件，只拿它）
-    tasks = fargate["ecs"].list_tasks(cluster=fargate["cluster"])["taskArns"]
-    assert task_arn in tasks
-    # job 已 PutObject 到 s3://bucket/<run_id>/jobs-in/<scope_id>.json，内容就是 job_to_line 的输出
+    task_arn = outcome(eng.start_scope, _job())
+    # 返回 moto 真起的那个 task 的 ARN（调用方不轮询、不读事件，只拿它）；ARN 末段的 task 标识由 moto 随机生成，按形态比
+    assert typed(task_arn) == typed(matching_text(r"arn:aws:ecs:us-east-1:123456789012:task/test-cluster/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}"))
+    assert fargate["ecs"].list_tasks(cluster=fargate["cluster"])["taskArns"] == [task_arn]
+    # job 已 PutObject 到 s3://bucket/<run_id>/jobs-in/<scope_id>.json，内容是一行以换行结尾的 job 行
     obj = fargate["s3"].get_object(Bucket=fargate["bucket"], Key=f"{_RUN_ID}/jobs-in/browse.json")
-    body = obj["Body"].read().decode("utf-8").strip()
-    assert json.loads(body)["scope"]["id"] == "browse"
+    assert json_lines(obj["Body"].read().decode("utf-8")) == [_job_line("browse")]
 
 
 def _device_app_job() -> Job:
@@ -135,10 +153,11 @@ def test_start_scope_job_key_quotes_scope_id(fargate):
     eng = _engine(fargate)
     sid = "features/deterministic_step.feature:7"
     eng.start_scope(_job(sid))
-    expected_key = f"{_RUN_ID}/jobs-in/{quote(sid, safe='')}.json"  # features%2Fdeterministic_step.feature%3A7.json
-    obj = fargate["s3"].get_object(Bucket=fargate["bucket"], Key=expected_key)  # 能取到就说明 key 用了 quote
-    assert json.loads(obj["Body"].read().decode("utf-8"))["scope"]["id"] == sid
-    assert "%2F" in expected_key and "%3A" in expected_key  # 确认 / 和 : 都被编码（不造子前缀）
+    # 桶里只有这一个对象，/ 和 : 都编码成键里的一段（不造子前缀）
+    expected_key = f"{_RUN_ID}/jobs-in/features%2Fdeterministic_step.feature%3A7.json"
+    assert [o["Key"] for o in fargate["s3"].list_objects_v2(Bucket=fargate["bucket"])["Contents"]] == [expected_key]
+    obj = fargate["s3"].get_object(Bucket=fargate["bucket"], Key=expected_key)
+    assert json_lines(obj["Body"].read().decode("utf-8")) == [_job_line(sid)]
 
 
 def test_start_scope_job_in_tagged_for_lifecycle(fargate):
@@ -147,35 +166,40 @@ def test_start_scope_job_in_tagged_for_lifecycle(fargate):
     eng = _engine(fargate)
     sid = "features/x.feature:1"
     eng.start_scope(_job(sid))
-    key = f"{_RUN_ID}/jobs-in/{quote(sid, safe='')}.json"
+    key = f"{_RUN_ID}/jobs-in/features%2Fx.feature%3A1.json"
     tags = fargate["s3"].get_object_tagging(Bucket=fargate["bucket"], Key=key)["TagSet"]
-    assert {"Key": "gherkai", "Value": "job-in"} in tags, f"job-in 对象缺 gherkai=job-in tag：{tags}"
+    assert tags == [{"Key": "gherkai", "Value": "job-in"}]
 
 
 def test_start_scope_runtask_injects_env(fargate, monkeypatch):
-    # 拦 ecs.run_task 记录 env 注入（验 JOB_S3_URI/EVENTS_DDB_TABLE/RUN_ID/SCOPE_ID 都传对）与 RunTask 的其余参数
-    captured = _spy_run_task(fargate, monkeypatch)
-    _engine(fargate).start_scope(_job("browse"))
-    # env 注入在 containerOverrides，指名的是 worker container
-    override = captured["overrides"]["containerOverrides"][0]
-    assert override["name"] == fargate["container_name"]
-    env = {e["name"]: e["value"] for e in override["environment"]}
-    assert env["RUN_ID"] == _RUN_ID
-    assert env["SCOPE_ID"] == "browse"
-    assert env["EVENTS_DDB_TABLE"] == fargate["events_table_name"]
-    assert env["JOB_S3_URI"] == f"s3://{fargate['bucket']}/{_RUN_ID}/jobs-in/browse.json"
-    assert captured["launchType"] == "FARGATE"
-    assert captured["taskDefinition"] == fargate["task_def"]  # 原样传入的显式 revision ARN（ADR 0038），不做名字推导
-    assert captured["cluster"] == fargate["cluster"]
-    assert captured["networkConfiguration"] == {"awsvpcConfiguration": fargate["network_config"]}
-    assert captured["count"] == 1
+    """拦 ecs.run_task 记录整份参数：env 注入在 containerOverrides、指名的是 worker container，只有 JOB_S3_URI/EVENTS_DDB_TABLE/
+    RUN_ID/SCOPE_ID 四项；task definition 是原样传入的显式 revision ARN（ADR 0038），不做名字推导；startedBy 是 run_id（ADR 0034
+    「job timeout」节：超时处置用 ListTasks(startedBy=run_id) 定位本 run 的 task，≤36 字符：run_id 形如 20260707T120000Z-abc123 共 23
+    字符）。region 为 None（真无 region）时不注入 AWS_REGION（不硬写空值、留 fail-loud）；artifact_s3 为 None（不上传，如无 report
+    落点）时不注入 ARTIFACT_S3_*（worker no-op 报 file://）；AWS_PROFILE 从不注入（FargateEngine 根本不接 profile 参数）。一次
+    start_scope 只发一次 RunTask。"""
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, region=None, artifact_s3=None).start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, _io_env())])
+
+
+def test_start_scope_injects_env_into_the_container_named_at_assembly(fargate, monkeypatch):
+    """env 注到装配时点名的 container：task definition 里的 container 不叫 worker 时，overrides 指名的是装配时给出的那个名字。"""
+    task_def = fargate["ecs"].register_task_definition(
+        family="browser-task", requiresCompatibilities=["FARGATE"], networkMode="awsvpc", cpu="256", memory="512",
+        containerDefinitions=[{"name": "browser-worker", "image": "busybox:latest", "cpu": 256, "memory": 512, "essential": True}],
+    )["taskDefinition"]["taskDefinitionArn"]
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, task_definition=task_def, container_name="browser-worker").start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, _io_env(), task_definition=task_def, container="browser-worker")])
 
 
 def test_start_scope_injects_extra_env(fargate, monkeypatch):
     # extra_env（ADR 0035）：组合根算好的通用附加 env（如 GHERKAI_EXTRA_HTTP_HEADERS）逐条注 RunTask overrides
-    eng = _engine(fargate, extra_env={"GHERKAI_EXTRA_HTTP_HEADERS": '{"ngrok-skip-browser-warning": "1"}'})
-    env = _start_and_capture_env(fargate, monkeypatch, eng)
-    assert env["GHERKAI_EXTRA_HTTP_HEADERS"] == '{"ngrok-skip-browser-warning": "1"}'
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, extra_env={"GHERKAI_EXTRA_HTTP_HEADERS": '{"ngrok-skip-browser-warning": "1"}'}).start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, [
+        *_io_env(), {"name": "GHERKAI_EXTRA_HTTP_HEADERS", "value": '{"ngrok-skip-browser-warning": "1"}'}])])
 
 
 def test_artifact_injection_kwargs_are_mandatory(fargate):
@@ -191,57 +215,39 @@ def test_artifact_injection_kwargs_are_mandatory(fargate):
         events_table_name=fargate["events_table_name"], container_name=fargate["container_name"],
         artifact_s3=None, sdk_artifact_dir_env={},
     )
-    assert FargateEngine(**base) is not None  # 前提：显式给空值照样构造得出
-    for omitted in ("artifact_s3", "sdk_artifact_dir_env"):
-        with pytest.raises(TypeError):
-            FargateEngine(**{k: v for k, v in base.items() if k != omitted})  # type: ignore[call-arg]
-
-
-def test_start_scope_sets_started_by_run_id(fargate, monkeypatch):
-    # startedBy=run_id（ADR 0034「job timeout」节）：超时处置用 ListTasks(startedBy=run_id) 定位本 run 的
-    # task（≤36 字符：run_id 形如 20260707T120000Z-abc123 共 23 字符）。
-    captured = _spy_run_task(fargate, monkeypatch)
-    _engine(fargate).start_scope(_job())
-    assert captured["startedBy"] == _RUN_ID
+    assert type(outcome(FargateEngine, **base)) is FargateEngine  # 前提：显式给空值照样构造得出
+    # 整句是解释器对缺一个仅限关键字的参数的原话
+    assert [outcome(FargateEngine, **{k: v for k, v in base.items() if k != omitted})
+            for omitted in ("artifact_s3", "sdk_artifact_dir_env")] == [
+        Raised(TypeError, f"FargateEngine.__init__() missing 1 required keyword-only argument: '{omitted}'")
+        for omitted in ("artifact_s3", "sdk_artifact_dir_env")]
 
 
 def test_start_scope_injects_region_never_profile(fargate, monkeypatch):
     # region 非 None（部署所在区域，ADR 0016 决策 C）→ overrides env 注入 AWS_REGION，与推进器 store 句柄同一个 region。
     # Fargate 容器不继承宿主 env、不吃 profile config，不注入 region 则 worker → NoRegionError/AgentCore InvalidRegionError。
     # **AWS_PROFILE 绝不注入**（正确的非对称）：容器用 task role，注入 profile 名会 ProfileNotFound 盖过 task role。
-    env = _start_and_capture_env(fargate, monkeypatch, _engine(fargate, region="us-west-2"))
-    assert env["AWS_REGION"] == "us-west-2"
-    assert "AWS_PROFILE" not in env  # FargateEngine 根本不接 profile 参数、绝不注入
-
-
-def test_start_scope_omits_region_when_none(fargate, monkeypatch):
-    # region=None（真无 region）→ 不注入（不硬写空值、留 fail-loud）。AWS_PROFILE 同样从不注入。
-    env = _start_and_capture_env(fargate, monkeypatch, _engine(fargate, region=None))
-    assert "AWS_REGION" not in env
-    assert "AWS_PROFILE" not in env
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, region="us-west-2").start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, [*_io_env(), {"name": "AWS_REGION", "value": "us-west-2"}])])
 
 
 def test_start_scope_injects_artifact_s3_env(fargate, monkeypatch):
     # artifact_s3 非 None（cloud 必注入，ADR 0029）→ overrides env 注入 ARTIFACT_S3_BUCKET/PREFIX，worker
     # ArtifactUploader 据此上传→报 s3://→删本地。**不注入则容器盘停即销毁、产物必丢**（ADR 0029/0032）——这条守卫防回归。
-    env = _start_and_capture_env(fargate, monkeypatch, _engine(fargate, artifact_s3=("bkt", "reports/rid-1/")))
-    assert env["ARTIFACT_S3_BUCKET"] == "bkt"
-    assert env["ARTIFACT_S3_PREFIX"] == "reports/rid-1/"
-
-
-def test_start_scope_omits_artifact_s3_when_none(fargate, monkeypatch):
-    # artifact_s3=None（不上传，如无 report 落点）→ 不注入 ARTIFACT_S3_*（worker no-op 报 file://）。
-    env = _start_and_capture_env(fargate, monkeypatch, _engine(fargate, artifact_s3=None))
-    assert "ARTIFACT_S3_BUCKET" not in env
-    assert "ARTIFACT_S3_PREFIX" not in env
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, artifact_s3=("bkt", "reports/rid-1/")).start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, [*_io_env(), {"name": "ARTIFACT_S3_BUCKET", "value": "bkt"},
+                                                           {"name": "ARTIFACT_S3_PREFIX", "value": "reports/rid-1/"}])])
 
 
 def test_start_scope_injects_sdk_artifact_dir_env(fargate, monkeypatch):
     # SDK 产物落点 env（NOVA_LOGS_DIR 等）也须注入——**否则 worker ArtifactUploader run_dir=None→no-op→产物随容器盘销毁丢**
     # （实际运行暴露：只注 ARTIFACT_S3_* 不够，uploader 还要 SDK 落点 env 算 run_dir/相对 key）。这条守卫防回归。
-    env = _start_and_capture_env(fargate, monkeypatch,
-                                 _engine(fargate, sdk_artifact_dir_env={"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid/nova-trajectories"}))
-    assert env["NOVA_LOGS_DIR"] == "/tmp/gherkai-run/rid/nova-trajectories"
+    calls = _spy_run_task(fargate, monkeypatch)
+    _engine(fargate, sdk_artifact_dir_env={"NOVA_LOGS_DIR": "/tmp/gherkai-run/rid/nova-trajectories"}).start_scope(_job("browse"))
+    assert typed(calls) == typed([_run_task_call(fargate, [*_io_env(),
+                                                           {"name": "NOVA_LOGS_DIR", "value": "/tmp/gherkai-run/rid/nova-trajectories"}])])
 
 
 # ---- run_task 放置失败（failures 非空）→ 明确异常，非裸 IndexError ----
@@ -250,5 +256,5 @@ def test_start_scope_runtask_failure_raises_meaningful_error(fargate, monkeypatc
     monkeypatch.setattr(fargate["ecs"], "run_task",
                         lambda **kw: {"tasks": [], "failures": [{"reason": "RESOURCE:MEMORY", "detail": "no capacity"}]})
     eng = _engine(fargate)
-    with pytest.raises(RuntimeError, match="RESOURCE:MEMORY.*no capacity"):
-        eng.start_scope(_job("browse"))
+    assert outcome(eng.start_scope, _job("browse")) == Raised(
+        RuntimeError, "RunTask 未起 task（放置失败）：reason=RESOURCE:MEMORY detail=no capacity")

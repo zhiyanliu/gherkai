@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -43,6 +45,10 @@ from gherkai_core.project import (
     unconfirmed_sessions,
 )
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 
 def _job(n_scenarios: int = 3, timeout_s: float = 60.0) -> Job:
@@ -167,12 +173,12 @@ def test_timeout_message_follows_the_cutoff_that_applied():
     两种到点各占真值表的一行（ADR 0034 机制二「终结函数与真值表」）。这一项没有缺省值：漏传即报错，不悄悄落到预算那一行。"""
     budget = _fin(stop_reason="timeout", scope_done=None, timeout_cause="budget")
     assert (budget.status, budget.error_type, budget.message) == (Status.ERROR, "timeout", "job 超时（预算 60s，已中止）")
-    with pytest.raises(TypeError, match="timeout_cause"):
-        finalize_job(job=_job(), stop_reason="timeout", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
-                     saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], truncation=None)
+    assert outcome(finalize_job, job=_job(), stop_reason="timeout", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
+                   saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], truncation=None) == Raised(
+        TypeError, "finalize_job() missing 1 required keyword-only argument: 'timeout_cause'")
     deadline = _fin(stop_reason="timeout", scope_done=None, timeout_cause="deadline")
-    assert (deadline.status, deadline.error_type) == (Status.ABORTED, None)
-    assert deadline.message == DEADLINE_TIMEOUT_MESSAGE == "这个 run 已超过允许运行的时间，job 被中止"
+    assert (deadline.status, deadline.error_type, deadline.message) == (Status.ABORTED, None, "这个 run 已超过允许运行的时间，job 被中止")
+    assert DEADLINE_TIMEOUT_MESSAGE == "这个 run 已超过允许运行的时间，job 被中止"
 
 
 @pytest.mark.parametrize("device", ["android", "desktop"])
@@ -203,8 +209,8 @@ def test_abort_message_follows_its_source(cause, message):
 
 def test_unknown_causes_are_rejected():
     """来源与截止时刻只取给定的几个值：调用方传错时报错，不悄悄落到某一句说明上。"""
-    with pytest.raises(ValueError, match="timeout_cause"):
-        _fin(stop_reason="timeout", scope_done=None, timeout_cause="run")
+    assert outcome(_fin, stop_reason="timeout", scope_done=None, timeout_cause="run") == Raised(
+        ValueError, "timeout_cause 须为 budget 或 deadline，现为 'run'")
     with pytest.raises(KeyError):
         _fin(stop_reason="abort", exit_code=1, abort_cause="settled")
 
@@ -345,15 +351,13 @@ def test_a_truncated_job_without_an_exit_record_is_running():
 def test_fault_without_a_truncation_or_with_a_known_exit_code_breaks_the_contract():
     """fault 只出自事件流截断、走退出码未知那一行：没有截断的原因或退出码不是未知时直接报错，不悄悄落到别的行。truncation 没有
     缺省值，漏传即 TypeError。"""
-    with pytest.raises(AssertionError):
-        _fin(stop_reason="fault", exit_code=None)
-    with pytest.raises(AssertionError):
-        _fin(stop_reason="fault", exit_code=0, truncation=_CUT)
-    with pytest.raises(AssertionError):
-        _fin(stop_reason="fault", exited=False, exit_code=None, truncation=_CUT)
-    with pytest.raises(TypeError, match="truncation"):
-        finalize_job(job=_job(), stop_reason="none", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
-                     saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], timeout_cause="budget")
+    broken = Raised(AssertionError, "停止原因是 fault，却没有事件流截断，或退出信息不是未知")
+    assert outcome(_fin, stop_reason="fault", exit_code=None) == broken
+    assert outcome(_fin, stop_reason="fault", exit_code=0, truncation=_CUT) == broken
+    assert outcome(_fin, stop_reason="fault", exited=False, exit_code=None, truncation=_CUT) == broken
+    assert outcome(finalize_job, job=_job(), stop_reason="none", exited=True, exit_code=0, exit_reason=None, saw_scope_started=True,
+                   saw_session_opened=False, scope_done=None, scenario_status={}, sessions=[], timeout_cause="budget") == Raised(
+        TypeError, "finalize_job() missing 1 required keyword-only argument: 'truncation'")
 
 
 def test_append_truncation_note_is_the_single_rule():
@@ -447,16 +451,18 @@ def test_unidentified_confirmed_close_does_not_confirm_a_real_session(with_close
     if with_close:
         events.append(SessionClosed(scope_id="s", name="x", release="confirmed", observed_s=7.0))
     result, _ = _run_events(events, job)
-    arn_x = result.sessions[0]
-    assert (arn_x.session_id, arn_x.release, arn_x.confirmed) == ("arn:x", None, False)
-    expected = [arn_x, SessionRecord(session_id=None, name="x", origin="attempted", release="confirmed", observed_s=7.0)] if with_close \
-        else [arn_x]
+    arn_x = SessionRecord(session_id="arn:x", name="x", origin="created", release=None, observed_s=None, provider_minutes=None,
+                          device=None)
+    closed = SessionRecord(session_id=None, name="x", origin="attempted", release="confirmed", observed_s=7.0, provider_minutes=None,
+                           device=None)
+    expected = [arn_x, closed] if with_close else [arn_x]
     assert result.sessions == expected
+    assert result.sessions[0].confirmed is False
     assert unconfirmed_sessions(result.sessions) == expected
     assert device_metering(result.sessions) == (0.0, 1)
     term = _fin(job=job, sessions=result.sessions)
-    assert (term.status, term.error_type) == (Status.ERROR, "release_failed")
-    assert term.message.startswith(DEVICE_RELEASE_FAILED_HINT + "；未确认停止的会话：x")
+    listed = "；未确认停止的会话：x" + ("；结果未知的创建尝试：x" if with_close else "")
+    assert (term.status, term.error_type, term.message) == (Status.ERROR, "release_failed", DEVICE_RELEASE_FAILED_HINT + listed)
 
 
 @pytest.mark.parametrize("with_open", [True, False], ids=["attempt-then-close", "close-only"])
@@ -467,8 +473,10 @@ def test_identified_close_does_not_pair_with_an_unidentified_attempt(with_open):
     close = SessionClosed(scope_id="s", name="x", release="confirmed", session_id="arn:x", observed_s=7.0)
     events = [SessionOpened(scope_id="s", name="x", origin="attempted"), close] if with_open else [close]
     result, _ = _run_events(events, job)
-    arn_x = SessionRecord(session_id="arn:x", name="x", origin="created", release="confirmed", observed_s=7.0)
-    attempt = SessionRecord(session_id=None, name="x", origin="attempted")
+    arn_x = SessionRecord(session_id="arn:x", name="x", origin="created", release="confirmed", observed_s=7.0, provider_minutes=None,
+                          device=None)
+    attempt = SessionRecord(session_id=None, name="x", origin="attempted", release=None, observed_s=None, provider_minutes=None,
+                            device=None)
     assert result.sessions == ([attempt, arn_x] if with_open else [arn_x])
     assert result.sessions[-1].confirmed
     assert device_metering(result.sessions) == (7.0, 0)

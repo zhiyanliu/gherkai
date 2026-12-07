@@ -44,6 +44,7 @@ from pathlib import Path
 
 import pytest
 from _doc_rules import REPO
+from _exits import json_doc, json_lines, matching, matching_text, process_exit, WorkerExit
 
 HARNESS = "tools/workers_real_aws/harness.py"
 SUMMARIZE = "tools/workers_real_aws/summarize.py"
@@ -68,7 +69,8 @@ def _names(nodeids) -> set[str]:
 
 
 def _rows(path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    """装置写下的结果文件的各行（逐行按标准 JSON 读出的值）。"""
+    return [row.value for row in json_lines(path.read_bytes().decode("utf-8"))]
 
 
 def _outcomes(rows: list[dict]) -> dict[str, dict[str, str]]:
@@ -387,7 +389,7 @@ def _injected_mirror(tmp_path, *, drop_role_in_copy: bool = False):
         shutil.copytree(REPO / PRODUCTION_PACKAGE, root / PRODUCTION_PACKAGE,
                         ignore=shutil.ignore_patterns("__pycache__"))
         workers_py = root / PRODUCTION_PACKAGE / "workers.py"
-        source = workers_py.read_text(encoding="utf-8")
+        source = workers_py.read_bytes().decode("utf-8")
         assert source.count(_COPY_PAYLOAD) == 1, "被测代码复制模板的那一行变了，变异需要同步"
         workers_py.write_text(source.replace(_COPY_PAYLOAD, _COPY_PAYLOAD_DROPPING_ROLE), encoding="utf-8")
     return root
@@ -629,7 +631,7 @@ def test_a_table_whose_create_response_was_lost_is_still_deleted_by_the_teardown
     table = names.default_name(teardown["prefix"], names.BASE_RUNS_TABLE)
     assert teardown["failures"] == 0 and teardown["table_built"] == [], teardown
     assert teardown["table_create_unconfirmed"] == ([table] if path == "lazy" else []), teardown
-    assert json.loads(marks.read_text(encoding="utf-8")) == [], "收尾之后表仍在"
+    assert json_doc(marks.read_bytes().decode("utf-8"), end="") == [], "收尾之后表仍在"
     assert rows[-1]["kind"] == "session_finish" and rows[-1]["problems"] == {}
     assert _summarize(tmp_path)[1] == "需要处理：无"
 
@@ -644,7 +646,7 @@ def test_the_teardown_leaves_a_table_outside_the_prefix_alone_and_reports_it(tmp
         ("gkpforeign-table", "ddb gkpforeign-table")], rows
     teardown = next(r for r in rows if r["kind"] == "teardown")
     assert teardown["failures"] == 1 and teardown["table_built"] == ["gkpforeign-table"], teardown
-    assert json.loads(marks.read_text(encoding="utf-8")) == ["gkpforeign-table"], "收尾不应删前缀之外的表"
+    assert json_doc(marks.read_bytes().decode("utf-8"), end="") == ["gkpforeign-table"], "收尾不应删前缀之外的表"
     assert _summarize(tmp_path)[1] == "需要处理：收尾失败 1 条"
 
 
@@ -750,79 +752,91 @@ json.dump({"table": table, "repo": repo, "sleeps": sleeps, "pending": pending,
 '''
 
 
-def _probe_residue(tmp_path, scenario: str) -> tuple[dict, list[dict]]:
+def _probe_residue(tmp_path, scenario: str) -> tuple[WorkerExit, str, str]:
+    """在子进程里对 scenario 执行一次 `_RESIDUE_PROBE`：返回这个子进程的整份出口、它写下的 probe.json 的全文，与装置写下的结果文件的
+    全文（没有写下时为空串）。"""
     script, out, results = tmp_path / "probe.py", tmp_path / "probe.json", tmp_path / "results.jsonl"
     script.write_text(_RESIDUE_PROBE, encoding="utf-8")
     env = _env(GKP_RESULTS=str(results), GKP_TOKEN="probe", AWS_ACCESS_KEY_ID="t", AWS_SECRET_ACCESS_KEY="t")
-    env.pop("AWS_PROFILE", None)
-    proc = subprocess.run([sys.executable, str(script), scenario, str(REPO / HARNESS), str(out)], cwd=tmp_path,
-                          env=env, capture_output=True, text=True, timeout=120)
-    assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
-    rows = _rows(results) if results.exists() else []
-    return json.loads(out.read_text(encoding="utf-8")), rows
+    got = process_exit([sys.executable, str(script), scenario, str(REPO / HARNESS), str(out)], cwd=tmp_path, env=env, timeout=120)
+    return got, out.read_bytes().decode("utf-8"), results.read_bytes().decode("utf-8") if results.exists() else ""
+
+
+# probe 里那个前缀下的 runs 表与 ECR 仓库的名字
+_PROBE_TABLE, _PROBE_REPO = "gkpprobe001-runs", "gkpprobe001-novaact-worker"
+# 装置给结果文件的每一行记下写入时的墙钟（毫秒），用例固定不了，按要素比
+_RECORDED_AT = matching_text(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00")
+
+
+def _probe_doc(sleeps: list[int], problems: list[str]) -> dict:
+    """probe.json 的整份内容：预置的应答都已用完（pending 为 0），等待器每次 sleep 的秒数与装置记下的问题种类。"""
+    return {"table": _PROBE_TABLE, "repo": _PROBE_REPO, "sleeps": sleeps, "pending": 0, "problems": problems}
+
+
+def _residue_row(*, repos: list[str], table: bool) -> dict:
+    """残留检查记下的 residue 一行：这个探针里没有 revision 与参数残留。"""
+    return {"kind": "residue", "ts": _RECORDED_AT, "nodeid": "probe::case", "prefix": "gkpprobe001-",
+            "revisions": {"novaact": [], "midscene": []}, "inactive_revisions": {"novaact": [], "midscene": []}, "params": [],
+            "repos": repos, "table": table}
+
+
+def _residue_check_failure(error) -> dict:
+    """残留检查失败时记下的收尾失败一行，error 是那一项的期望。"""
+    return {"kind": "teardown_failure", "ts": _RECORDED_AT, "nodeid": "probe::case", "prefix": "gkpprobe001-",
+            "step": "residue check", "target": None, "error": error}
 
 
 @pytest.mark.timeout(180)
 def test_a_runs_table_still_being_deleted_is_waited_for_and_is_not_residue(tmp_path):
     """共用令牌的上一条命令收尾时发起删表、不等删完：下一条命令看到同前缀的表处于 DELETING。这是正在完成的清理，
-    残留检查等它消失、记一行信息，不记 residue、不进问题清单。"""
-    probe, rows = _probe_residue(tmp_path, "deleting_then_gone")
-    assert probe["pending"] == 0, probe   # 等待器真的读到了表消失
-    assert probe["sleeps"] == [2, 2], probe
-    assert [r["kind"] for r in rows] == ["waited_for_table_deletion"], rows
-    assert {k: rows[0][k] for k in ("nodeid", "prefix", "table")} == {
-        "nodeid": "probe::case", "prefix": "gkpprobe001-", "table": probe["table"]}, rows
-    assert isinstance(rows[0]["seconds"], (int, float)), rows
-    assert probe["problems"] == [], probe
+    残留检查等它消失（等待器真的读到了表消失）、记一行信息，不记 residue、不进问题清单。等了多久取真实的墙钟，按要素比。"""
+    got, probe, results = _probe_residue(tmp_path, "deleting_then_gone")
+    waited = {"kind": "waited_for_table_deletion", "ts": _RECORDED_AT, "nodeid": "probe::case", "prefix": "gkpprobe001-",
+              "table": _PROBE_TABLE, "seconds": matching("不小于 0 的秒数", lambda s: type(s) in (int, float) and s >= 0)}
+    assert (got, json_doc(probe, end=""), json_lines(results)) == (WorkerExit(0, "", ""), _probe_doc([2, 2], []), [waited])
 
 
 @pytest.mark.timeout(180)
 def test_a_runs_table_being_deleted_alongside_other_residue_is_not_counted(tmp_path):
-    probe, rows = _probe_residue(tmp_path, "deleting_with_other")
-    assert probe["pending"] == 0, probe
-    assert [r["kind"] for r in rows] == ["waited_for_table_deletion", "residue"], rows
-    residue = rows[1]
-    assert residue["table"] is False and residue["repos"] == [probe["repo"]], residue
-    assert probe["problems"] == ["residue"], probe
+    got, probe, results = _probe_residue(tmp_path, "deleting_with_other")
+    waited = {"kind": "waited_for_table_deletion", "ts": _RECORDED_AT, "nodeid": "probe::case", "prefix": "gkpprobe001-",
+              "table": _PROBE_TABLE, "seconds": matching("不小于 0 的秒数", lambda s: type(s) in (int, float) and s >= 0)}
+    assert (got, json_doc(probe, end=""), json_lines(results)) == (
+        WorkerExit(0, "", ""), _probe_doc([], ["residue"]), [waited, _residue_row(repos=[_PROBE_REPO], table=False)])
 
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("status", ["ACTIVE", "CREATING", "UPDATING", "ARCHIVING", "ARCHIVED",
                                     "INACCESSIBLE_ENCRYPTION_CREDENTIALS", "REPLICATION_NOT_AUTHORIZED"])
 def test_a_runs_table_in_any_other_status_is_still_residue(tmp_path, status):
-    probe, rows = _probe_residue(tmp_path, f"status:{status}")
-    assert probe["pending"] == 0, probe   # 清掉时删了表、等到它消失
-    assert [r["kind"] for r in rows] == ["residue"], rows
-    assert rows[0]["table"] is True and not rows[0]["repos"], rows
-    assert probe["problems"] == ["residue"], probe
+    """清掉时删了表、等到它消失。"""
+    got, probe, results = _probe_residue(tmp_path, f"status:{status}")
+    assert (got, json_doc(probe, end=""), json_lines(results)) == (
+        WorkerExit(0, "", ""), _probe_doc([], ["residue"]), [_residue_row(repos=[], table=True)])
 
 
 @pytest.mark.timeout(180)
 def test_a_runs_table_that_never_finishes_deleting_fails_the_residue_check(tmp_path):
     """等满时限（每 2 秒查一次、至多 120 次）表仍为 DELETING：残留检查失败、记一条收尾失败（问题），不记 residue，也不记
-    等待完成的那一行。"""
-    probe, rows = _probe_residue(tmp_path, "deleting_forever")
-    assert probe["pending"] == 0, probe
-    assert probe["sleeps"] == [2] * 119, len(probe["sleeps"])
-    assert [r["kind"] for r in rows] == ["teardown_failure"], rows
-    failure = rows[0]
-    assert failure["step"] == "residue check" and "TimeoutError" in failure["error"], failure
-    assert probe["table"] in failure["error"] and "DELETING" in failure["error"], failure
-    assert probe["problems"] == ["teardown_failure"], probe
+    等待完成的那一行。说明里的秒数是真实墙钟上等了多久（sleep 换成了记录），按要素比。"""
+    got, probe, results = _probe_residue(tmp_path, "deleting_forever")
+    timed_out = matching_text(r"TimeoutError\('表 gkpprobe001-runs 处于 DELETING，\d+\.\d 秒内没有删完："
+                              r"Waiter TableNotExists failed: Max attempts exceeded'\)")
+    assert (got, json_doc(probe, end=""), json_lines(results)) == (
+        WorkerExit(0, "", ""), _probe_doc([2] * 119, ["teardown_failure"]), [_residue_check_failure(timed_out)])
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("scenario", ["describe_denied", "denied_while_waiting"])
-def test_other_describe_table_errors_fail_the_residue_check(tmp_path, scenario):
+@pytest.mark.parametrize("scenario, error", [
+    ("describe_denied", "ClientError('An error occurred (AccessDeniedException) when calling the DescribeTable operation: ')"),
+    ("denied_while_waiting", "WaiterError('Waiter TableNotExists failed: An error occurred (AccessDeniedException): ')"),
+], ids=["describe_denied", "denied_while_waiting"])
+def test_other_describe_table_errors_fail_the_residue_check(tmp_path, scenario, error):
     """DescribeTable 报不是「表不存在」的错误（残留检查的第一次读取，或等删除中的表消失期间）：残留检查失败、记一条
     收尾失败，错误码如实保留，不按没有残留处理，也不说成等待超时。"""
-    probe, rows = _probe_residue(tmp_path, scenario)
-    assert probe["pending"] == 0, probe
-    assert [r["kind"] for r in rows] == ["teardown_failure"], rows
-    failure = rows[0]
-    assert failure["step"] == "residue check" and "AccessDeniedException" in failure["error"], failure
-    assert "TimeoutError" not in failure["error"], failure
-    assert probe["problems"] == ["teardown_failure"], probe
+    got, probe, results = _probe_residue(tmp_path, scenario)
+    assert (got, json_doc(probe, end=""), json_lines(results)) == (
+        WorkerExit(0, "", ""), _probe_doc([], ["teardown_failure"]), [_residue_check_failure(error)])
 
 
 def _load_module(rel: str):
@@ -867,68 +881,107 @@ def _write_results(tmp_path, rows: list[dict], tail: bytes = b"") -> Path:
     return path
 
 
-def _summary_of(path: Path, capsys) -> list[str]:
-    assert _load_module(SUMMARIZE).main([str(path)]) == 0
-    return capsys.readouterr().out.splitlines()
+def _summary_of(path: Path) -> WorkerExit:
+    """仓库里的 summarize.py 对结果文件 path 的整份出口：照使用者的用法，以真实子进程执行这个脚本（它的输出写到函数参数的缺省值里
+    导入时取到的标准输出上，在测试进程里调用它的 main 取不到）。"""
+    return process_exit([sys.executable, str(REPO / SUMMARIZE), str(path)], cwd=REPO, timeout=60)
 
 
-def test_summarize_judges_each_session_by_its_own_mode(tmp_path, capsys):
+def _summary_footer(modes: list[str], teardowns: int) -> str:
+    """summarize.py 对 `_session` 写出的结果文件输出的末尾几行：每次会话的 harness 一行（按会话的先后，mode 是 moto 或 real），没有适配、
+    没有建表，完成的收尾的条数。这几行与第一行的计数一样按 Python 的 repr 输出：观察行里的各值先转成字符串（布尔值因此写成 'False'），
+    没有建表时写 None。"""
+    return ("".join(f"harness {{'mode': '{mode}', 'force_real_paths': 'False'}}\n" for mode in modes)
+            + f"adaptations {{}}\ntables built 0 seconds None\nteardowns {teardowns} with failures 0 skipped 0\n")
+
+
+def _broken_line(number: int) -> str:
+    """summarize.py 拒绝第 number 行这一坏行时的整个标准错误。"""
+    return (f"结果文件第 {number} 行不是完整的 JSON 对象（剩下的部分不是一个没有写完的 JSON 对象，或它后面接着的不是下一次会话的 "
+            "session_start）；进程被终止时没有写完的只可能是一个 JSON 对象的开头，且它要么在文件末尾，要么后面紧接着下一次会话的 "
+            "session_start，这一行不属于这两种情形\n")
+
+
+# 第 1 个会话被终止、没有完成收尾（令牌 olda），第 2 个会话正常结束时 summarize.py 列出的两项
+_OLD_SESSION_UNFINISHED = ("  收尾没有完成 第 1 个会话 test_push_worker_happy_path {'prefix': 'gkpolda001-'}\n"
+                           "  会话没有正常结束 第 1 个会话（令牌 olda）：没有 session_finish 一行（例如 thread 方式的超时直接终止了进程），"
+                           "收尾与结果文件都可能不完整\n")
+# 结果文件第 n 行里有上一次会话没有写完的对象、其后紧接着下一次会话的 session_start 时 summarize.py 列出的那一项
+_HALF_LINE_IN_THE_MIDDLE = ("  结果文件中途有一行没有完整写入：第 {} 行里有上一次会话没有写完的一个对象（进程在写它时被终止），"
+                            "其后紧接着下一次会话的 session_start；没有写完的部分略去，其余照常汇总\n")
+
+
+def test_summarize_judges_each_session_by_its_own_mode(tmp_path):
     """纯 moto 会话不记 teardown 行；与一次执行了别的用例的真实账户会话写进同一个文件时，它的用例不算「收尾没有完成」。"""
     path = _write_results(tmp_path, _session("motoa", real=False, case=_OTHER_CASE) + _session("reala", real=True))
-    summary = _summary_of(path, capsys)
-    assert summary[1:3] == ["需要处理：无", "会话退出码 第 1 个会话 0，第 2 个会话 0"], summary
+    assert _summary_of(path) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 2}\n"
+        "需要处理：无\n"
+        "会话退出码 第 1 个会话 0，第 2 个会话 0\n"
+        + _summary_footer(["moto", "real"], 1)), "")
 
 
-def test_summarize_does_not_let_a_later_session_hide_an_unfinished_teardown(tmp_path, capsys):
+def test_summarize_does_not_let_a_later_session_hide_an_unfinished_teardown(tmp_path):
     """较早的会话没有完成收尾（进程被终止），后来的会话完成了同名用例：前者仍要列出，带上第几个会话与它的前缀。"""
     path = _write_results(tmp_path, _session("olda", real=True, finished=False, torn_down=False)
                           + _session("newa", real=True))
-    summary = _summary_of(path, capsys)
-    assert summary[1] == "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次", summary
-    assert summary[2] == "  收尾没有完成 第 1 个会话 test_push_worker_happy_path {'prefix': 'gkpolda001-'}", summary
-    assert summary[3].startswith("  会话没有正常结束 第 1 个会话（令牌 olda）："), summary
-    assert summary[4] == "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 0", summary
+    assert _summary_of(path) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 1}\n"
+        "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次\n"
+        + _OLD_SESSION_UNFINISHED
+        + "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 0\n"
+        + _summary_footer(["real", "real"], 1)), "")
 
 
-def test_summarize_matches_a_teardown_to_its_case_by_prefix_within_a_session(tmp_path, capsys):
+def test_summarize_matches_a_teardown_to_its_case_by_prefix_within_a_session(tmp_path):
     """同一次会话里同名用例执行了两次（两个前缀），只有一次完成了收尾：另一次照样列出。"""
     first = _session("sama", real=True, finished=False, torn_down=False)
     second = [r for r in _session("sama", real=True, prefix_seq=2) if r["kind"] != "session_start"]
-    summary = _summary_of(_write_results(tmp_path, first + second), capsys)
-    assert summary[1] == "需要处理：收尾没有完成 1 条", summary
-    assert summary[2] == "  收尾没有完成 test_push_worker_happy_path {'prefix': 'gkpsama001-'}", summary
+    assert _summary_of(_write_results(tmp_path, first + second)) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 1}\n"
+        "需要处理：收尾没有完成 1 条\n"
+        "  收尾没有完成 test_push_worker_happy_path {'prefix': 'gkpsama001-'}\n"
+        "会话退出码 [0]\n"
+        + _summary_footer(["real", "real"], 1)), "")
 
 
-@pytest.mark.parametrize("real, torn_down, finished, expected", [
-    (False, False, True, ["需要处理：无", "会话退出码 [0]"]),
-    (True, True, True, ["需要处理：无", "会话退出码 [0]"]),
-    (True, False, False, ["需要处理：收尾没有完成 1 条、会话没有正常结束 1 次",
-                          "  收尾没有完成 test_push_worker_happy_path {'prefix': 'gkpsoloa001-'}",
-                          "  会话没有正常结束：结果文件里 session_finish 少于 session_start（例如 thread 方式的超时直接"
-                          "终止了进程），收尾与结果文件都可能不完整",
-                          "会话退出码 没有 session_finish 一行（会话没有正常结束）"]),
+@pytest.mark.parametrize("real, torn_down, finished, counts, expected, footer", [
+    (False, False, True, "{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'passed'): 1}",
+     ["需要处理：无", "会话退出码 [0]"], (["moto"], 0)),
+    (True, True, True, "{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'passed'): 1}",
+     ["需要处理：无", "会话退出码 [0]"], (["real"], 1)),
+    (True, False, False, "{('setup', 'passed'): 1, ('call', 'passed'): 1}",
+     ["需要处理：收尾没有完成 1 条、会话没有正常结束 1 次",
+      "  收尾没有完成 test_push_worker_happy_path {'prefix': 'gkpsoloa001-'}",
+      "  会话没有正常结束：结果文件里 session_finish 少于 session_start（例如 thread 方式的超时直接"
+      "终止了进程），收尾与结果文件都可能不完整",
+      "会话退出码 没有 session_finish 一行（会话没有正常结束）"], (["real"], 0)),
 ], ids=["moto", "real", "real-killed"])
-def test_summarize_output_for_a_single_session_is_unchanged(tmp_path, capsys, real, torn_down, finished, expected):
+def test_summarize_output_for_a_single_session_is_unchanged(tmp_path, real, torn_down, finished, counts, expected, footer):
     """只有一次会话时不标会话序号，输出与按整个文件判断时相同。"""
     rows = _session("soloa", real=real, torn_down=torn_down, finished=finished)
-    summary = _summary_of(_write_results(tmp_path, rows), capsys)
-    assert summary[1:1 + len(expected)] == expected, summary
+    assert _summary_of(_write_results(tmp_path, rows)) == WorkerExit(
+        0, "".join(f"{line}\n" for line in [counts, *expected]) + _summary_footer(*footer), "")
 
 
 @pytest.mark.parametrize("tail", [b'{"kind": "test", "nodeid": "tools/wor', '{"kind": "step", "note": "中'.encode("utf-8")[:-1]],
                          ids=["half-json", "half-multibyte-char"])
-def test_summarize_reports_a_truncated_last_line_and_uses_the_complete_rows(tmp_path, capsys, tail):
+def test_summarize_reports_a_truncated_last_line_and_uses_the_complete_rows(tmp_path, tail):
     """进程被硬终止时最后一行可能只写了一半（可能截在多字节字符中间）：明确报告，并用之前的完整记录汇总。"""
     rows = _session("cuta", real=True, finished=False, torn_down=False)
-    summary = _summary_of(_write_results(tmp_path, rows, tail), capsys)
-    assert summary[0] == "{('setup', 'passed'): 1, ('call', 'passed'): 1}", summary
-    assert summary[1] == "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次、结果文件最后一行没有完整写入", summary
-    assert summary[4] == (f"  结果文件最后一行没有完整写入：第 {len(rows) + 1} 行末尾的一个对象只写了一部分（进程在写它时"
-                          "被终止），会话没有正常结束；以下按它之前的完整记录汇总"), summary
+    assert _summary_of(_write_results(tmp_path, rows, tail)) == WorkerExit(0, (
+        "{('setup', 'passed'): 1, ('call', 'passed'): 1}\n"
+        "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次、结果文件最后一行没有完整写入\n"
+        "  收尾没有完成 test_push_worker_happy_path {'prefix': 'gkpcuta001-'}\n"
+        "  会话没有正常结束：结果文件里 session_finish 少于 session_start（例如 thread 方式的超时直接终止了进程），收尾与结果文件都可能不完整\n"
+        f"  结果文件最后一行没有完整写入：第 {len(rows) + 1} 行末尾的一个对象只写了一部分（进程在写它时被终止），会话没有正常结束；"
+        "以下按它之前的完整记录汇总\n"
+        "会话退出码 没有 session_finish 一行（会话没有正常结束）\n"
+        + _summary_footer(["real"], 0)), "")
 
 
 @pytest.mark.parametrize("finished", [True, False], ids=["next-session-finished", "next-session-killed-too"])
-def test_summarize_reads_a_session_start_appended_to_a_half_written_line(tmp_path, capsys, finished):
+def test_summarize_reads_a_session_start_appended_to_a_half_written_line(tmp_path, finished):
     """被终止的会话最后一行只写了一半、没有换行，同一路径下一次会话的 session_start 接在同一行：略去没有写完的部分，
     session_start 照常读入，两次会话各自判断；下一次会话也只写了 session_start 就被终止时，这一行同时是文件的最后一行。"""
     old = _session("olda", real=True, finished=False, torn_down=False)
@@ -937,33 +990,39 @@ def test_summarize_reads_a_session_start_appended_to_a_half_written_line(tmp_pat
     lines[len(old)] = '{"kind": "test", "nodeid": "tools/wor' + lines[len(old)]
     path = tmp_path / "results.jsonl"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    summary = _summary_of(path, capsys)
-    not_ended = "1 次" if finished else "2 次"
-    assert summary[1] == f"需要处理：收尾没有完成 1 条、会话没有正常结束 {not_ended}、结果文件中途有 1 行没有完整写入", summary
-    assert summary[2] == "  收尾没有完成 第 1 个会话 test_push_worker_happy_path {'prefix': 'gkpolda001-'}", summary
-    assert f"  结果文件中途有一行没有完整写入：第 {len(old) + 1} 行里有上一次会话没有写完的一个对象（进程在写它时被终止），"\
-           "其后紧接着下一次会话的 session_start；没有写完的部分略去，其余照常汇总" in summary, summary
-    second = "0" if finished else "没有 session_finish 一行"
-    assert f"会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 {second}" in summary, summary
+    if finished:
+        out = ("{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 1}\n"
+               "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次、结果文件中途有 1 行没有完整写入\n"
+               + _OLD_SESSION_UNFINISHED + _HALF_LINE_IN_THE_MIDDLE.format(len(old) + 1)
+               + "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 0\n"
+               + _summary_footer(["real", "real"], 1))
+    else:
+        out = ("{('setup', 'passed'): 1, ('call', 'passed'): 1}\n"
+               "需要处理：收尾没有完成 1 条、会话没有正常结束 2 次、结果文件中途有 1 行没有完整写入\n"
+               + _OLD_SESSION_UNFINISHED
+               + "  会话没有正常结束 第 2 个会话（令牌 newa）：没有 session_finish 一行（例如 thread 方式的超时直接终止了进程），"
+               "收尾与结果文件都可能不完整\n"
+               + _HALF_LINE_IN_THE_MIDDLE.format(len(old) + 1)
+               + "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 没有 session_finish 一行\n"
+               + _summary_footer(["real"], 0))
+    assert _summary_of(path) == WorkerExit(0, out, "")
 
 
 @pytest.mark.parametrize("broken", ['{"kind": "pre', '{"kind": "pre{"kind": "session_start", "env": {'],
                          ids=["half-line", "half-start"])
-def test_summarize_refuses_a_broken_line_in_the_middle_and_names_it(tmp_path, capsys, broken):
+def test_summarize_refuses_a_broken_line_in_the_middle_and_names_it(tmp_path, broken):
     """中间的坏行不是被终止的会话留下的形态（接在后面的 session_start 也不完整时同样不是）：报错并指出行号。"""
     rows = _session("bada", real=True)
     path = tmp_path / "results.jsonl"
     lines = [json.dumps(r, ensure_ascii=False) for r in rows]
     lines.insert(2, broken)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    assert _load_module(SUMMARIZE).main([str(path)]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == "" and "结果文件第 3 行不是完整的 JSON 对象" in captured.err, captured
+    assert _summary_of(path) == WorkerExit(1, "", _broken_line(3))
 
 
 @pytest.mark.parametrize("filler", [" \t\r", "\x0b", "\x0c", " \x0c ", "\u00a0"],
                          ids=["json-whitespace", "vertical-tab", "form-feed", "form-feed-in-spaces", "no-break-space"])
-def test_summarize_skips_only_lines_of_json_whitespace(tmp_path, capsys, filler):
+def test_summarize_skips_only_lines_of_json_whitespace(tmp_path, filler):
     """只含 JSON 允许的空白（空格、制表符、回车、换行）的行是空行、略去；只含其它空白字符（垂直制表符、换页符、不间断空格）的行是坏行，
     报错并指出行号。"""
     rows = _session("blka", real=True)
@@ -971,15 +1030,17 @@ def test_summarize_skips_only_lines_of_json_whitespace(tmp_path, capsys, filler)
     lines = [json.dumps(r, ensure_ascii=False) for r in rows]
     lines.insert(2, filler)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    code = _load_module(SUMMARIZE).main([str(path)])
-    captured = capsys.readouterr()
     if filler.strip(" \t\r\n"):
-        assert code == 1 and captured.out == "" and "结果文件第 3 行不是完整的 JSON 对象" in captured.err, captured
+        expected = WorkerExit(1, "", _broken_line(3))
     else:
-        assert code == 0 and captured.out.splitlines()[1] == "需要处理：无", captured
+        expected = WorkerExit(0, ("{('setup', 'passed'): 1, ('call', 'passed'): 1, ('teardown', 'passed'): 1}\n"
+                                  "需要处理：无\n"
+                                  "会话退出码 [0]\n"
+                                  + _summary_footer(["real"], 1)), "")
+    assert _summary_of(path) == expected
 
 
-def test_summarize_keeps_complete_objects_that_lost_their_newline(tmp_path, capsys):
+def test_summarize_keeps_complete_objects_that_lost_their_newline(tmp_path):
     """上一次会话最后的 session_finish 是完整的、只是缺了换行，下一次会话的 session_start 接在同一行：两个对象都读入，
     上一次会话照常算作正常结束，不报没有写完的行。"""
     old, new = _session("olda", real=True), _session("newa", real=True)
@@ -987,25 +1048,32 @@ def test_summarize_keeps_complete_objects_that_lost_their_newline(tmp_path, caps
     lines[len(old) - 1:len(old) + 1] = [lines[len(old) - 1] + lines[len(old)]]
     path = tmp_path / "results.jsonl"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    summary = _summary_of(path, capsys)
-    assert summary[1:3] == ["需要处理：无", "会话退出码 第 1 个会话 0，第 2 个会话 0"], summary
+    assert _summary_of(path) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 2}\n"
+        "需要处理：无\n"
+        "会话退出码 第 1 个会话 0，第 2 个会话 0\n"
+        + _summary_footer(["real", "real"], 2)), "")
 
 
-def test_summarize_keeps_complete_objects_before_a_half_written_one(tmp_path, capsys):
+def test_summarize_keeps_complete_objects_before_a_half_written_one(tmp_path):
     """一行里没有写完的对象前面连着缺换行的完整对象（这里是上一次会话的 teardown 与 session_finish）：完整的照常读入，
     只略去没有写完的部分。"""
     old, new = _session("olda", real=True), _session("newa", real=True)
     lines = [json.dumps(r, ensure_ascii=False) for r in old + new]
-    lines[len(old) - 3:len(old) + 1] = [lines[len(old) - 3] + lines[len(old) - 2] + lines[len(old) - 1]
-                                        + '{"kind": "test", "nodeid": "tools/wor' + lines[len(old)]]
+    at = len(old) - 3   # 从这一行起的四行连成一行
+    lines[at:len(old) + 1] = [lines[at] + lines[len(old) - 2] + lines[len(old) - 1] + '{"kind": "test", "nodeid": "tools/wor'
+                              + lines[len(old)]]
     path = tmp_path / "results.jsonl"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    summary = _summary_of(path, capsys)
-    assert summary[1] == "需要处理：结果文件中途有 1 行没有完整写入", summary
-    assert "会话退出码 第 1 个会话 0，第 2 个会话 0" in summary, summary
+    assert _summary_of(path) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 2}\n"
+        "需要处理：结果文件中途有 1 行没有完整写入\n"
+        + _HALF_LINE_IN_THE_MIDDLE.format(at + 1)
+        + "会话退出码 第 1 个会话 0，第 2 个会话 0\n"
+        + _summary_footer(["real", "real"], 2)), "")
 
 
-def test_summarize_refuses_a_half_line_that_could_never_become_json(tmp_path, capsys):
+def test_summarize_refuses_a_half_line_that_could_never_become_json(tmp_path):
     """接在 session_start 前面的部分不可能靠继续写入变成合法的 JSON（这里是未加引号的 INVALID）：不是被终止的会话留下的
     形态，报错并指出行号。"""
     rows = _session("olda", real=True, finished=False, torn_down=False) + _session("newa", real=True)
@@ -1014,27 +1082,32 @@ def test_summarize_refuses_a_half_line_that_could_never_become_json(tmp_path, ca
     lines[at] = '{"kind": INVALID, ' + lines[at]
     path = tmp_path / "results.jsonl"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    assert _load_module(SUMMARIZE).main([str(path)]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == "" and f"结果文件第 {at + 1} 行不是完整的 JSON 对象" in captured.err, captured
+    assert _summary_of(path) == WorkerExit(1, "", _broken_line(at + 1))
 
 
-def test_the_harness_starts_a_new_line_before_appending_to_a_half_written_file(tmp_path, monkeypatch, capsys):
+def test_the_harness_starts_a_new_line_before_appending_to_a_half_written_file(tmp_path, monkeypatch):
     """结果文件末字节不是换行（上一次会话写到一半被终止）：装置追加之前先补一个换行，新会话的 session_start 在新的一行上；
     summarize.py 照样读出这个形态。末字节已是换行时不多补。"""
     old = _session("olda", real=True, finished=False, torn_down=False)
-    path = _write_results(tmp_path, old, b'{"kind": "test", "nodeid": "tools/wor')
+    half = b'{"kind": "test", "nodeid": "tools/wor'
+    path = _write_results(tmp_path, old, half)
+    before = path.read_bytes()
     monkeypatch.setenv("GKP_RESULTS", str(path))
     conftest = _load_module("tools/workers_real_aws/conftest.py")
     for row in _session("newa", real=True):
         conftest.record(row.pop("kind"), **row)
-    lines = path.read_bytes().split(b"\n")
-    assert lines[len(old)] == b'{"kind": "test", "nodeid": "tools/wor', lines
-    assert lines[len(old) + 1].startswith(b'{"kind": "session_start"'), lines
-    assert b"" not in lines[:-1] and lines[-1] == b"", lines   # 没有多出空行
-    summary = _summary_of(path, capsys)
-    assert summary[1] == "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次、结果文件中途有 1 行没有完整写入", summary
-    assert "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 0" in summary, summary
+    # 已有的部分原样留着、只多补一个换行；其后是逐行的新记录，没有多出的空行。装置给每一行记下写入时的墙钟，用例固定不了，按要素比
+    written = path.read_bytes()
+    at = len(before) + 1
+    stamped = matching_text(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00")
+    assert (written[:at], json_lines(written[at:].decode("utf-8"))) == (
+        before + b"\n", [{**row, "ts": stamped} for row in _session("newa", real=True)])
+    assert _summary_of(path) == WorkerExit(0, (
+        "{('setup', 'passed'): 2, ('call', 'passed'): 2, ('teardown', 'passed'): 1}\n"
+        "需要处理：收尾没有完成 1 条、会话没有正常结束 1 次、结果文件中途有 1 行没有完整写入\n"
+        + _OLD_SESSION_UNFINISHED + _HALF_LINE_IN_THE_MIDDLE.format(len(old) + 1)
+        + "会话退出码 第 1 个会话 没有 session_finish 一行，第 2 个会话 0\n"
+        + _summary_footer(["real", "real"], 1)), "")
 
 
 # 判断「是不是一个 JSON 对象没有写完的开头」用的合法记录：各种值的形态（嵌套、空容器、转义、多字节字符、各种数字与字面量，

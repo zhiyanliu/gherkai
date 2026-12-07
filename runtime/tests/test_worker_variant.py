@@ -8,10 +8,16 @@
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
 
 from gherkai_runtime import compose, names
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 _PREFIX = "t-"
 _REGION = "eu-west-1"  # 调用方解析出的 region：与环境变量里的不同，说明里的部署命令带的是调用方给的这个
@@ -24,6 +30,30 @@ def _miss(engine: str, variant: str, profile: str = "") -> str:
     return (f"没有读到变体 {variant} 在 {engine} 上的有效登记（/{_PREFIX}backend/worker-variant/{engine}/{variant}）。"
             f"请部署方用 gherkai deploy --provider aws push-worker --prefix {_PREFIX} --region {_REGION}{profile} <镜像> "
             f"--engine {engine} --variant {variant} 推送这个变体，或改用另一个已推送的变体提交。")
+
+
+def _invalid_name(value: str) -> str:
+    """variant 名校验对不合形态的名字给的整句（`value` 按 repr 写进去）。"""
+    return (f"variant 名不合法：{value!r}。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、"
+            "`.` 与 `-`，总长不超过 128 个字符。")
+
+
+_RESERVED_NAME = "`latest` 是保留名，不能用作 variant 名，请换一个名字。"
+
+
+def _invalid_default(sentence: str) -> str:
+    """默认指针读到的值不能用作 variant 名时的整句：`sentence` 是 variant 名校验给的那一句。"""
+    return (f"后端的默认 worker variant 指针（SSM /{_PREFIX}backend/worker-default）读到的值不能用作 variant 名。{sentence}"
+            "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。")
+
+
+def _describe_failed(code: str) -> Raised:
+    """描述 revision 的请求抛出的、错误码为 code 的 ClientError（`_client_error` 做出的那一种）。"""
+    return Raised(ClientError, f"An error occurred ({code}) when calling the DescribeTaskDefinition operation: x")
+
+
+# 前缀 t- 下 novaact 的 task-def family 按 ACTIVE 列举的请求参数
+_ACTIVE_LISTING = {"familyPrefix": "t-novaact-worker", "status": "ACTIVE"}
 
 
 @pytest.fixture(autouse=True)
@@ -107,6 +137,13 @@ def _seed(aws, *, variant: str, engines=("novaact",), set_default: bool = True) 
     return out
 
 
+def _resolution(engine: str, variant: str, rec: dict) -> compose.WorkerResolution:
+    """推送写下的记录 rec 解析出的结果：revision、digest、协议版本、能力与推送时刻都取自这条记录。"""
+    return compose.WorkerResolution(engine=engine, variant=variant, revision_arn=rec["revision_arn"], digest=rec["digest"],
+                                    worker_protocol_version=rec["worker_protocol_version"], capabilities=rec["capabilities"],
+                                    pushed_at=rec["pushed_at"])
+
+
 def _resolve(aws, **kw):
     kw.setdefault("prefix", _PREFIX)
     kw.setdefault("region", _REGION)
@@ -119,12 +156,7 @@ def _resolve(aws, **kw):
 def test_variant_none_uses_default_pointer(aws):
     """不给 variant → 取部署级默认指针（ADR 0038「默认指针」）；解析结果带 digest 供打印。"""
     recs = _seed(aws, variant="base")
-    got = _resolve(aws)
-    assert set(got) == {"novaact"}
-    r = got["novaact"]
-    assert r.engine == "novaact" and r.variant == "base"
-    assert r.revision_arn == recs["novaact"]["revision_arn"]
-    assert r.digest == recs["novaact"]["digest"]
+    assert _resolve(aws) == {"novaact": _resolution("novaact", "base", recs["novaact"])}
 
 
 def test_resolution_carries_the_protocol_version_capabilities_and_push_time_of_the_record(aws):
@@ -135,8 +167,9 @@ def test_resolution_carries_the_protocol_version_capabilities_and_push_time_of_t
            "pushed_at": "2026-10-01T08:00:00+00:00", "written_by_a_later_release": True}
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
-    r = _resolve(aws)["novaact"]
-    assert (r.worker_protocol_version, r.capabilities, r.pushed_at) == (9, rec["capabilities"], "2026-10-01T08:00:00+00:00")
+    assert _resolve(aws) == {"novaact": compose.WorkerResolution(
+        engine="novaact", variant="base", revision_arn=recs["novaact"]["revision_arn"], digest=recs["novaact"]["digest"],
+        worker_protocol_version=9, capabilities={**_capabilities("novaact"), "later": [1]}, pushed_at="2026-10-01T08:00:00+00:00")}
 
 
 _ABSENT = object()   # 记录里没有 pushed_at 这个键
@@ -155,7 +188,9 @@ def test_a_push_time_that_is_not_a_string_is_carried_as_none(aws, pushed_at):
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     r = _resolve(aws)["novaact"]
-    assert r.pushed_at is None and r.revision_arn == recs["novaact"]["revision_arn"]
+    assert r == compose.WorkerResolution(
+        engine="novaact", variant="base", revision_arn=recs["novaact"]["revision_arn"], digest=recs["novaact"]["digest"],
+        worker_protocol_version=2, capabilities=_capabilities("novaact"), pushed_at=None)
     assert data_versions.variant_image_mismatch(r, backend=3) == (
         "变体 base 在 novaact 上的镜像的 worker 协议版本是 2，后端记下的是 3（没有记下这个镜像的推送时刻）")
 
@@ -164,63 +199,54 @@ def test_explicit_variant_ignores_default_pointer(aws):
     """显式 `--worker-variant` 走该 variant，与默认指针无关（默认指针只是缺省值）。"""
     _seed(aws, variant="base")
     recs = _seed(aws, variant="login", set_default=False)  # 默认仍是 base
-    got = _resolve(aws, variant="login")
-    assert got["novaact"].variant == "login"
-    assert got["novaact"].revision_arn == recs["novaact"]["revision_arn"]
+    assert _resolve(aws, variant="login") == {"novaact": _resolution("novaact", "login", recs["novaact"])}
 
 
 def test_multi_engine_resolves_each(aws):
     """一个 run 一个 variant 名、跨引擎同名（ADR 0038）——按本 run 用到的引擎逐个解析。"""
     recs = _seed(aws, variant="base", engines=("novaact", "midscene"))
-    got = _resolve(aws, engines=["novaact", "midscene"])
-    assert {e: r.revision_arn for e, r in got.items()} == \
-        {e: recs[e]["revision_arn"] for e in ("novaact", "midscene")}
+    assert _resolve(aws, engines=["novaact", "midscene"]) == {
+        "novaact": _resolution("novaact", "base", recs["novaact"]), "midscene": _resolution("midscene", "base", recs["midscene"])}
 
 
 def test_unused_engine_not_probed(aws):
     """只探本 run 用到的引擎（对齐既有 task-def preflight 判据）——另一引擎没镜像也不拦。"""
-    _seed(aws, variant="base", engines=("novaact",))  # midscene 完全没推过
-    got = _resolve(aws, engines=["novaact"])
-    assert set(got) == {"novaact"}
+    recs = _seed(aws, variant="base", engines=("novaact",))  # midscene 完全没推过
+    assert _resolve(aws, engines=["novaact"]) == {"novaact": _resolution("novaact", "base", recs["novaact"])}
 
 
 # ---- miss 分支：任一环缺 → 抛，**绝不回落** ----
 def test_missing_default_pointer_hints_deploy(aws):
     """默认指针不存在（部署没走过 worker 镜像初始化）→ 提示运行 `gherkai deploy`，不猜 `base`。"""
     _seed(aws, variant="base", set_default=False)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    # 请部署方执行的部署命令带部署 provider 名与调用方解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）
-    assert str(e.value) == (
+    got = outcome(_resolve, aws)
+    # 请部署方执行的部署命令带部署 provider 名与调用方解析出的前缀与 region（ADR 0041 决策六「照抄的部署命令」一条）；
+    # 还没轮到任何引擎，异常的 variant 与 engine 都是 None
+    assert (got, got.error.variant, got.error.engine) == (Raised(compose.WorkerVariantError, (
         f"后端没有 worker 默认 variant 指针（SSM /{_PREFIX}backend/worker-default）——这个部署还没走过 worker 镜像交付的初始化。"
         f"请部署方运行一次 `gherkai deploy --provider aws --prefix {_PREFIX} --region {_REGION} …`（会把基础镜像同步成 `base` 并把"
-        f"默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。")
-    assert e.value.variant is None and e.value.engine is None  # 还没轮到任何引擎
+        f"默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。")), None, None)
 
 
 def test_missing_default_pointer_hint_carries_the_resolved_profile(aws):
     """调用方解析出了 profile 时，默认指针缺失与变体缺失两句里的部署命令都带上它；以连字符开头的写成 `--profile=值`（ADR 0041
     决策六「照抄的部署命令」一条：解析出了就带）。"""
     _seed(aws, variant="base", set_default=False)
-    with pytest.raises(compose.WorkerVariantError) as pointer:
-        _resolve(aws, profile="-ops")
-    assert str(pointer.value) == (
+    assert outcome(_resolve, aws, profile="-ops") == Raised(compose.WorkerVariantError, (
         f"后端没有 worker 默认 variant 指针（SSM /{_PREFIX}backend/worker-default）——这个部署还没走过 worker 镜像交付的初始化。"
         f"请部署方运行一次 `gherkai deploy --provider aws --prefix {_PREFIX} --region {_REGION} --profile=-ops …`（会把基础镜像同步成"
-        f" `base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。")
-    with pytest.raises(compose.WorkerVariantError) as miss:
-        _resolve(aws, variant="login", profile="-ops")
-    assert str(miss.value) == _miss("novaact", "login", " --profile=-ops")
+        f" `base` 并把默认指针初始化为它），或提交时用 `--worker-variant <名>` 显式指定。"))
+    assert outcome(_resolve, aws, variant="login", profile="-ops") == Raised(
+        compose.WorkerVariantError, _miss("novaact", "login", " --profile=-ops"))
 
 
 def test_missing_record_states_the_unregistered_variant_and_two_ways_out(aws):
     """SSM 无该（引擎，variant）的对应关系记录 → 陈述没有读到有效登记、点名参数路径，给推送与改用另一个已推送的变体两条
     出路（不点名 `base`，不加数据版本不合的固定话），**不回落默认 variant**。"""
     _seed(aws, variant="base")  # 默认 base 存在
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, variant="login")  # login 没推过
-    assert str(e.value) == _miss("novaact", "login")
-    assert e.value.engine == "novaact" and e.value.variant == "login"
+    got = outcome(_resolve, aws, variant="login")  # login 没推过
+    assert (got, got.error.engine, got.error.variant) == (
+        Raised(compose.WorkerVariantError, _miss("novaact", "login")), "novaact", "login")
 
 
 def test_resolution_reads_the_record_keyed_by_engine_and_variant_only(aws):
@@ -228,19 +254,16 @@ def test_resolution_reads_the_record_keyed_by_engine_and_variant_only(aws):
     recs = _seed(aws, variant="login", set_default=False)
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, "worker-image/novaact/1.4.9-base"),
                              Value=json.dumps(recs["novaact"]), Type="String", Overwrite=True)
-    assert _resolve(aws, variant="login")["novaact"].revision_arn == recs["novaact"]["revision_arn"]
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, variant="base")
-    assert str(e.value) == _miss("novaact", "base")
+    assert _resolve(aws, variant="login") == {"novaact": _resolution("novaact", "login", recs["novaact"])}
+    assert outcome(_resolve, aws, variant="base") == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 def test_inactive_revision_is_a_miss(aws):
     """映射在、但 revision 已被清理注销（INACTIVE）→ miss（INACTIVE 不能再起新 task），不回落 family。"""
     recs = _seed(aws, variant="base")
     aws["ecs"].deregister_task_definition(taskDefinition=recs["novaact"]["revision_arn"])
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    assert str(e.value) == _miss("novaact", "base")  # 状态判支（Describe 仍成功、只是 status=INACTIVE）：同一句
+    # 状态判支（Describe 仍成功、只是 status=INACTIVE）：同一句
+    assert outcome(_resolve, aws) == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 class _DescribedAs:
@@ -262,10 +285,9 @@ def test_revision_in_a_non_active_state_is_a_miss(aws):
     """修订描述得到、状态不是 ACTIVE 也不是 INACTIVE（真实账户上发起删除之后观察到 DELETE_IN_PROGRESS，ADR 0038 实测项 11）：
     同样是缺失、同一句说明，不接纳提交。"""
     _seed(aws, variant="base")
-    with pytest.raises(compose.WorkerVariantError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
-                                       ssm=aws["ssm"], ecs=_DescribedAs(aws["ecs"], "DELETE_IN_PROGRESS"), ecr=aws["ecr"])
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(compose.resolve_worker_variant, prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
+                   ssm=aws["ssm"], ecs=_DescribedAs(aws["ecs"], "DELETE_IN_PROGRESS"), ecr=aws["ecr"]) == Raised(
+        compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 def test_digest_not_in_ecr_is_a_miss(aws):
@@ -280,9 +302,7 @@ def test_digest_not_in_ecr_is_a_miss(aws):
                              Value=json.dumps(rec), Type="String", Overwrite=True)
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
                              Value="base", Type="String", Overwrite=True)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(_resolve, aws) == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 def test_deleted_revision_is_a_miss(aws):
@@ -293,18 +313,14 @@ def test_deleted_revision_is_a_miss(aws):
     rec = dict(recs["novaact"], revision_arn=f"arn:aws:ecs:us-east-1:123456789012:task-definition/{family}:99")
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base")),
                              Value=json.dumps(rec), Type="String", Overwrite=True)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(_resolve, aws) == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 def test_missing_ecr_repository_is_a_miss(aws):
     """ECR 仓库整个不在（RepositoryNotFoundException）也是「找不到镜像」这一种 miss，重推同名 variant 即恢复。"""
     _seed(aws, variant="base")
     aws["ecr"].delete_repository(repositoryName=names.ecr_repo_name(_PREFIX, "novaact"), force=True)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(_resolve, aws) == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 class _NoImageDetails:
@@ -324,10 +340,9 @@ class _NoImageDetails:
 def test_empty_image_details_is_a_miss(aws):
     """ECR 按 digest 查询没有报错、但 `imageDetails` 为空 → 同样是「找不到镜像」这一种 miss、同一句说明，不接纳提交。"""
     _seed(aws, variant="base")
-    with pytest.raises(compose.WorkerVariantError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
-                                       ssm=aws["ssm"], ecs=aws["ecs"], ecr=_NoImageDetails(aws["ecr"]))
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(compose.resolve_worker_variant, prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
+                   ssm=aws["ssm"], ecs=aws["ecs"], ecr=_NoImageDetails(aws["ecr"])) == Raised(
+        compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 class _Failing:
@@ -345,7 +360,6 @@ class _Failing:
 
 
 def _client_error(code: str, op: str):
-    from botocore.exceptions import ClientError
     return ClientError({"Error": {"Code": code, "Message": "x"}}, op)
 
 
@@ -359,40 +373,38 @@ def test_access_errors_are_not_misses(aws, client, method, op, code):
 
     翻成 WorkerVariantError 会附上「请部署方推送该 variant」的指引，把缺只读权限的提交者引去重推镜像、原地绕圈。
     """
-    from botocore.exceptions import ClientError
-
     _seed(aws, variant="base")
     clients = {**aws, client: _Failing(aws[client], method, _client_error(code, op))}
-    with pytest.raises(ClientError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"], **clients)
-    assert not isinstance(e.value, compose.WorkerVariantError)
-    assert compose.is_botocore_error(e.value)  # 入口前端靠它归到「凭证 / region / 权限」分支
+    got = outcome(compose.resolve_worker_variant, prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"], **clients)
+    # 入口前端靠 is_botocore_error 归到「凭证 / region / 权限」分支
+    assert (got, compose.is_botocore_error(got.error)) == (
+        Raised(ClientError, f"An error occurred ({code}) when calling the {op} operation: x"), True)
 
 
 def test_network_error_on_ecr_is_not_a_miss(aws):
     """连不上端点（BotoCoreError，无错误码）同样原样抛。"""
-    from botocore.exceptions import EndpointConnectionError
-
     _seed(aws, variant="base")
     clients = {**aws, "ecr": _Failing(aws["ecr"], "describe_images",
                                       EndpointConnectionError(endpoint_url="https://api.ecr.us-east-1.amazonaws.com"))}
-    with pytest.raises(EndpointConnectionError):
-        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"], **clients)
+    assert outcome(compose.resolve_worker_variant, prefix=_PREFIX, region=_REGION, variant=None, engines=["novaact"],
+                   **clients) == Raised(EndpointConnectionError,
+                                        'Could not connect to the endpoint URL: "https://api.ecr.us-east-1.amazonaws.com"')
 
 
 class _FailingEcs:
     """moto 的 ecs client：描述一律抛 `describe_error`；`list_error` 非 None 时列举也抛它，否则列举照常转发。
-    `listed` 记下每次列举请求的参数（请求发出即记，不论成败）。"""
+    `requests` 按先后记下每次描述与列举请求（操作名与参数，请求发出即记，不论成败）。"""
 
     def __init__(self, inner, *, describe_error: Exception, list_error: Exception | None = None):
         self._inner, self._describe_error, self._list_error = inner, describe_error, list_error
-        self.listed: list[dict] = []
+        self.requests: list[tuple[str, dict]] = []
 
-    def describe_task_definition(self, **_kw):
+    def describe_task_definition(self, **kw):
+        self.requests.append(("DescribeTaskDefinition", kw))
         raise self._describe_error
 
     def list_task_definitions(self, **kw):
-        self.listed.append(kw)
+        self.requests.append(("ListTaskDefinitions", kw))
         if self._list_error is not None:
             raise self._list_error
         return self._inner.list_task_definitions(**kw)
@@ -406,10 +418,14 @@ def _resolve_with_ecs(aws, ecs):
                                           ssm=aws["ssm"], ecs=ecs, ecr=aws["ecr"])
 
 
+# `_seed` 落下的 novaact 记录所指的那一个 revision（moto 的账号、us-east-1，family 的第一个 revision）的描述请求与它之后的 ACTIVE 列举请求
+_DESCRIBE_SEEDED = ("DescribeTaskDefinition",
+                    {"taskDefinition": "arn:aws:ecs:us-east-1:123456789012:task-definition/t-novaact-worker:1"})
+_LIST_ACTIVE = ("ListTaskDefinitions", _ACTIVE_LISTING)
+
+
 def _describe_error(kind: str) -> Exception:
     """描述请求的几类错误：三种带错误码的 `ClientError`，与一个连不上端点的 `BotoCoreError`（没有错误码）。"""
-    from botocore.exceptions import EndpointConnectionError
-
     if kind == "network":
         return EndpointConnectionError(endpoint_url="https://ecs.us-east-1.amazonaws.com")
     return _client_error(kind, "DescribeTaskDefinition")
@@ -417,15 +433,15 @@ def _describe_error(kind: str) -> Exception:
 
 @pytest.mark.parametrize("kind", ["AccessDeniedException", "ThrottlingException", "ServerException", "network"])
 def test_describe_errors_other_than_client_exception_are_raised_without_listing(aws, kind):
-    """描述报访问被拒、限流、服务端错误或连不上端点：错误含义明确，原错误原样抛出，不发列举请求。描述被拒时提交者看到的
-    是缺描述权限，不会被随后一次列举的结果盖住（ADR 0038「缺失的判定口径」）。"""
+    """描述报访问被拒、限流、服务端错误或连不上端点：错误含义明确，原错误原样抛出，描述请求只发一次、不发列举请求。描述被拒时
+    提交者看到的是缺描述权限，不会被随后一次列举的结果盖住（ADR 0038「缺失的判定口径」）。"""
     _seed(aws, variant="base")
     describe_error = _describe_error(kind)
     ecs = _FailingEcs(aws["ecs"], describe_error=describe_error)
-    with pytest.raises(type(describe_error)) as e:
-        _resolve_with_ecs(aws, ecs)
-    assert e.value is describe_error
-    assert ecs.listed == []
+    got = outcome(_resolve_with_ecs, aws, ecs)
+    expected = (Raised(EndpointConnectionError, 'Could not connect to the endpoint URL: "https://ecs.us-east-1.amazonaws.com"')
+                if kind == "network" else _describe_failed(kind))
+    assert (got, got.error is describe_error, ecs.requests) == (expected, True, [_DESCRIBE_SEEDED])
 
 
 def test_client_exception_on_a_revision_still_listed_as_active_is_not_a_miss(aws):
@@ -434,11 +450,9 @@ def test_client_exception_on_a_revision_still_listed_as_active_is_not_a_miss(aws
     _seed(aws, variant="base")
     describe_error = _client_error("ClientException", "DescribeTaskDefinition")
     ecs = _FailingEcs(aws["ecs"], describe_error=describe_error)
-    with pytest.raises(type(describe_error)) as e:
-        _resolve_with_ecs(aws, ecs)
-    assert e.value is describe_error
-    family = names.task_def_name(_PREFIX, "novaact")
-    assert [(r["familyPrefix"], r["status"]) for r in ecs.listed] == [(family, "ACTIVE")]
+    got = outcome(_resolve_with_ecs, aws, ecs)
+    assert (got, got.error is describe_error, ecs.requests) == (
+        _describe_failed("ClientException"), True, [_DESCRIBE_SEEDED, _LIST_ACTIVE])
 
 
 def test_listing_failure_after_a_describe_client_exception_is_not_a_miss(aws):
@@ -447,10 +461,10 @@ def test_listing_failure_after_a_describe_client_exception_is_not_a_miss(aws):
     list_error = _client_error("AccessDeniedException", "ListTaskDefinitions")
     ecs = _FailingEcs(aws["ecs"], describe_error=_client_error("ClientException", "DescribeTaskDefinition"),
                       list_error=list_error)
-    with pytest.raises(type(list_error)) as e:
-        _resolve_with_ecs(aws, ecs)
-    assert e.value is list_error
-    assert len(ecs.listed) == 1
+    got = outcome(_resolve_with_ecs, aws, ecs)
+    assert (got, got.error is list_error, ecs.requests) == (
+        Raised(ClientError, "An error occurred (AccessDeniedException) when calling the ListTaskDefinitions operation: x"), True,
+        [_DESCRIBE_SEEDED, _LIST_ACTIVE])
 
 
 def test_client_exception_on_a_revision_missing_from_the_active_list_is_a_miss(aws):
@@ -459,10 +473,8 @@ def test_client_exception_on_a_revision_missing_from_the_active_list_is_a_miss(a
     arn = recs["novaact"]["revision_arn"]
     aws["ecs"].deregister_task_definition(taskDefinition=arn)
     ecs = _FailingEcs(aws["ecs"], describe_error=_client_error("ClientException", "DescribeTaskDefinition"))
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve_with_ecs(aws, ecs)
-    assert str(e.value) == _miss("novaact", "base")
-    assert len(ecs.listed) == 1
+    assert (outcome(_resolve_with_ecs, aws, ecs), ecs.requests) == (
+        Raised(compose.WorkerVariantError, _miss("novaact", "base")), [_DESCRIBE_SEEDED, _LIST_ACTIVE])
 
 
 def test_revision_deleted_by_cleanup_is_a_miss(aws):
@@ -473,22 +485,23 @@ def test_revision_deleted_by_cleanup_is_a_miss(aws):
     arn = recs["novaact"]["revision_arn"]
     aws["ecs"].deregister_task_definition(taskDefinition=arn)
     aws["ecs"].delete_task_definitions(taskDefinitions=[arn])
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws)
-    assert str(e.value) == _miss("novaact", "base")
+    assert outcome(_resolve, aws) == Raised(compose.WorkerVariantError, _miss("novaact", "base"))
 
 
 class _PagedListing:
-    """描述一律报 `ClientException`；列举按 `pages` 分页返回（最后一页不带 `nextToken`），记下每次列举请求的参数。"""
+    """描述一律报 `ClientException`；列举按 `pages` 分页返回（最后一页不带 `nextToken`）。`requests` 按先后记下每次描述与列举请求
+    （操作名与参数）。"""
 
     def __init__(self, pages: list[list[str]]):
-        self._pages, self.requests = pages, []
+        self._pages = pages
+        self.requests: list[tuple[str, dict]] = []
 
-    def describe_task_definition(self, **_kw):
+    def describe_task_definition(self, **kw):
+        self.requests.append(("DescribeTaskDefinition", kw))
         raise _client_error("ClientException", "DescribeTaskDefinition")
 
     def list_task_definitions(self, **kw):
-        self.requests.append(kw)
+        self.requests.append(("ListTaskDefinitions", kw))
         index = int(kw.get("nextToken") or 0)
         resp = {"taskDefinitionArns": self._pages[index]}
         if index + 1 < len(self._pages):
@@ -502,18 +515,17 @@ _FAMILY_ARN = "arn:aws:ecs:us-east-1:123456789012:task-definition/gherkai-novaac
 def test_listing_is_read_past_the_first_page_before_a_revision_counts_as_unlisted():
     """列举分页时读完全部页才下结论：这个 revision 在第二页里即原错误抛出，不当成未列出；各页都没有才返回 None。
     同前缀的另一个 family 的 revision 不算（按完整 ARN 比较）。"""
-    from botocore.exceptions import ClientError
-
     target = f"{_FAMILY_ARN}:7"
+    # 描述一次，之后两页的列举请求：第一页不带 nextToken，第二页带第一页给出的那个
+    two_pages = [("DescribeTaskDefinition", {"taskDefinition": target}),
+                 ("ListTaskDefinitions", {"familyPrefix": "gherkai-novaact-worker", "status": "ACTIVE"}),
+                 ("ListTaskDefinitions", {"familyPrefix": "gherkai-novaact-worker", "status": "ACTIVE", "nextToken": "1"})]
     ecs = _PagedListing([[f"{_FAMILY_ARN}-x:7", f"{_FAMILY_ARN}:5"], [target]])
-    with pytest.raises(ClientError):
-        compose.describe_revision_or_none_if_unlisted(ecs, target)
-    assert [r.get("nextToken") for r in ecs.requests] == [None, "1"]
-    assert all(r["familyPrefix"] == "gherkai-novaact-worker" and r["status"] == "ACTIVE" for r in ecs.requests)
+    assert (outcome(compose.describe_revision_or_none_if_unlisted, ecs, target), ecs.requests) == (
+        _describe_failed("ClientException"), two_pages)
 
     ecs = _PagedListing([[f"{_FAMILY_ARN}-x:7", f"{_FAMILY_ARN}:5"], [f"{_FAMILY_ARN}:6"]])
-    assert compose.describe_revision_or_none_if_unlisted(ecs, target) is None
-    assert len(ecs.requests) == 2
+    assert (compose.describe_revision_or_none_if_unlisted(ecs, target), ecs.requests) == (None, two_pages)
 
 
 @pytest.mark.parametrize("arn", [
@@ -526,12 +538,9 @@ def test_listing_is_read_past_the_first_page_before_a_revision_counts_as_unliste
 def test_malformed_revision_arn_is_not_listed_and_the_describe_error_is_raised(arn):
     """映射里的 revision ARN 不是完整的任务定义 revision ARN（如被手工改坏，只有后缀像）：描述报 `ClientException` 时不列举，
     原错误原样抛出，不返回 None。"""
-    from botocore.exceptions import ClientError
-
     ecs = _PagedListing([[]])
-    with pytest.raises(ClientError):
-        compose.describe_revision_or_none_if_unlisted(ecs, arn)
-    assert ecs.requests == []
+    assert (outcome(compose.describe_revision_or_none_if_unlisted, ecs, arn), ecs.requests) == (
+        _describe_failed("ClientException"), [("DescribeTaskDefinition", {"taskDefinition": arn})])
 
 
 @pytest.mark.parametrize(("arn", "family"), [
@@ -541,24 +550,21 @@ def test_malformed_revision_arn_is_not_listed_and_the_describe_error_is_raised(a
 def test_well_formed_revision_arn_in_other_partitions_is_listed(arn, family):
     """其它分区（`aws-cn`、`aws-us-gov`）与 family 名里带连字符、下划线的完整 ARN 照常列举核对：按它的 family 列 ACTIVE
     revision，未列出返回 None，仍被列出时原错误抛出。"""
-    from botocore.exceptions import ClientError
-
+    requests = [("DescribeTaskDefinition", {"taskDefinition": arn}),
+                ("ListTaskDefinitions", {"familyPrefix": family, "status": "ACTIVE"})]
     ecs = _PagedListing([[]])
-    assert compose.describe_revision_or_none_if_unlisted(ecs, arn) is None
-    assert [r["familyPrefix"] for r in ecs.requests] == [family]
+    assert (compose.describe_revision_or_none_if_unlisted(ecs, arn), ecs.requests) == (None, requests)
 
     ecs = _PagedListing([[arn]])
-    with pytest.raises(ClientError):
-        compose.describe_revision_or_none_if_unlisted(ecs, arn)
+    assert (outcome(compose.describe_revision_or_none_if_unlisted, ecs, arn), ecs.requests) == (
+        _describe_failed("ClientException"), requests)
 
 
 def test_one_engine_missing_fails_whole_resolution(aws):
     """一个 run 一个 variant 名、某引擎缺该 variant 即严格失败（ADR 0038）——不给「另一引擎凑合运行」的静默路径。"""
     _seed(aws, variant="base", engines=("novaact",))
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, engines=["novaact", "midscene"])
-    assert e.value.engine == "midscene"
-    assert str(e.value) == _miss("midscene", "base")
+    got = outcome(_resolve, aws, engines=["novaact", "midscene"])
+    assert (got, got.error.engine) == (Raised(compose.WorkerVariantError, _miss("midscene", "base")), "midscene")
 
 
 class _NoCalls:
@@ -626,11 +632,10 @@ def test_an_unreadable_record_is_the_same_miss_as_a_missing_one(aws, kind):
     recs = _seed(aws, variant="base")
     path = names.ssm_path(_PREFIX, names.worker_variant_key("novaact", "base"))
     aws["ssm"].put_parameter(Name=path, Value=_unreadable(kind, recs["novaact"]), Type="String", Overwrite=True)
-    with pytest.raises(compose.WorkerVariantError) as e:
-        compose.resolve_worker_variant(prefix=_PREFIX, region=_REGION, variant="base", engines=["novaact"],
-                                       ssm=aws["ssm"], ecs=_NoCalls(), ecr=_NoCalls())
-    assert str(e.value) == _miss("novaact", "base")
-    assert (e.value.engine, e.value.variant) == ("novaact", "base")
+    got = outcome(compose.resolve_worker_variant, prefix=_PREFIX, region=_REGION, variant="base", engines=["novaact"],
+                  ssm=aws["ssm"], ecs=_NoCalls(), ecr=_NoCalls())
+    assert (got, got.error.engine, got.error.variant) == (
+        Raised(compose.WorkerVariantError, _miss("novaact", "base")), "novaact", "base")
 
 
 def test_the_shared_criterion_reads_a_record_as_written(aws):
@@ -655,9 +660,9 @@ class _NoReads:
 @pytest.mark.parametrize("bad", ["bad/name", "latest", "v" * 129])
 def test_invalid_variant_name_is_rejected_by_the_shared_check_before_any_read(bad):
     """显式给的非法 variant 名在 `names.validate_variant` 这一处抛 ValueError（与推送方同一处校验），不拼进记录键、不读 AWS。"""
-    with pytest.raises(ValueError):
-        compose.resolve_worker_variant(prefix=_PREFIX, variant=bad, engines=["novaact"],
-                                       ssm=_NoReads(), ecs=_NoReads(), ecr=_NoReads())
+    assert outcome(compose.resolve_worker_variant, prefix=_PREFIX, variant=bad, engines=["novaact"],
+                   ssm=_NoReads(), ecs=_NoReads(), ecr=_NoReads()) == Raised(
+        ValueError, _RESERVED_NAME if bad == "latest" else _invalid_name(bad))
 
 
 def test_invalid_default_pointer_is_rejected_by_the_shared_check(aws):
@@ -665,8 +670,8 @@ def test_invalid_default_pointer_is_rejected_by_the_shared_check(aws):
     _seed(aws, variant="base")
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
                              Value="latest", Type="String", Overwrite=True)
-    with pytest.raises(ValueError):
-        _resolve(aws)
+    got = outcome(_resolve, aws)
+    assert (got, isinstance(got.error, ValueError)) == (Raised(compose.WorkerDefaultInvalid, _invalid_default(_RESERVED_NAME)), True)
 
 
 @pytest.mark.parametrize("value", ["login\n", " login ", "   "])
@@ -676,8 +681,9 @@ def test_default_pointer_is_validated_as_read_without_stripping(aws, value):
     _seed(aws, variant="login")
     aws["ssm"].put_parameter(Name=names.ssm_path(_PREFIX, names.WORKER_DEFAULT_KEY),
                              Value=value, Type="String", Overwrite=True)
-    with pytest.raises(ValueError, match="variant 名不合法"):
-        _resolve(aws)
+    got = outcome(_resolve, aws)
+    assert (got, isinstance(got.error, ValueError)) == (
+        Raised(compose.WorkerDefaultInvalid, _invalid_default(_invalid_name(value))), True)
 
 
 def test_explicit_invalid_variant_is_rejected_before_any_client_is_built(monkeypatch):
@@ -692,9 +698,8 @@ def test_explicit_invalid_variant_is_rejected_before_any_client_is_built(monkeyp
 
     for kind in ("ssm", "ecs", "ecr"):
         monkeypatch.setattr(compose, f"_make_{kind}_client", no_client(kind))
-    with pytest.raises(ValueError, match="variant 名不合法"):
-        compose.resolve_worker_variant(prefix=_PREFIX, variant="bad/name", engines=["novaact"])
-    assert built == []
+    assert (outcome(compose.resolve_worker_variant, prefix=_PREFIX, variant="bad/name", engines=["novaact"]), built) == (
+        Raised(ValueError, _invalid_name("bad/name")), [])
 
 
 def test_read_worker_default_missing_is_none_and_a_value_is_returned_as_read(aws):
@@ -729,12 +734,9 @@ def test_engine_absent_from_mapping_gets_throwing_placeholder(monkeypatch):
 
 def test_worker_task_defs_is_required():
     """漏传 worker_task_defs → TypeError（不静默缺省成 family 名，ADR 0038 不变量做成硬约束）。"""
-    with pytest.raises(TypeError):
-        compose.build_fargate_engines(
-            run_id="r1", cluster="c", events_table="ev", bucket="b",
-            report_dir="runs", network_config={"subnets": ["s"]},
-            ecs=object(), s3=object(),
-        )
+    assert outcome(compose.build_fargate_engines, run_id="r1", cluster="c", events_table="ev", bucket="b",
+                   report_dir="runs", network_config={"subnets": ["s"]}, ecs=object(), s3=object()) == Raised(
+        TypeError, "build_fargate_engines() missing 1 required keyword-only argument: 'worker_task_defs'")
 
 
 def test_never_falls_back_to_healthy_default_when_requested_variant_broken(aws):
@@ -746,6 +748,6 @@ def test_never_falls_back_to_healthy_default_when_requested_variant_broken(aws):
     _seed(aws, variant="base")  # 默认 base 完整健康
     recs = _seed(aws, variant="login", set_default=False)
     aws["ecs"].deregister_task_definition(taskDefinition=recs["novaact"]["revision_arn"])  # 弄坏 login
-    with pytest.raises(compose.WorkerVariantError) as e:
-        _resolve(aws, variant="login")
-    assert e.value.variant == "login"  # 报的是他要的那个，没偷偷换成 base
+    got = outcome(_resolve, aws, variant="login")
+    # 报的是他要的那个，没偷偷换成 base
+    assert (got, got.error.variant) == (Raised(compose.WorkerVariantError, _miss("novaact", "login")), "login")

@@ -20,7 +20,9 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE, CollectSink, scope_done_processed
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import json_lines  # noqa: E402
+from _exits import (  # noqa: E402
+    CallExit, Raised, WorkerExit, call_exit, json_lines, matching, outcome, process_exit, typed,
+)
 
 _WORKER = str(Path(__file__).parent / "fixtures" / "echo_worker.py")
 
@@ -79,8 +81,6 @@ def test_raw_sink_failure_ends_the_event_stream_with_a_typed_error_and_leaves_th
     用例以失败结束、不挂住。"""
     import threading
 
-    import pytest
-
     from gherkai_core.errors import EventRecordWriteFailed
 
     attempts: list[str] = []
@@ -95,17 +95,21 @@ def test_raw_sink_failure_ends_the_event_stream_with_a_typed_error_and_leaves_th
     watchdog = threading.Timer(10.0, handle.stop, (0.0,))
     watchdog.start()
     delivered: list[str] = []
+
+    def consume() -> None:
+        for e in events:
+            delivered.append(e.type)
+
     try:
-        with pytest.raises(EventRecordWriteFailed) as caught:
-            for e in events:
-                delivered.append(e.type)
-        assert delivered == ["scope_started"]
-        assert len(attempts) == 2 and '"scenario_started"' in attempts[1]  # 写不进的是第二行
-        err = caught.value
-        assert (err.scope_id, err.cause, err.__cause__) == ("s", disk_full, disk_full)
-        assert str(err) == (f"这个 job 的事件记录写不进报告目录（{disk_full}），已停止这个 job；请检查报告目录所在磁盘的空间与"
-                            "读写权限之后重新执行")  # 到控制台核对会话的提示由终结函数按「事件流被截断过」另接，不在这一句里
-        assert handle.returncode() is None  # worker 还活着：停止由调用方负责
+        got = outcome(consume)
+        # 写不进的是第二行；到控制台核对会话的提示由终结函数按「事件流被截断过」另接，不在这一句里；worker 还活着：停止由调用方负责
+        assert (got, delivered, attempts, got.error.scope_id, got.error.cause is disk_full, got.error.__cause__ is disk_full,
+                handle.returncode()) == (
+            Raised(EventRecordWriteFailed, "这个 job 的事件记录写不进报告目录（[Errno 28] No space left on device），已停止这个 job；"
+                                           "请检查报告目录所在磁盘的空间与读写权限之后重新执行"),
+            ["scope_started"],
+            ['{"type": "scope_started", "scopeId": "s", "sessionId": "echo-sess"}', '{"type": "scenario_started", "scenarioId": "s:0"}'],
+            "s", True, True, None)
     finally:
         watchdog.cancel()
         handle.stop(5.0)
@@ -219,12 +223,10 @@ def test_line_to_event_wraps_a_protocol_violation_and_does_not_record_the_line()
     from gherkai_core.errors import EventLineUnparseable, EventProtocolViolation
 
     sunk: list[str] = []
-    with pytest.raises(EventLineUnparseable) as caught:
-        line_to_event(b'{"type": "step_started", "scenarioId": "s:0", "stepIndex": -1}\n', sunk.append, scope_id="job-a")
-    err = caught.value
-    assert type(err.cause) is EventProtocolViolation and err.__cause__ is err.cause and err.scope_id == "job-a"
-    assert str(err) == "worker 异常：step_started 的 stepIndex 须为不超过 2 的 53 次方的非负整数，收到 -1"
-    assert sunk == []
+    got = outcome(line_to_event, b'{"type": "step_started", "scenarioId": "s:0", "stepIndex": -1}\n', sunk.append, scope_id="job-a")
+    assert (got, Raised.of(got.error.cause), got.error.__cause__ is got.error.cause, got.error.scope_id, sunk) == (
+        Raised(EventLineUnparseable, "worker 异常：step_started 的 stepIndex 须为不超过 2 的 53 次方的非负整数，收到 -1"),
+        Raised(EventProtocolViolation, "step_started 的 stepIndex 须为不超过 2 的 53 次方的非负整数，收到 -1"), True, "job-a", [])
 
 
 def test_line_to_event_treats_a_defect_in_the_parsing_code_as_an_unparseable_line(monkeypatch):
@@ -239,9 +241,8 @@ def test_line_to_event_treats_a_defect_in_the_parsing_code_as_an_unparseable_lin
         raise defect
 
     monkeypatch.setattr(se, "event_from_line", broken)
-    with pytest.raises(EventLineUnparseable) as caught:
-        se.line_to_event(b'{"type": "scope_started", "scopeId": "s"}\n', None, scope_id="s")
-    assert caught.value.cause is defect and str(caught.value) == "worker 异常：解析代码的缺陷"
+    got = outcome(se.line_to_event, b'{"type": "scope_started", "scopeId": "s"}\n', None, scope_id="s")
+    assert (got, got.error.cause is defect) == (Raised(EventLineUnparseable, "worker 异常：解析代码的缺陷"), True)
 
 
 def test_line_to_event_wraps_a_record_failure_after_parsing():
@@ -253,9 +254,10 @@ def test_line_to_event_wraps_a_record_failure_after_parsing():
     def sink(_line: str) -> None:
         raise disk_full
 
-    with pytest.raises(EventRecordWriteFailed) as caught:
-        line_to_event(b'{"type": "scope_started", "scopeId": "s"}\n', sink, scope_id="s")
-    assert (caught.value.scope_id, caught.value.cause) == ("s", disk_full)
+    got = outcome(line_to_event, b'{"type": "scope_started", "scopeId": "s"}\n', sink, scope_id="s")
+    assert (got, got.error.scope_id, got.error.cause is disk_full) == (
+        Raised(EventRecordWriteFailed, "这个 job 的事件记录写不进报告目录（[Errno 28] No space left on device），已停止这个 job；"
+                                       "请检查报告目录所在磁盘的空间与读写权限之后重新执行"), "s", True)
 
 
 def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(tmp_path):
@@ -270,7 +272,6 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(t
     import threading
 
     from gherkai_core.adapters.event_log import EventRecordingEngine, SqliteEventLog
-    from gherkai_core.errors import EventRecordWriteFailed
 
     class _FullOnScenarioStarted(SqliteEventLog):
         def append_event(self, scope_id, seq, line, emit_ts):
@@ -289,7 +290,7 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(t
         daemon=True)
     runner.start()
     runner.join(20)
-    pid = int(pid_file.read_text().split()[0]) if pid_file.exists() else None
+    pid = int(pid_file.read_bytes().decode("utf-8").split()[0]) if pid_file.exists() else None
     try:
         assert not runner.is_alive(), "事件写不进之后 worker 没有被停下"
         assert pid is not None
@@ -306,9 +307,9 @@ def test_a_job_whose_event_cannot_be_recorded_is_stopped_and_recorded_as_error(t
             except ProcessLookupError:
                 pass
     [jr] = out["ex"].results
-    cut = str(EventRecordWriteFailed("s", sqlite3.OperationalError("database or disk is full")))
+    cut = ("这个 job 的事件记录写不进报告目录（database or disk is full），已停止这个 job；请检查报告目录所在磁盘的空间与读写权限之后"
+           "重新执行")
     assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error", f"{cut}；{TRUNCATION_CHECK_HINT}")
-    assert "database or disk is full" in jr.message
     records = log.records()
     assert [r.event.type for r in records if r.kind == "event"] == ["scope_started"]
     [exit_rec] = [r.exited for r in records if r.kind == "exit"]
@@ -534,7 +535,7 @@ def _wait_pids(pid_file, n: int, within_s: float = 5.0) -> list[int]:
     """等 pid 文件里出现至少 n 行（孙进程由它自己登记，可能比父进程晚一点）；到时返回当前已有的。"""
     deadline = time.monotonic() + within_s
     while True:
-        pids = [int(x) for x in pid_file.read_text().split()] if pid_file.exists() else []
+        pids = [int(x) for x in pid_file.read_bytes().decode("utf-8").split()] if pid_file.exists() else []
         if len(pids) >= n or time.monotonic() >= deadline:
             return pids
         time.sleep(0.05)
@@ -629,7 +630,7 @@ def test_done_then_deaf_worker_is_killed_after_hurry_exit_and_judged_timeout(tmp
     assert [sr.status for sr in jr.scenarios] == [Status.PASSED]  # 内容已完整的明细保留
     # 走的是 SIGKILL 后管道 EOF 的路，不是排空上界兜底：耗时远小于 deadline 加宽限加余量，且 worker 进程已被回收
     assert elapsed < 4.5, elapsed
-    _assert_process_gone(int(pid_file.read_text().split()[0]))
+    _assert_process_gone(int(pid_file.read_bytes().decode("utf-8").split()[0]))
 
 
 def test_done_then_slow_worker_keeps_content_verdict_despite_deadline():
@@ -658,7 +659,7 @@ def test_bad_event_line_stops_the_still_running_worker(tmp_path):
     jr = result.results[0]
     assert (jr.status, jr.error_type, jr.message) == (Status.ERROR, "engine_error",
                                                       f"worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}")
-    pid = int(pid_file.read_text().split()[0])
+    pid = int(pid_file.read_bytes().decode("utf-8").split()[0])
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:
@@ -711,7 +712,7 @@ def test_a_second_interrupt_kills_a_releasing_worker_and_the_verdict_follows_the
     assert levels == [1, 2]
     truncation = f"；事件流被截断：worker 异常：事件行不是 JSON；{TRUNCATION_CHECK_HINT}" if half_line else ""
     assert (jr.status, jr.error_type, jr.message) == (Status.ABORTED, None, "收到中断信号：本 job 被中止" + truncation)
-    _assert_process_gone(int(pid_file.read_text().split()[0]))
+    _assert_process_gone(int(pid_file.read_bytes().decode("utf-8").split()[0]))
 
 
 # ---- ADR 0028「会话血缘随首事件回传」条：session_id 经 scope_started 提前回传 → 超时/中止 scope_done 缺席时仍记得到血缘 ----
@@ -751,7 +752,7 @@ def test_large_job_and_noisy_worker_do_not_deadlock():
     assert types[0] == "scope_started" and types[-1] == "scope_done" and types.count("step_done") == 3
 
 
-def test_log_sink_receives_worker_logs_and_keeps_stderr_clean(capsys):
+def test_log_sink_receives_worker_logs_and_keeps_stderr_clean():
     """log_sink（ADR 0041 决策二）：给了文件句柄，worker 的 stdout/stderr 透传全写 sink（无颜色码）、本进程 stderr 不再出现
     `[worker …]` 行——`run --quiet` 靠它把 SDK 噪声挡在 agent 的上下文之外。"""
     import io
@@ -759,17 +760,22 @@ def test_log_sink_receives_worker_logs_and_keeps_stderr_clean(capsys):
 
     sink = io.StringIO()
     env = {**os.environ, "WORKER_MODE": "pass", "WORKER_NOISE_BYTES": "64"}
-    engine = SubprocessEngine(cmd=[sys.executable, _WORKER], env=env, log_sink=sink)
-    handle, events = engine.run_scope(_job("s"))
-    assert [e.type for e in events][-1] == "scope_done"
-    deadline = time.monotonic() + 5
-    while "[worker s:out]" not in sink.getvalue() and time.monotonic() < deadline:
-        time.sleep(0.02)  # pump 是 daemon 线程，等它把噪声行写完
-    assert "[worker s:out] " + "x" * 64 in sink.getvalue()
-    assert "[worker" not in capsys.readouterr().err
+
+    def run() -> list[str]:  # 构造引擎也在取两条流的范围之内
+        engine = SubprocessEngine(cmd=[sys.executable, _WORKER], env=env, log_sink=sink)
+        _handle, events = engine.run_scope(_job("s"))
+        types = [e.type for e in events]
+        deadline = time.monotonic() + 5
+        while not sink.getvalue().endswith("\n") and time.monotonic() < deadline:
+            time.sleep(0.02)  # pump 是 daemon 线程，等它把噪声行写完
+        return types
+
+    assert call_exit(run) == CallExit(
+        ["scope_started", "scenario_started", "step_done", "step_done", "step_done", "scenario_done", "scope_done"], "", "")
+    assert sink.getvalue() == "[worker s:out] " + "x" * 64 + "\n"
 
 
-def test_pump_log_masks_tunnel_credentials_in_sink_and_stderr(capsys):
+def test_pump_log_masks_tunnel_credentials_in_sink_and_stderr():
     """worker 日志逐行转发时盖住隧道凭据（ADR 0035 决策 5）：写 log_sink 与写本进程 stderr 两条分支都要盖。
 
     直接喂 `_pump_log` 一个行迭代器：转发线程怎么接上这个函数已由上面那条真子进程用例覆盖，这里只锁逐行改写。"""
@@ -779,31 +785,18 @@ def test_pump_log_masks_tunnel_credentials_in_sink_and_stderr(capsys):
 
     lines = ["navigate to https://u1:p1@h.example/login\n", "plain line\n"]
     sink = io.StringIO()
-    _pump_log(iter(lines), "s", "err", sink)
+    assert call_exit(_pump_log, iter(lines), "s", "err", sink) == CallExit(None, "", "")
     assert sink.getvalue() == ("[worker s:err] navigate to https://***@h.example/login\n"
                                "[worker s:err] plain line\n")
 
-    _pump_log(iter(lines), "s", "out")   # 不给 sink：写本进程 stderr（capsys 下不是终端，不上色）
-    err = capsys.readouterr().err
-    assert "u1:p1@" not in err
-    assert "[worker s:out] navigate to https://***@h.example/login\n" in err
+    # 不给 sink：写本进程 stderr（不是终端，不上色）
+    assert call_exit(_pump_log, iter(lines), "s", "out") == CallExit(
+        None, "", ("[worker s:out] navigate to https://***@h.example/login\n"
+                   "[worker s:out] plain line\n"))
 
 
 # ---- worker 日志前缀的颜色（ADR 0047）：只标来源 scope、按 job 启动顺序分配、不含红绿、开关走统一策略 ----
 import pytest as _pytest
-
-
-@_pytest.fixture(autouse=True)
-def _color_env_independent(monkeypatch):
-    """本模块的颜色断言不受运行测试的 shell 影响：清掉 NO_COLOR / FORCE_COLOR / TERM=dumb，让「是否终端」成为唯一变量。"""
-    for k in ("NO_COLOR", "FORCE_COLOR"):
-        monkeypatch.delenv(k, raising=False)
-    if monkeypatch.__class__ and __import__("os").environ.get("TERM") == "dumb":
-        monkeypatch.delenv("TERM", raising=False)
-    from gherkai_core.adapters import subprocess_engine as se
-    se._reset_scope_colors()
-    yield
-    se._reset_scope_colors()
 
 
 def test_scope_colors_assigned_in_order_without_collision_and_stable():
@@ -811,10 +804,9 @@ def test_scope_colors_assigned_in_order_without_collision_and_stable():
 
     scopes = [f"features/x.feature:{n}" for n in (6, 16, 24, 33, 41, 50, 62, 70)]
     colors = [se._scope_color(s) for s in scopes]
-    assert len(set(colors)) == len(scopes) == len(se._ANSI_COLORS)   # 前 8 个 scope 互不撞色
-    assert colors == list(se._ANSI_COLORS)                            # 按首次出现顺序依次取色
+    assert colors == [33, 35, 34, 36, 93, 95, 94, 96]                 # 按首次出现顺序依次取色，前 8 个 scope 互不撞色
     assert [se._scope_color(s) for s in scopes] == colors             # 同一 scope 恒同色
-    assert se._scope_color("features/x.feature:99") == se._ANSI_COLORS[0]  # 第 9 个起循环
+    assert se._scope_color("features/x.feature:99") == 33             # 第 9 个起循环
 
 
 def test_palette_excludes_verdict_and_default_colors():
@@ -825,27 +817,23 @@ def test_palette_excludes_verdict_and_default_colors():
     assert len(se._ANSI_COLORS) == 8
 
 
-def test_pump_log_colors_prefix_only_when_policy_says_so(monkeypatch, capsys):
+def test_pump_log_colors_prefix_only_when_policy_says_so(monkeypatch):
     from gherkai_core.adapters import subprocess_engine as se
 
-    # capsys 下 stderr 不是终端：默认不上色
-    se._pump_log(iter(["a\n"]), "s1", "err")
-    assert capsys.readouterr().err == "[worker s1:err] a\n"
+    # stderr 不是终端：默认不上色
+    assert call_exit(se._pump_log, iter(["a\n"]), "s1", "err") == CallExit(None, "", "[worker s1:err] a\n")
 
     # FORCE_COLOR 非空：非终端也上色，色码来自注册表（不上色的那次不占色，s2 是首个登记的 scope、取第一色）
     monkeypatch.setenv("FORCE_COLOR", "1")
-    se._pump_log(iter(["b\n"]), "s2", "out")
-    err = capsys.readouterr().err
-    assert err == f"\033[{se._ANSI_COLORS[0]}m[worker s2:out]\033[0m b\n"
+    assert call_exit(se._pump_log, iter(["b\n"]), "s2", "out") == CallExit(None, "", "\033[33m[worker s2:out]\033[0m b\n")
 
     # 调用方给定的 color 优先（run_scope 在 job 启动时取色、两条流同色）
-    se._pump_log(iter(["c\n"]), "s2", "err", None, se._ANSI_COLORS[3])
-    assert capsys.readouterr().err == f"\033[{se._ANSI_COLORS[3]}m[worker s2:err]\033[0m c\n"
+    assert call_exit(se._pump_log, iter(["c\n"]), "s2", "err", None, 36) == CallExit(
+        None, "", "\033[36m[worker s2:err]\033[0m c\n")
 
     # NO_COLOR 非空：即使 FORCE_COLOR 也在，也不上色
     monkeypatch.setenv("NO_COLOR", "1")
-    se._pump_log(iter(["d\n"]), "s2", "err")
-    assert capsys.readouterr().err == "[worker s2:err] d\n"
+    assert call_exit(se._pump_log, iter(["d\n"]), "s2", "err") == CallExit(None, "", "[worker s2:err] d\n")
 
 
 # ---- worker 日志里的非 UTF-8 字节：转发线程替换后照常转发，不让 worker 卡在写管道上 ----
@@ -865,33 +853,47 @@ with os.fdopen(int(os.environ["EVENTS_FD"]), "w", encoding="utf-8") as ev:
 """
 
 
+def _interleavings(first: list[str], second: list[str]) -> set[str]:
+    """两列行各自保持先后、相互任意交错拼成的全部文字。"""
+    if not first or not second:
+        return {"".join(first + second)}
+    return ({first[0] + rest for rest in _interleavings(first[1:], second)}
+            | {second[0] + rest for rest in _interleavings(first, second[1:])})
+
+
 @_pytest.mark.parametrize("to_file", [False, True], ids=["stderr", "log_sink"])
-def test_non_utf8_worker_output_is_replaced_and_does_not_stall(to_file, tmp_path, capsys):
+def test_non_utf8_worker_output_is_replaced_and_does_not_stall(to_file, tmp_path):
     """worker 的 stdout / stderr 出现非 UTF-8 字节时，事件流在有界时间内结束，坏字节以替换字符转发。
 
     写本进程 stderr（sink=None）与写 log_sink 文件句柄两条分支各覆盖一次。"""
     import threading
 
     sink = open(tmp_path / "worker.log", "w", encoding="utf-8") if to_file else None
-    engine = SubprocessEngine(cmd=[sys.executable, "-c", _BAD_BYTES_WORKER], log_sink=sink)
-    handle, events = engine.run_scope(_job("s"))
-    types: list[str] = []
-    consumer = threading.Thread(target=lambda: types.extend(e.type for e in events), daemon=True)
-    consumer.start()
-    consumer.join(15.0)
-    if consumer.is_alive():
-        handle.stop(grace_period_s=0)  # 收尾：强杀卡住的 worker，让消费线程随管道关闭结束
-        consumer.join(5.0)
-        _pytest.fail("worker 日志里的非 UTF-8 字节让事件流停住了")
-    assert types == ["scope_started", "scope_done"]
+
+    def run() -> list[str]:  # 构造引擎也在取两条流的范围之内
+        engine = SubprocessEngine(cmd=[sys.executable, "-c", _BAD_BYTES_WORKER], log_sink=sink)
+        handle, events = engine.run_scope(_job("s"))
+        types: list[str] = []
+        consumer = threading.Thread(target=lambda: types.extend(e.type for e in events), daemon=True)
+        consumer.start()
+        consumer.join(15.0)
+        if consumer.is_alive():
+            handle.stop(grace_period_s=0)  # 收尾：强杀卡住的 worker，让消费线程随管道关闭结束
+            consumer.join(5.0)
+            _pytest.fail("worker 日志里的非 UTF-8 字节让事件流停住了")
+        return types
+
+    got = call_exit(run)
+    # 两条流各由一个转发线程写，两者之间的先后用例固定不了：按要素比（每条流的两行各自按序、两条流相互交错）
+    forwarded = matching("两条流各自的两行按序交错", _interleavings(
+        ["[worker s:out] bad \ufffd\ufffd bytes\n", "[worker s:out] " + "z" * 100_000 + "\n"],
+        ["[worker s:err] bad \ufffd\ufffd bytes\n", "[worker s:err] " + "z" * 100_000 + "\n"]).__contains__)
     if sink is not None:
         sink.close()
-        log = (tmp_path / "worker.log").read_bytes().decode("utf-8")
+        assert typed((got, (tmp_path / "worker.log").read_bytes().decode("utf-8"))) == (
+            CallExit(["scope_started", "scope_done"], "", ""), forwarded)
     else:
-        log = capsys.readouterr().err
-    assert "[worker s:out] bad \ufffd\ufffd bytes\n" in log
-    assert "[worker s:err] bad \ufffd\ufffd bytes\n" in log
-    assert log.count("z" * 100_000) == 2
+        assert typed(got) == CallExit(["scope_started", "scope_done"], "", forwarded)
 
 
 # ---- 进程组与所属进程号（ADR 0024 终止契约「使用方中断」「父进程消失」条）----
@@ -926,7 +928,7 @@ def _wrapper_engine(mode: str, wrapper: str, pid_file: str) -> SubprocessEngine:
 
 
 def _grandchild_pid(pid_file: str) -> int:
-    return int(Path(pid_file).read_text(encoding="utf-8").split()[0])
+    return int(Path(pid_file).read_bytes().decode("utf-8").split()[0])
 
 
 def test_the_job_line_reaches_the_worker_stdin_whole(tmp_path):
@@ -1080,16 +1082,14 @@ def test_real_workers_are_stopped_when_the_run_is_found_ended_elsewhere(tmp_path
     此后前台不存明细、不写终态，收尾不做结束写、抛 RunAlreadyEnded：记录保持那次结束写的结果（两个 job 记 aborted、带处置的说明），
     认领时刻保留，没有判定明细文件。"""
     import os
-    import subprocess
-
-    import pytest
+    from datetime import datetime, timezone
 
     from gherkai_core.adapters.result_store.local import LocalResultStore
     from gherkai_core.adapters.run_store.local import LocalRunStore
     from gherkai_core.errors import RunAlreadyEnded
+    from gherkai_core.model import JobState, RunState
     from gherkai_core.persist import RunPersistence
     from gherkai_core.project import ENDED_ELSEWHERE_ABORT_MESSAGE
-    from gherkai_core.run_status import RUN_ENDINGS
 
     root = tmp_path / "reports"
     pid_file = tmp_path / "pids"
@@ -1102,7 +1102,7 @@ def test_real_workers_are_stopped_when_the_run_is_found_ended_elsewhere(tmp_path
     started: list[str] = []
     settle = ("import sys\nfrom gherkai_core.adapters.run_store.local import LocalRunStore\nfrom gherkai_core.run_status import RUN_ENDINGS\n"
               "print(LocalRunStore(sys.argv[1]).end_run('r', RUN_ENDINGS['settle-advancer-exited'], ended_at='t5'))")
-    settled: list[str] = []
+    settled: list[WorkerExit] = []
 
     class _Sink(CollectSink):
         def __call__(self, job, ev):
@@ -1110,26 +1110,28 @@ def test_real_workers_are_stopped_when_the_run_is_found_ended_elsewhere(tmp_path
             if isinstance(ev, ScopeStarted):
                 started.append(job.scope_id)
                 if len(started) == 2:  # 两个 worker 都在执行：另一个进程把 run 记为已结束，随后这条事件的 job 状态写才落下
-                    out = subprocess.run([sys.executable, "-c", settle, str(root)], capture_output=True, text=True, timeout=30)
-                    settled.append(out.stdout.strip())
+                    settled.append(process_exit([sys.executable, "-c", settle, str(root)], timeout=30))
 
     t0 = time.monotonic()
     result = schedule(meta, lambda name: engine, _Sink(), on_job_complete=persistence.on_job_complete, on_event=persistence.on_event,
                       opts=ScheduleOpts(max_concurrency=2, grace_period_s=5.0, heartbeat_interval_s=0.2, interrupt_poll_s=0.1,
-                                        record=persistence))
+                                        wall_clock=lambda: datetime(2030, 1, 1, 8, 0, tzinfo=timezone.utc), record=persistence))
     elapsed = time.monotonic() - t0
-    assert settled == ["True"]
+    assert settled == [WorkerExit(0, "True\n", "")]
     assert [(jr.scope_id, jr.status, jr.message) for jr in result.results] == [
         ("a", Status.ABORTED, ENDED_ELSEWHERE_ABORT_MESSAGE), ("b", Status.ABORTED, ENDED_ELSEWHERE_ABORT_MESSAGE)]
     assert result.stopped_by == "ended-elsewhere" and persistence.ended_elsewhere()
-    with pytest.raises(RunAlreadyEnded):
-        persistence.finalize(result)
-    settled = RUN_ENDINGS["settle-advancer-exited"]
-    state = run_store.load_run_state("r")
-    assert (state.status, state.message, state.ended_at, state.claim_count) == (Status.ABORTED, settled.run_message, "t5", 2)
-    assert {sid: (js.status, js.message) for sid, js in state.jobs.items()} == {
-        "a": (Status.ABORTED, settled.aborted_message), "b": (Status.ABORTED, settled.aborted_message)}
-    assert all(js.claimed_at is not None and js.result_id is None for js in state.jobs.values())
+    assert outcome(persistence.finalize, result) == Raised(
+        RunAlreadyEnded, "run r 在本次执行结束之前已被记为已结束（aborted），本次的结果没有覆盖它")
+    # 认领时刻取注入的墙钟。后开始执行的 job 的执行中的写在结束写之后才落下（结束写在它的事件交给进度显示时就已写成），没有写成、
+    # 不带会话；先开始执行的 job 的那一次写可能落在结束写之前（带上会话）或之后（没有写成），先后固定不了：它的会话按要素比
+    session = matching("echo-sess 或没有", lambda v: v in ("echo-sess", None))
+    assert typed(run_store.load_run_state("r")) == typed(RunState(
+        run_id="r", status=Status.ABORTED,
+        jobs={sid: JobState(scope_id=sid, status=Status.ABORTED, session_id=None if sid == started[1] else session,
+                            claimed_at="2030-01-01T08:00:00+00:00", result_id=None,
+                            message="执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）") for sid in ("a", "b")},
+        started_at="t0", ended_at="t5", high_water_mark=None, message="执行这个 run 的 gherkai 进程已退出（已记为已结束）", claim_count=2))
     assert not (root / "r" / "jobs").exists()  # 得知 run 已结束之后不存明细：一份都没有，也没有被点名的
     pids = _wait_pids(pid_file, 2)
     assert len(pids) == 2, pids

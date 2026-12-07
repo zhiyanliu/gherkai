@@ -96,8 +96,7 @@ def test_every_long_option_is_classified_and_the_derived_key_sets_match():
     assert {"--" + d.replace("_", "-") for d in settings.PER_CALL_OPTIONS} == PER_CALL
     assert settings.CLOUD_OPTIONS == {f[2:].replace("-", "_") for f in CLOUD}
     assert {d.replace("_", "-") for d in settings.ENV_LAYER_OPTIONS} <= keys["common"] | keys["cloud"]
-    assert {f[2:].replace("-", "_") for f in DEVICE} == set(settings.DEVICE_OPTIONS)
-    assert {"--" + d.replace("_", "-"): v for d, v in settings.DEVICE_OPTIONS.items()} == DEVICE
+    assert typed(settings.DEVICE_OPTIONS) == {f[2:].replace("-", "_"): v for f, v in DEVICE.items()}
     # [devices] 的键表直接对照 ADR 0053 决策 3（没有对应选项的键由此守）
     assert cfgmod.DEVICES_KEYS == ("billing-method", "acquire-timeout-s", "project-arn", "app-bucket")
     assert cfgmod.PLATFORM_KEYS == ("arn", "os-version", "billing-method")
@@ -113,55 +112,76 @@ def test_locate_flag_then_env_then_cwd_and_never_parent(tmp_path):
     explicit = _toml(tmp_path, "", name="x.toml")
     env_file = _toml(tmp_path, "", name="e.toml")
     assert cfgmod.locate_config(None, env={}, cwd=cwd) == (default.resolve(), "当前目录的 gherkai.toml")
-    assert cfgmod.locate_config(None, env={"GHERKAI_CONFIG": str(env_file)}, cwd=cwd)[0] == env_file.resolve()
-    assert cfgmod.locate_config(str(explicit), env={"GHERKAI_CONFIG": str(env_file)}, cwd=cwd)[0] == explicit.resolve()
+    assert cfgmod.locate_config(None, env={"GHERKAI_CONFIG": str(env_file)}, cwd=cwd) == (env_file.resolve(), "环境变量 GHERKAI_CONFIG")
+    assert cfgmod.locate_config(str(explicit), env={"GHERKAI_CONFIG": str(env_file)}, cwd=cwd) == (explicit.resolve(), "--config")
     assert cfgmod.locate_config(None, env={}, cwd=sub) == (None, "未使用配置文件")  # 不向上级目录查找
-    with pytest.raises(cfgmod.ConfigError, match="--config"):
-        cfgmod.locate_config(str(tmp_path / "nope.toml"), env={}, cwd=cwd)
-    with pytest.raises(cfgmod.ConfigError, match="GHERKAI_CONFIG"):
-        cfgmod.locate_config(None, env={"GHERKAI_CONFIG": str(tmp_path / "nope.toml")}, cwd=cwd)
+    missing = (tmp_path / "nope.toml").resolve()
+    assert outcome(cfgmod.locate_config, str(tmp_path / "nope.toml"), env={}, cwd=cwd) == Raised(
+        cfgmod.ConfigError, f"配置文件 {missing} 不存在或不是文件（来自 --config）")
+    assert outcome(cfgmod.locate_config, None, env={"GHERKAI_CONFIG": str(tmp_path / "nope.toml")}, cwd=cwd) == Raised(
+        cfgmod.ConfigError, f"配置文件 {missing} 不存在或不是文件（来自 环境变量 GHERKAI_CONFIG）")
 
 
-def test_explicit_missing_config_exits_2_before_anything_else(tmp_path, monkeypatch, capsys):
+def test_explicit_missing_config_exits_2_before_anything_else(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert m.main(["plan", str(_feature(tmp_path)), "--config", "nope.toml"]) == 2
-    err = capsys.readouterr().err
-    assert "nope.toml" in err and "--config" in err
+    assert cli_exit(["plan", str(_feature(tmp_path)), "--config", "nope.toml"]) == Exit(
+        2, "", f"配置文件 {(tmp_path / 'nope.toml').resolve()} 不存在或不是文件（来自 --config）\n")
     monkeypatch.setenv("GHERKAI_CONFIG", str(tmp_path / "also-nope.toml"))
-    assert m.main(["plan", str(_feature(tmp_path))]) == 2
-    assert "GHERKAI_CONFIG" in capsys.readouterr().err
+    assert cli_exit(["plan", str(_feature(tmp_path))]) == Exit(
+        2, "", f"配置文件 {(tmp_path / 'also-nope.toml').resolve()} 不存在或不是文件（来自 环境变量 GHERKAI_CONFIG）\n")
 
 
 # ---- 错误形态（决策 1、3）----
 
-@pytest.mark.parametrize("body, needle", [
-    ("[common\n", "line"),                                              # 非法 TOML：点名位置
-    ("[commn]\ndefault-engine = 'midscene'\n", "[commn]"),              # 不认识的节
-    ("[common]\ndefault-engin = 'midscene'\n", "default-engin"),        # 不认识的键
-    ("[common]\ndefault-engine = 'nope'\n", "--default-engine"),        # choices 不合法：报错与命令行上给错同一形态
-    ("[common]\nassertion-votes = 'x'\n", "assertion-votes"),           # 类型不合法
-    ("[common]\ndefault-job-timeout = 'nan'\n", "default-job-timeout"), # 非有限数与命令行同拒
-    ("[common]\nmax-concurrency = true\n", "类型不对"),                   # 布尔不是任何选项的合法类型
-    ("[common]\ndefault-engine = ['midscene']\n", "不接受列表"),           # 单值选项给了列表
-    ("[cloud]\nscope = 'x'\n", "[cloud]"),                               # 按次选择型不进配置文件
-    ("[common]\nmax-concurrency = 4.7\n", "应为整数"),                      # 整数选项给浮点：不截断，与命令行同拒
-    ("[common]\nassertion-votes = 2.0\n", "应为整数"),
-    ("[common]\nmax-concurrency = inf\n", "应为整数"),                      # 无穷大不成为裸 OverflowError
-    ("[common]\nmax-concurrency = 'abc'\n", "应为整数"),                    # 内建类型的失败给产品语言理由
-    ("[common]\nmax-concurrency = '4'\n", "应为整数"),                      # 数字选项不收文本：TOML 里 "4" 是文本
-    ("[common]\ndefault-job-timeout = 1" + "0" * 400 + "\n", "不是可接受的数字"),  # 自定义校验吞不下的数：不带解释器原文
+# [common] 里可用的各键，按说明里列出的先后
+_COMMON_KEYS_IN_THE_MESSAGE = ("assertion-votes、backend、default-engine、default-job-timeout、expose-local、grace、max-concurrency、"
+                               "profile、region、report-dir、steps-dir、tunnel")
+
+
+# 各格的第二项是标准错误那一句在配置文件的路径之后的部分（不含末尾的换行）
+@pytest.mark.parametrize("body, reason", [
+    # 非法 TOML：点名出错的行与列（冒号之后是标准库 tomllib 报错的原文）
+    ("[common\n", " 不是合法的 TOML：Expected ']' at the end of a table declaration (at line 1, column 8)"),
+    ("[commn]\ndefault-engine = 'midscene'\n", " 里有不认识的节 [commn]；可用的节：common、cloud、devices、apps"),   # 不认识的节
+    ("[common]\ndefault-engin = 'midscene'\n",
+     f" 的 [common] 里有不认识的键 default-engin；可用的键：{_COMMON_KEYS_IN_THE_MESSAGE}"),                       # 不认识的键
+    ("[common]\ndefault-engine = 'nope'\n",                       # choices 不合法：报错与命令行上给错同一形态
+     " 的 [common] default-engine 取值 'nope' 无效：只能是 midscene、novaact 之一（要求与命令行选项 --default-engine 相同）"),
+    ("[common]\nassertion-votes = 'x'\n",                         # 类型不合法
+     " 的 [common] assertion-votes 取值 'x' 无效：应为整数（要求与命令行选项 --assertion-votes 相同）"),
+    ("[common]\ndefault-job-timeout = 'nan'\n",                   # 非有限数与命令行同拒
+     " 的 [common] default-job-timeout 取值 'nan' 无效：应为数字（要求与命令行选项 --default-job-timeout 相同）"),
+    ("[common]\nmax-concurrency = true\n",                        # 布尔不是任何选项的合法类型
+     " 的 [common] max-concurrency 取值 True 类型不对：这里只接受文本、数字，或文本的列表"),
+    ("[common]\ndefault-engine = ['midscene']\n",                 # 单值选项给了列表
+     " 的 [common] default-engine 取值 ['midscene'] 无效：这个选项只接受一个值，不接受列表（要求与命令行选项 --default-engine 相同）"),
+    ("[cloud]\nscope = 'x'\n", " 的 [cloud] 里有不认识的键 scope；可用的键：prefix、worker-variant"),   # 按次选择型不进配置文件
+    ("[common]\nmax-concurrency = 4.7\n",                         # 整数选项给浮点：不截断，与命令行同拒
+     " 的 [common] max-concurrency 取值 4.7 无效：应为整数（要求与命令行选项 --max-concurrency 相同）"),
+    ("[common]\nassertion-votes = 2.0\n",
+     " 的 [common] assertion-votes 取值 2.0 无效：应为整数（要求与命令行选项 --assertion-votes 相同）"),
+    ("[common]\nmax-concurrency = inf\n",                         # 无穷大不成为裸 OverflowError
+     " 的 [common] max-concurrency 取值 inf 无效：应为整数（要求与命令行选项 --max-concurrency 相同）"),
+    ("[common]\nmax-concurrency = 'abc'\n",                       # 内建类型的失败给产品语言理由
+     " 的 [common] max-concurrency 取值 'abc' 无效：应为整数（要求与命令行选项 --max-concurrency 相同）"),
+    ("[common]\nmax-concurrency = '4'\n",                         # 数字选项不收文本：TOML 里 "4" 是文本
+     " 的 [common] max-concurrency 取值 '4' 无效：应为整数（要求与命令行选项 --max-concurrency 相同）"),
+    ("[common]\ndefault-job-timeout = 1" + "0" * 400 + "\n",     # 自定义校验吞不下的数：不带解释器原文；取值只显示前 77 个字符
+     " 的 [common] default-job-timeout 取值 1" + "0" * 76 + "… 无效：不是可接受的数字（要求与命令行选项 --default-job-timeout 相同）"),
     # 事件表、cluster、子网与安全组不是 [cloud] 的键，写了即未知键：推进器的这几项取自部署注入的环境变量（ADR 0016 决策 C）
-    ("[cloud]\nevents-table = 'x'\n", "events-table"),
-    ("[cloud]\ncluster = 'x'\n", "cluster"),
-    ("[cloud]\nsubnet = ['subnet-1']\n", "subnet"),
-    ("[cloud]\nsecurity-group = ['sg-1']\n", "security-group"),
-])
-def test_config_errors_exit_2_naming_file_section_and_key(tmp_path, monkeypatch, capsys, body, needle):
+    ("[cloud]\nevents-table = 'x'\n", " 的 [cloud] 里有不认识的键 events-table；可用的键：prefix、worker-variant"),
+    ("[cloud]\ncluster = 'x'\n", " 的 [cloud] 里有不认识的键 cluster；可用的键：prefix、worker-variant"),
+    ("[cloud]\nsubnet = ['subnet-1']\n", " 的 [cloud] 里有不认识的键 subnet；可用的键：prefix、worker-variant"),
+    ("[cloud]\nsecurity-group = ['sg-1']\n", " 的 [cloud] 里有不认识的键 security-group；可用的键：prefix、worker-variant"),
+], ids=["invalid-toml", "unknown-section", "unknown-key", "value-not-a-choice", "text-for-integer", "nan-for-number", "boolean",
+        "list-for-single-value", "per-call-option-in-cloud", "float-for-integer", "float-for-integer-votes", "inf-for-integer",
+        "letters-for-integer", "quoted-number-for-integer", "number-too-long", "events-table-in-cloud", "cluster-in-cloud",
+        "subnet-in-cloud", "security-group-in-cloud"])
+def test_config_errors_exit_2_naming_file_section_and_key(tmp_path, monkeypatch, body, reason):
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, body)
-    assert m.main(["submit", str(_feature(tmp_path)), "--backend", "cloud"]) == 2
-    err = capsys.readouterr().err
-    assert "gherkai.toml" in err and needle in err
+    got = cli_exit(["submit", str(_feature(tmp_path)), "--backend", "cloud"])
+    assert got == Exit(2, "", f"配置文件 {(tmp_path / 'gherkai.toml').resolve()}{reason}\n")
 
 
 _ARGV_PER_CONFIG_COMMAND = {"run": ["run", "f.feature"], "plan": ["plan", "f.feature"], "submit": ["submit", "f.feature"],
@@ -238,7 +258,7 @@ def test_commands_that_ask_the_worker_spawn_the_recording_worker_when_the_config
         cli_exit(_ARGV_PER_CONFIG_COMMAND[command] + ["--config", str(cfg)])
         engines = ("midscene", "novaact") if command in ("doctor", "list-engines") else ("novaact",)
         script = str(tmp_path / "recording_worker.py")
-        assert (_argv_of(spawned), json_lines(log.read_text(encoding="utf-8"))) == (
+        assert (_argv_of(spawned), json_lines(log.read_bytes().decode("utf-8"))) == (
             [[sys.executable, script, str(log), engine, "--capabilities"] for engine in engines],
             [[engine, "--capabilities"] for engine in engines])
 
@@ -266,46 +286,43 @@ def test_config_file_that_is_not_utf8_ends_the_real_process_without_a_traceback(
     assert got == WorkerExit(2, "", f"配置文件 {cfg.resolve()}{_NOT_UTF8.format(n=1)}")
 
 
-def test_removed_tunnel_ttl_is_unknown_on_the_command_line_and_in_the_config_file(tmp_path, monkeypatch, capsys):
+def test_removed_tunnel_ttl_is_unknown_on_the_command_line_and_in_the_config_file(tmp_path, monkeypatch):
     """submit 不再有 --tunnel-ttl（隧道随持有它的进程退出而关闭，ADR 0035 决策 3）：命令行上给它是不认识的参数，退出码 2；配置文件的
-    键由选项派生（ADR 0053 决策 6），同名的键随之成为不认识的键，同样以退出码 2 结束、点名文件、节与键，不提示可用的键里有它。"""
+    键由选项派生（ADR 0053 决策 6），同名的键随之成为不认识的键，同样以退出码 2 结束、点名文件、节与键，不提示可用的键里有它。
+    argparse 按终端宽度折行用法，终端宽度固定，让用法占一行。"""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "200")
     feat = str(_feature(tmp_path))
-    with pytest.raises(SystemExit) as ei:
-        m.main(["submit", feat, "--tunnel-ttl", "5"])
-    assert ei.value.code == 2
-    assert "unrecognized arguments: --tunnel-ttl 5" in capsys.readouterr().err
+    assert cli_exit(["submit", feat, "--tunnel-ttl", "5"]) == Exit(2, "", (
+        "usage: gherkai [-h] [--version] {run,plan,submit,status,explain,list-runs,settle-runs,list-engines,doctor,list-deterministic,"
+        "skill,deploy,destroy} ...\n"
+        "gherkai: error: unrecognized arguments: --tunnel-ttl 5\n"))
     cfg = _toml(tmp_path, "[common]\ntunnel-ttl = 30\n")
-    assert m.main(["submit", feat]) == 2
-    err = capsys.readouterr().err
-    assert f"配置文件 {cfg.resolve()} 的 [common] 里有不认识的键 tunnel-ttl；" in err
-    assert err.count("tunnel-ttl") == 1 and "Traceback" not in err
+    assert cli_exit(["submit", feat]) == Exit(2, "", (
+        f"配置文件 {cfg.resolve()} 的 [common] 里有不认识的键 tunnel-ttl；可用的键：{_COMMON_KEYS_IN_THE_MESSAGE}\n"))
 
 
 @pytest.mark.parametrize("argv", [["run"], ["run", "f.feature"], ["submit", "f.feature"]],
                          ids=["run-without-feature", "run", "submit"])
 @pytest.mark.parametrize("key", ["steps-dir", "report-dir"])
-def test_config_path_that_cannot_be_resolved_is_a_config_error(tmp_path, monkeypatch, capsys, argv, key):
+def test_config_path_that_cannot_be_resolved_is_a_config_error(tmp_path, monkeypatch, argv, key):
     """配置文件里的路径解析不了（如含空字符）：以配置错误结束、退出码 2、点名文件与取值，解析路径的内部异常不冒到终端。
     run 没有给 feature 时也是这一句：配置不可用排在缺少 features 之前。"""
     monkeypatch.chdir(tmp_path)
     _feature(tmp_path)
     _toml(tmp_path, f'[common]\nbackend = "local"\n{key} = "\\u0000"\n')
-    assert m.main(argv) == 2
-    err = capsys.readouterr().err
-    assert "gherkai.toml" in err and "不是可用的路径" in err
-    assert "Traceback" not in err and "embedded null" not in err
+    assert cli_exit(argv) == Exit(2, "", (
+        f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 里的路径 '\\x00' 不是可用的路径，请改成一个有效的路径\n"))
 
 
-def test_app_entry_path_that_cannot_be_resolved_is_a_config_error(tmp_path, monkeypatch, capsys):
+def test_app_entry_path_that_cannot_be_resolved_is_a_config_error(tmp_path, monkeypatch):
     """`[apps.<别名>.<平台>]` 的 file 解析不了时同样是配置错误：退出码 2，点名文件与那一节，内部异常不冒到终端。"""
     monkeypatch.chdir(tmp_path)
     id_key = cfgmod.APP_ID_KEY["android"]
     _toml(tmp_path, f'[apps.demo.android]\nfile = "\\u0000"\n{id_key} = "com.example.demo"\n')
-    assert m.main(["run", str(_feature(tmp_path))]) == 2
-    err = capsys.readouterr().err
-    assert "gherkai.toml" in err and "apps.demo.android" in err and "不是可用的路径" in err
-    assert "Traceback" not in err
+    assert cli_exit(["run", str(_feature(tmp_path))]) == Exit(2, "", (
+        f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [apps.demo.android] 里的路径 '\\x00' 不是可用的路径，"
+        "请改成一个有效的路径\n"))
 
 
 def test_config_numbers_keep_native_types_and_reasons_are_product_language():
@@ -317,18 +334,16 @@ def test_config_numbers_keep_native_types_and_reasons_are_product_language():
         action = next(a for name in settings.CONFIG_COMMANDS for a in settings.option_actions(p, name) if a.dest == dest)
         return settings.convert_config_value(action, raw, section="common", key=dest.replace("_", "-"), path="x.toml")
 
-    assert conv("grace", 30) == 30.0 and conv("default_job_timeout", 600) == 600.0 and conv("max_concurrency", 3) == 3
+    assert typed((conv("grace", 30), conv("default_job_timeout", 600), conv("max_concurrency", 3))) == (30.0, 600.0, 3)
     received = []
     recording = SimpleNamespace(type=lambda v: received.append(type(v)) or v, choices=None, option_strings=["--x"], dest="x", nargs=None)
-    assert settings.convert_config_value(recording, 30, section="common", key="x", path="x.toml") == 30
-    assert settings.convert_config_value(recording, 2.5, section="common", key="x", path="x.toml") == 2.5
+    assert typed(settings.convert_config_value(recording, 30, section="common", key="x", path="x.toml")) == 30
+    assert typed(settings.convert_config_value(recording, 2.5, section="common", key="x", path="x.toml")) == 2.5
     assert received == [int, float]   # 校验函数拿到的是数字本身、不是字符串化再转回
-    with pytest.raises(cfgmod.ConfigError) as e:
-        conv("max_concurrency", "abc")
-    assert "应为整数" in str(e.value) and "invalid literal" not in str(e.value)
-    with pytest.raises(cfgmod.ConfigError) as e:
-        conv("grace", "x")
-    assert "应为数字" in str(e.value) and "could not convert" not in str(e.value)
+    assert outcome(conv, "max_concurrency", "abc") == Raised(
+        cfgmod.ConfigError, "配置文件 x.toml 的 [common] max-concurrency 取值 'abc' 无效：应为整数（要求与命令行选项 --max-concurrency 相同）")
+    assert outcome(conv, "grace", "x") == Raised(
+        cfgmod.ConfigError, "配置文件 x.toml 的 [common] grace 取值 'x' 无效：应为数字（要求与命令行选项 --grace 相同）")
 
 
 def test_default_location_absent_is_not_an_error(tmp_path, monkeypatch, capsys):
@@ -349,13 +364,23 @@ def test_flag_beats_config_beats_builtin(tmp_path, monkeypatch, capsys):
 
 
 def test_builtin_defaults_fill_after_config(tmp_path, monkeypatch):
+    """没有配置文件时，配置层之后由内建缺省补齐 run 的引擎、投票数、并发、报告目录、后端与隧道这六项，不写任何输出；其余各项保持命令行
+    解析出的值。比的是这一步之后的全部参数，多补或少补一项都照得出。"""
     monkeypatch.chdir(tmp_path)
     parser = m._build_parser()
-    args = parser.parse_args(["run", str(_feature(tmp_path))])
-    assert settings.apply_project_config(args, parser) is None
-    assert (args.default_engine, args.assertion_votes, args.max_concurrency, args.report_dir, args.backend, args.tunnel) == \
-        ("novaact", 1, settings.DEFAULT_MAX_CONCURRENCY, "reports", "local", "ngrok")
-    assert args.project_config is cfgmod.NO_CONFIG and args.config_values == {}
+    feat = _feature(tmp_path)
+    args = parser.parse_args(["run", str(feat)])
+    assert call_exit(settings.apply_project_config, args, parser) == CallExit(None, "", "")
+    assert typed(vars(args)) == {
+        "command": "run", "features": [feat], "scope": None, "tags": None, "scenario": None, "json": False, "quiet": False,
+        "fail_fast": False, "no_report": False, "config": None,
+        "default_engine": "novaact", "assertion_votes": 1, "max_concurrency": 4, "report_dir": "reports", "backend": "local",
+        "tunnel": "ngrok",
+        "default_job_timeout": None, "grace": None, "expose_local": None, "steps_dir": None, "region": None, "profile": None,
+        "android_device_arn": None, "ios_device_arn": None, "device_farm_project_arn": None, "app_bucket": None,
+        "project_config": cfgmod.ProjectConfig(path=None, common={}, cloud={}, devices=None, apps={}),
+        "config_origin": "未使用配置文件", "config_values": {}, "config_filled": set()}
+    assert args.project_config is cfgmod.NO_CONFIG
 
 
 def test_config_steps_dir_sits_below_env_and_is_relative_to_config_dir(tmp_path, monkeypatch):
@@ -372,40 +397,73 @@ def test_config_steps_dir_sits_below_env_and_is_relative_to_config_dir(tmp_path,
     assert m._steps_dir_or_error(args) == (str(env_steps.resolve()), None)   # 环境变量胜过配置文件
 
 
-def test_config_steps_dir_that_is_not_a_directory_exits_2(tmp_path, monkeypatch, capsys):
+def test_config_steps_dir_that_is_not_a_directory_exits_2(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
-    _toml(tmp_path, "[common]\nsteps-dir = 'missing'\n")
-    assert m.main(["plan", str(_feature(tmp_path))]) == 2
-    assert "steps-dir" in capsys.readouterr().err
+    cfg = _toml(tmp_path, "[common]\nsteps-dir = 'missing'\n")
+    assert cli_exit(["plan", str(_feature(tmp_path))]) == Exit(2, "", (
+        f"配置文件 {cfg.resolve()} 的 steps-dir='{(tmp_path / 'missing').resolve()}' 不是目录：其中的确定性 step 一条都加载不了。"
+        "静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行\n"))
 
 
-def test_config_prefix_sits_below_env_and_flag(tmp_path, monkeypatch, capsys):
-    """[cloud] prefix 经 config 形参进解析链：没有环境变量时生效、AWS_RESOURCE_PREFIX 在时让位、--prefix 最高。"""
+def test_config_prefix_sits_below_env_and_flag(tmp_path, monkeypatch):
+    """[cloud] prefix 经 config 形参进解析链：没有环境变量时生效、AWS_RESOURCE_PREFIX 在时让位、--prefix 最高。backend 由配置文件给出，
+    status 走云端。三个前缀各有一个 moto 里的后端（数据版本参数与 runs 表，表里没有 run r）：每次都以退出码 2 结束、说没有找到这个 run，
+    发出的请求读的是所选前缀推出的数据版本参数与 runs 表。"""
+    import boto3
+    from moto import mock_aws
+
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, "[common]\nbackend = 'cloud'\n[cloud]\nprefix = 'cfg-'\n")
-    seen: list = []
-
-    def gate(target):
-        seen.append(target.prefix)
-        return 2
-
-    monkeypatch.setattr(m, "_cloud_data_versions_gate", gate)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: "us-east-1")
-    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
-    assert m.main(["status", "r"]) == 2                     # backend 由配置给出 → 走云端
-    monkeypatch.setenv("AWS_RESOURCE_PREFIX", "env-")
-    assert m.main(["status", "r"]) == 2
-    assert m.main(["status", "r", "--prefix", "flag-"]) == 2
-    assert seen == ["cfg-", "env-", "flag-"]
+    not_found = Exit(2, "", "未找到 run：r（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）\n")
+
+    def reads_of_run_r(prefix: str) -> list:
+        return [AwsRequest("ssm", "GetParameter", {"Name": f"/{prefix}backend/data-versions"}),
+                AwsRequest("dynamodb", "GetItem", {
+                    "TableName": f"{prefix}runs", "Key": {"run_id": "r", "item_type": "META"}, "ConsistentRead": True,
+                    "ProjectionExpression": "#sv, #cv, #dl",
+                    "ExpressionAttributeNames": {"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"}}),
+                AwsRequest("dynamodb", "GetItem", {"TableName": f"{prefix}runs", "Key": {"run_id": "r", "item_type": "STATE"},
+                                                   "ConsistentRead": True})]
+
+    with mock_aws():
+        for prefix in ("cfg-", "env-", "flag-"):
+            boto3.client("ssm", region_name="us-east-1").put_parameter(
+                Name=f"/{prefix}backend/data-versions", Type="String",
+                Value=json.dumps({"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}))
+            boto3.client("dynamodb", region_name="us-east-1").create_table(
+                TableName=f"{prefix}runs", BillingMode="PAY_PER_REQUEST",
+                KeySchema=[{"AttributeName": "run_id", "KeyType": "HASH"}, {"AttributeName": "item_type", "KeyType": "RANGE"}],
+                AttributeDefinitions=[{"AttributeName": "run_id", "AttributeType": "S"},
+                                      {"AttributeName": "item_type", "AttributeType": "S"}])
+        requests = aws_requests(monkeypatch)
+        from_config = cli_exit(["status", "r"])
+        monkeypatch.setenv("AWS_RESOURCE_PREFIX", "env-")
+        from_env = cli_exit(["status", "r"])
+        from_flag = cli_exit(["status", "r", "--prefix", "flag-"])
+        seen = list(requests)
+    assert (from_config, from_env, from_flag, seen) == (
+        not_found, not_found, not_found, reads_of_run_r("cfg-") + reads_of_run_r("env-") + reads_of_run_r("flag-"))
 
 
-def test_cloud_section_is_silent_under_local_backend(tmp_path, monkeypatch, capsys):
+def test_cloud_section_is_silent_under_local_backend(tmp_path, monkeypatch):
+    """run 在本机执行，配置文件里的 [cloud] 一节（worker-variant 与 prefix）对它不起作用：照常执行，标准错误里没有说这一节本次未生效
+    的提示。"""
     monkeypatch.chdir(tmp_path)
+    run_id = "20300102T030405Z-abcdef"
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: run_id)   # run 标识带随机尾，固定下来才能整份比
     _toml(tmp_path, "[cloud]\nworker-variant = 'with-steps'\nprefix = 'x-'\n")
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(_feature(tmp_path)), "--no-report"]) == 0
-    assert "不生效" not in capsys.readouterr().err
+    feat = _feature(tmp_path)
+    got = cli_exit(["run", str(feat), "--no-report"])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0,
+        ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, f"job '{feat}:2': passed")])],
+        ("plan: 1 job(s)  (default_engine=novaact)\n"
+         f"  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n"
+         f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
+         "default_job_timeout=按目标缺省 ...\n"
+         f"[core {feat}:2:event] scope_started\n"))
 
 
 _GRACE_NOTICE = "[common] grace 本次未生效"
@@ -420,33 +478,31 @@ _GRACE_NOTICE = "[common] grace 本次未生效"
     (["submit", "F"], "[common]\ngrace = 300\n", None, False),                                    # 本机提交：对当前命令不适用，静默忽略
     (["status", "r", "--backend", "cloud"], "[common]\ngrace = 300\n", None, False),             # 只在提交命令上提示
 ])
-def test_config_grace_only_applies_to_local_backend(tmp_path, monkeypatch, capsys, argv, body, applied, notice):
+def test_config_grace_only_applies_to_local_backend(tmp_path, monkeypatch, argv, body, applied, notice):
     """[common] grace 只对本机后端起作用：--backend cloud 下配置层跳过、不写进 args、不做校验，submit 上提示一句
     （ADR 0053 决策 3「只对本机后端起作用的 [common] 键」条）；本机后端照常取文件里的值。run 给出云端后端时由入口以退出码 2 结束、
     指向 submit（同决策「[common] 的 backend 设为 cloud 时」条），配置层不为它提示。"""
     monkeypatch.chdir(tmp_path)
-    _toml(tmp_path, body)
+    cfg = _toml(tmp_path, body)
     parser = m._build_parser()
     args = parser.parse_args([str(_feature(tmp_path)) if a == "F" else a for a in argv])
-    assert settings.apply_project_config(args, parser) is None
-    assert getattr(args, "grace", None) == applied
+    expected_err = (f"注：配置文件 {cfg.resolve()} 的 [common] grace 本次未生效：grace 只对本机运行起作用，云端 worker 的停止宽限由部署时的 "
+                    "gherkai deploy --stop-timeout 决定\n") if notice else ""
+    assert call_exit(settings.apply_project_config, args, parser) == CallExit(None, "", expected_err)
+    assert typed(getattr(args, "grace", None)) == applied
     assert ("grace" in args.config_filled) is (applied is not None)
-    err = capsys.readouterr().err
-    assert (_GRACE_NOTICE in err) is notice
-    if notice:
-        assert "只对本机运行起作用" in err and "gherkai deploy --stop-timeout" in err and str(tmp_path / "gherkai.toml") in err
 
 
-def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked(tmp_path, monkeypatch, capsys):
+def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked(tmp_path, monkeypatch):
     """配置文件 [common] backend 设为 cloud（ADR 0053 决策 3「[common] 的 backend 设为 cloud 时」条；ADR 0016 决策 A）：run 与命令行给出
     --backend cloud 时相同，以退出码 2 结束并指向 submit，说明点名配置文件与键、另说怎样在本机执行；一次云端调用都不发、不落库，
     文件里的 grace 也不为 run 提示。给 --backend local 即照常在本机执行（选项优先于配置文件）。同一份文件下云端 submit 照常提交，
-    文件里的 grace 只提示一句、不拦。"""
+    文件里的 grace 只提示一句、不拦。run 标识带随机尾，按建立的先后固定成两个，输出才能整份比。"""
     from test_backend_cloud import _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
-    for var in ("AWS_RESOURCE_PREFIX",):
-        monkeypatch.delenv(var, raising=False)
+    run_ids = iter(["20300102T030405Z-aaaaaa", "20300102T030405Z-bbbbbb"])
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: next(run_ids))
     cfg = _toml(tmp_path, "[common]\nbackend = 'cloud'\ngrace = 300\n")
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
@@ -462,11 +518,28 @@ def test_config_backend_cloud_makes_run_exit_2_and_leaves_cloud_submit_unblocked
     assert called == [] and record == [] and preflight_calls == [] and not reports.exists()
 
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", feat, "--backend", "local", "--report-dir", str(reports), "--quiet"]) == 0
-    capsys.readouterr()
-    assert m.main(["submit", feat, "--region", "us-east-1"]) == 0   # 后端由同一份配置给出：云端
-    err = capsys.readouterr().err
-    assert _GRACE_NOTICE in err and "gherkai deploy --stop-timeout" in err
+    got = cli_exit(["run", feat, "--backend", "local", "--report-dir", str(reports), "--quiet"])
+    run_dir = (reports / "20300102T030405Z-aaaaaa").resolve()
+    assert (got.code, parse_output(got.out), got.err) == (
+        0,
+        ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, f"job '{feat}:2': passed")])],
+        ("plan: 1 job(s)  (default_engine=novaact)\n"
+         f"  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n"
+         "run_id=20300102T030405Z-aaaaaa  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
+         "default_job_timeout=按目标缺省 ...\n"
+         "\n"
+         f"报告: {(run_dir / 'index.html').as_uri()}\n"
+         f"运行元信息: {(run_dir / 'run_meta.json').as_uri()}、{(run_dir / 'run_state.json').as_uri()}\n"
+         f"判定明细: {(run_dir / 'jobs').as_uri()}\n"
+         f"worker 日志: {(run_dir / 'worker.log').as_uri()}\n"))
+    assert cli_exit(["submit", feat, "--region", "us-east-1"]) == Exit(0, "20300102T030405Z-bbbbbb\n", (   # 后端由同一份配置给出：云端
+        f"注：配置文件 {cfg.resolve()} 的 [common] grace 本次未生效：grace 只对本机运行起作用，云端 worker 的停止宽限由部署时的 "
+        "gherkai deploy --stop-timeout 决定\n"
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision arn:aws:ecs:us-east-1:111122223333:task-definition/"
+        "gherkai-novaact-worker:7\n"
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status 20300102T030405Z-bbbbbb --backend cloud "
+        "--prefix gherkai- --region us-east-1 --report-dir reports\n"))
 
 
 def test_report_dir_relative_to_config_dir_only_for_local_backend(tmp_path, monkeypatch):
@@ -487,18 +560,37 @@ def test_report_dir_relative_to_config_dir_only_for_local_backend(tmp_path, monk
 
 
 def test_local_run_from_subdir_lands_report_under_config_dir(tmp_path, monkeypatch):
+    """在配置文件目录的子目录里执行 run：配置文件里相对的 report-dir 按配置文件所在的目录解析，报告落在那里的 out/ 之下，子目录里什么
+    也没有写。run 标识带随机尾，固定下来才能整份比输出。"""
     cfg_dir = tmp_path / "proj"; sub = cfg_dir / "sub"; sub.mkdir(parents=True)
     _toml(cfg_dir, "[common]\nreport-dir = 'out'\n")
     monkeypatch.chdir(sub)
+    run_id = "20300102T030405Z-abcdef"
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: run_id)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(_feature(tmp_path)), "--config", "../gherkai.toml"]) == 0
-    assert list((cfg_dir / "out").glob("*/run_meta.json")), "报告应落在配置文件目录下的 out/"
-    assert not (sub / "out").exists()
+    feat = _feature(tmp_path)
+    got = cli_exit(["run", str(feat), "--config", "../gherkai.toml"])
+    run_dir = (cfg_dir / "out" / run_id).resolve()
+    assert (got.code, parse_output(got.out), got.err) == (
+        0,
+        ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, f"job '{feat}:2': passed")])],
+        ("plan: 1 job(s)  (default_engine=novaact)\n"
+         f"  - scope='{feat}:2' engine=novaact target=desktop/web scenarios=1\n"
+         f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
+         "default_job_timeout=按目标缺省 ...\n"
+         f"[core {feat}:2:event] scope_started\n"
+         "\n"
+         f"报告: {(run_dir / 'index.html').as_uri()}\n"
+         f"运行元信息: {(run_dir / 'run_meta.json').as_uri()}、{(run_dir / 'run_state.json').as_uri()}\n"
+         f"判定明细: {(run_dir / 'jobs').as_uri()}\n"))
+    assert (run_dir / "run_meta.json").is_file(), "报告应落在配置文件目录下的 out/"
+    assert tree(sub) == {".": Dir()}
 
 
-def test_submit_local_hands_the_config_region_to_the_background_advancer(tmp_path, monkeypatch, capsys, inline_children):
+def test_submit_local_hands_the_config_region_to_the_background_advancer(tmp_path, monkeypatch, inline_children):
     """本机后台推进进程不读配置文件（ADR 0053 决策 1）：提交侧按「选项 > 环境变量 > 配置文件」解析后的 region 经标准输入交给它，
-    它装配引擎时用的就是这个值；它的工作目录里另有一份写着别的 region 的配置文件也不影响。"""
+    它装配引擎时用的就是这个值；它的工作目录里另有一份写着别的 region 的配置文件也不影响。run 标识带随机尾，按提交的先后固定成两个，
+    提交的输出才能整份比。"""
     import gherkai_runtime.detached as detached
 
     monkeypatch.chdir(tmp_path)
@@ -508,21 +600,23 @@ def test_submit_local_hands_the_config_region_to_the_background_advancer(tmp_pat
     _toml(elsewhere, "[common]\nregion = 'sa-east-1'\n")
     inline_children.before_child = lambda child: os.chdir(elsewhere)
     monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    run_ids = iter(["20300102T030405Z-aaaaaa", "20300102T030405Z-bbbbbb"])
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: next(run_ids))
     engine_regions: list = []
     monkeypatch.setattr(compose, "build_engines", lambda **kw: engine_regions.append(kw["region"]) or {})  # 不起 worker
     monkeypatch.setattr(detached, "advance_local_run", lambda advancer, meta, **kw: None)
 
-    def region_the_advancer_used() -> str:
+    def submit_and_wait_for_the_advancer(run_id: str) -> None:
         os.chdir(tmp_path)   # 上一次的后台推进进程把工作目录换到了别处
-        assert m.main(["submit", str(_feature(tmp_path)), "--report-dir", str(tmp_path / "r")]) == 0, capsys.readouterr().err
+        assert cli_exit(["submit", str(_feature(tmp_path)), "--report-dir", str(tmp_path / "r")]) == Exit(0, f"{run_id}\n", (
+            "plan: 1 job(s)  (default_engine=novaact)\n"
+            f"已提交（本机后台推进中）。查进度：gherkai status {run_id} --backend local --report-dir {(tmp_path / 'r').resolve()}\n"))
         inline_children.children[-1].wait()
-        return engine_regions[-1]
 
-    assert region_the_advancer_used() == "eu-west-1"
+    submit_and_wait_for_the_advancer("20300102T030405Z-aaaaaa")
     monkeypatch.setenv("AWS_REGION", "ap-south-1")
-    assert region_the_advancer_used() == "ap-south-1"   # 环境变量胜过配置文件
-    assert len(engine_regions) == 2
+    submit_and_wait_for_the_advancer("20300102T030405Z-bbbbbb")
+    assert engine_regions == ["eu-west-1", "ap-south-1"]   # 第二次：环境变量胜过配置文件
 
 
 # ---- doctor（决策 1）----
@@ -555,28 +649,36 @@ def test_doctor_shows_loaded_config_file_or_none(side, tmp_path, monkeypatch):
 
 # ---- [devices] / [apps] 的形态（决策 3、6）----
 
-@pytest.mark.parametrize("body, needle", [
-    ("[devices.android]\narn = 'arn:x'\nos-version = '14'\n", "只能给一个"),
-    ("[devices.android]\nbilling-method = 'METERED'\n", "须给 arn"),
-    ("[devices.ios]\nos-version = 18.6\n", "加引号"),
-    ("[devices.ios]\nos-version = '18.6-beta'\n", "点分的版本号"),
-    ("[devices]\nbilling-method = 'FREE'\n", "METERED 或 UNMETERED"),
-    ("[devices]\nacquire-timeout-s = 4000\n", "3600"),
-    ("[devices]\nproject-arn = ''\n", "非空文本"),
-    ("[devices.windows]\narn = 'x'\n", "[devices]"),
-    ("[devices.android]\nmodel = 'pixel'\n", "model"),
-    ("[apps.wiki]\nandroid = { file = 'a.apk' }\n", "package"),
-    ("[apps.wiki]\nios = { file = 'a.ipa' }\n", "bundle-id"),
-    ("[apps.wiki]\nandroid = { package = 'org.x' }\n", "file"),
-    ("[apps.wiki]\nwindows = { file = 'a', package = 'b' }\n", "android 与 ios"),
-    ("[apps.wiki]\nandroid = { file = 'a.apk', package = 'org.x', extra = 1 }\n", "extra"),
-])
-def test_devices_and_apps_shape_errors_exit_2(tmp_path, monkeypatch, capsys, body, needle):
+# 各格的第二项是标准错误那一句在配置文件的路径之后的部分（不含末尾的换行）
+@pytest.mark.parametrize("body, reason", [
+    ("[devices.android]\narn = 'arn:x'\nos-version = '14'\n",
+     " 的 [devices.android] 里 arn 与 os-version 只能给一个（指定一台设备，或按系统版本挑选），现在两个都给了"),
+    ("[devices.android]\nbilling-method = 'METERED'\n",
+     " 的 [devices.android] 须给 arn（指定一台设备）或 os-version（按系统版本挑选）之一"),
+    ("[devices.ios]\nos-version = 18.6\n",
+     ' 的 [devices.ios] os-version = 18.6 要写成字符串、加引号（os-version = "18.6"），否则会被当作数字读、版本号末尾的 0 会丢失'),
+    ("[devices.ios]\nos-version = '18.6-beta'\n", " 的 [devices.ios] os-version '18.6-beta' 要写成点分的版本号，如 \"18\" 或 \"18.6\""),
+    ("[devices]\nbilling-method = 'FREE'\n", " 的 [devices] billing-method 只能是 METERED 或 UNMETERED，现为 'FREE'"),
+    ("[devices]\nacquire-timeout-s = 4000\n", " 的 [devices] acquire-timeout-s 须为 1 到 3600 之间的秒数，现为 4000"),
+    ("[devices]\nproject-arn = ''\n", " 的 [devices] project-arn 须为非空文本，现为 ''"),
+    ("[devices.windows]\narn = 'x'\n",
+     " 的 [devices] 里有不认识的键 windows；可用的键：billing-method、acquire-timeout-s、project-arn、app-bucket，"
+     "以及平台子表 [devices.android] / [devices.ios]"),
+    ("[devices.android]\nmodel = 'pixel'\n", " 的 [devices.android] 里有不认识的键 model；可用的键：arn、os-version、billing-method"),
+    ("[apps.wiki]\nandroid = { file = 'a.apk' }\n", " 的 [apps.wiki.android] 缺 package（Android 包名；要显式给出，不由安装包推断）"),
+    ("[apps.wiki]\nios = { file = 'a.ipa' }\n", " 的 [apps.wiki.ios] 缺 bundle-id（iOS bundle id；要显式给出，不由安装包推断）"),
+    ("[apps.wiki]\nandroid = { package = 'org.x' }\n", " 的 [apps.wiki.android] 缺 file（安装包路径，相对配置文件所在目录）"),
+    ("[apps.wiki]\nwindows = { file = 'a', package = 'b' }\n", " 的 [apps.wiki] 下只认 android 与 ios 两个平台，现有 windows"),
+    ("[apps.wiki]\nandroid = { file = 'a.apk', package = 'org.x', extra = 1 }\n",
+     " 的 [apps.wiki.android] 里有不认识的键 extra；可用的键：file、package"),
+], ids=["arn-and-os-version", "neither-arn-nor-os-version", "os-version-as-number", "os-version-not-dotted", "billing-method-unknown",
+        "acquire-timeout-too-long", "project-arn-empty", "unknown-platform-in-devices", "unknown-key-in-platform",
+        "android-app-without-package", "ios-app-without-bundle-id", "app-without-file", "unknown-platform-in-apps",
+        "unknown-key-in-app"])
+def test_devices_and_apps_shape_errors_exit_2(tmp_path, monkeypatch, body, reason):
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, body)
-    assert m.main(["plan", str(_feature(tmp_path))]) == 2
-    err = capsys.readouterr().err
-    assert "gherkai.toml" in err and needle in err
+    assert cli_exit(["plan", str(_feature(tmp_path))]) == Exit(2, "", f"配置文件 {(tmp_path / 'gherkai.toml').resolve()}{reason}\n")
 
 
 def test_devices_and_apps_parse_into_typed_config(tmp_path):
@@ -586,12 +688,17 @@ def test_devices_and_apps_parse_into_typed_config(tmp_path):
         "[devices.ios]\nos-version = '18.6'\n[apps.wiki]\nandroid = { file = 'build/app.apk', package = 'org.wikipedia' }\n"
         "ios = { file = 'build/Wikipedia.ipa', bundle-id = 'org.wikimedia.wikipedia' }\n"))
     pc = cfgmod.load_project_config(cfg, common_keys=set(), cloud_keys=set())
-    d = pc.devices
-    assert (d.billing_method, d.acquire_timeout_s, d.app_bucket) == ("METERED", 900.0, "my-apps")
-    assert d.project_arn.endswith(":project:p")
-    assert d.platforms["android"] == cfgmod.DevicePlatformConfig(arn="arn:aws:devicefarm:us-west-2::device:d", billing_method="UNMETERED")
-    assert d.platforms["ios"] == cfgmod.DevicePlatformConfig(os_version="18.6")
-    assert pc.apps["wiki"]["android"].file == (tmp_path / "build" / "app.apk").resolve()   # 相对配置文件目录
+    assert typed(pc) == cfgmod.ProjectConfig(
+        path=cfg, common={}, cloud={},
+        devices=cfgmod.DevicesConfig(
+            billing_method="METERED", acquire_timeout_s=900.0, project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:p",
+            app_bucket="my-apps",
+            platforms={"android": cfgmod.DevicePlatformConfig(arn="arn:aws:devicefarm:us-west-2::device:d", os_version=None,
+                                                              billing_method="UNMETERED"),
+                       "ios": cfgmod.DevicePlatformConfig(arn=None, os_version="18.6", billing_method=None)}),
+        apps={"wiki": {   # 安装包的路径相对配置文件目录
+            "android": cfgmod.AppPlatformConfig(file=(tmp_path / "build" / "app.apk").resolve(), app_id="org.wikipedia"),
+            "ios": cfgmod.AppPlatformConfig(file=(tmp_path / "build" / "Wikipedia.ipa").resolve(), app_id="org.wikimedia.wikipedia")}})
     assert pc.app_ids() == {"wiki": {"android": "org.wikipedia", "ios": "org.wikimedia.wikipedia"}}
 
 
@@ -606,31 +713,75 @@ def test_billing_method_platform_table_then_top_level_then_builtin_default(tmp_p
     assert devsel.billing_method_for("ios", cfgmod.NO_CONFIG) == cfgmod.DEFAULT_BILLING_METHOD
 
 
-def test_apps_table_reaches_plan_as_alias_to_app_id(tmp_path, monkeypatch, capsys):
+def _single_device_scope_plan_doc(feature: Path, *, devices: dict, timeout_s: float, target: dict) -> dict:
+    """只有一个场景、场景在 feature 第 3 行（第 1 行是 @device 一类的标签）的 feature 由 plan --json 给出的整份文档：设备段、这个 job
+    的墙钟预算与测试目标按用例给出，其余各项是这样一个 feature 的固定内容。"""
+    scope = f"{feature}:3"
+    return {"default_engine": "novaact", "job_count": 1, "scenario_count": 1, "device_session_count": 1, "devices": devices,
+            "jobs": [{"scope_id": scope, "scope_name": "a", "engine": "novaact",
+                      "scenarios": [{"id": scope, "name": "a", "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                      "assertion_votes": 1, "timeout_s": timeout_s, "target": target, "device_request": None}]}
+
+
+def _single_device_scope_plan_tree(feature: Path, *, device_line: str, target: str) -> list:
+    """同一个 feature 由 plan 给出的人读输出经 parse_output 读出的整份内容：一棵树，设备那一行与 job 的测试目标按用例给出。"""
+    scope = f"{feature}:3"
+    return [Tree([(0, "plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 1  ·  default_engine=novaact"),
+                  (1, device_line),
+                  (1, f"job scope='{scope}' (name='a') engine=novaact target={target}"),
+                  (2, f"scenario '{scope}'  (1 step)"),
+                  (3, '[0] When "做事"')])]
+
+
+# 设备 feature 没有指定 Android 设备时 plan 在标准错误上的提醒
+_ANDROID_DEVICE_UNSPECIFIED = ("这个 run 里有在 Android 设备上执行的 scope，但没有指定用哪台设备。请在 gherkai.toml 的 [devices.android] "
+                               "里给出 arn 或 os-version，或用 --android-device-arn 指定。\n")
+# 确定性匹配的查询换成 `_no_match` 时 plan 在标准错误上的降级说明
+_NOVAACT_ANNOTATION_DEGRADED = ("（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的确定性 step "
+                                "查询超时（60s）\n")
+# plan 的人读输出里没有指定 Android 设备时设备那一行
+_ANDROID_DEVICE_UNSPECIFIED_LINE = ("设备 android：未指定（run / submit 会以退出码 2 结束；在 gherkai.toml 的 [devices.android] 给出 arn "
+                                    "或 os-version，或用 --android-device-arn 指定）")
+
+
+def test_apps_table_reaches_plan_as_alias_to_app_id(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "app.apk").write_bytes(b"x")   # plan 只核对安装包存在
     _toml(tmp_path, "[apps.wiki]\nandroid = { file = 'app.apk', package = 'org.wikipedia' }\n")
     monkeypatch.setattr(compose, "query_capabilities", _android_caps)
     monkeypatch.setattr(compose, "match_deterministic", _no_match)
     feat = _feature(tmp_path, "@device:android @app:wiki\nFeature: F\n  Scenario: a\n    When \"做事\"\n")
-    doc = _plan_json([str(feat)], capsys)
-    assert doc["jobs"][0]["target"] == {"device": "android", "ui_kind": "app", "app": {"alias": "wiki", "app_id": "org.wikipedia"}}
-    assert m.main(["plan", str(feat)]) == 0
-    assert "target=android/app:wiki" in capsys.readouterr().out
+    got = cli_exit(["plan", str(feat), "--json"])
+    target = {"device": "android", "ui_kind": "app", "app": {"alias": "wiki", "app_id": "org.wikipedia"}}
+    assert (got.code, json_doc(got.out), got.err) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": None}, timeout_s=1500.0, target=target),
+        _ANDROID_DEVICE_UNSPECIFIED + _NOVAACT_ANNOTATION_DEGRADED)
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, _single_device_scope_plan_tree(feat, device_line=_ANDROID_DEVICE_UNSPECIFIED_LINE, target="android/app:wiki"),
+        _ANDROID_DEVICE_UNSPECIFIED + _NOVAACT_ANNOTATION_DEGRADED)
     feat2 = _feature(tmp_path, "@device:ios @app:wiki\nFeature: F\n  Scenario: a\n    When \"做事\"\n")
-    assert m.main(["plan", str(feat2)]) == 2
-    assert "[apps.wiki.ios]" in capsys.readouterr().err   # 别名缺本平台条目：core 的契约错误、指向配置文件
+    # 别名缺本平台条目：core 的契约错误、指向配置文件
+    assert cli_exit(["plan", str(feat2)]) == Exit(2, "", (
+        f"用例预检未通过，拒绝运行：scope '{feat2}:3' 的 @app:wiki 在 [apps] 里没有 ios 平台的条目：请在 gherkai.toml 的 [apps.wiki.ios] "
+        "下给出安装包与包名或 bundle id。\n"))
 
 
-def test_acquire_timeout_from_config_moves_device_default_and_floor(tmp_path, monkeypatch, capsys):
+def test_acquire_timeout_from_config_moves_device_default_and_floor(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, "[devices]\nacquire-timeout-s = 900\n")
     monkeypatch.setattr(compose, "query_capabilities", _android_caps)
     monkeypatch.setattr(compose, "match_deterministic", _no_match)
     feat = _feature(tmp_path, DEVICE_FEATURE)
-    assert _plan_json([str(feat)], capsys)["jobs"][0]["timeout_s"] == 1800.0   # 900 + 900
-    assert m.main(["plan", str(feat), "--default-job-timeout", "1000"]) == 2
-    assert "下限 1080 秒" in capsys.readouterr().err                           # 900 + 180
+    got = cli_exit(["plan", str(feat), "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": None}, timeout_s=1800.0,   # 900 + 900
+                                         target={"device": "android", "ui_kind": "web"}),
+        _ANDROID_DEVICE_UNSPECIFIED + _NOVAACT_ANNOTATION_DEGRADED)
+    assert cli_exit(["plan", str(feat), "--default-job-timeout", "1000"]) == Exit(2, "", (   # 下限 1080 秒：900 + 180
+        f"用例预检未通过，拒绝运行：scope '{feat}:3' 的 job 墙钟预算 1000 秒（来自 --default-job-timeout 1000）低于设备目标的下限 1080 秒："
+        "获取设备就可能用掉大部分预算，还没开始执行就会被判超时。请把 --default-job-timeout 调到至少 1080 秒或不给它（设备 scope 走缺省 "
+        "1800 秒）；只想改这个 scope 就在它的场景上标 @timeout:1080 或更大。\n"))
 
 
 # ---- 设备选择与设备请求（ADR 0053 决策 4、ADR 0048 决策 3、ADR 0051 决策 2）----
@@ -655,22 +806,43 @@ def test_device_flags_are_on_run_and_submit_and_only_device_arns_on_plan():
     assert not ({"--device-farm-project-arn", "--app-bucket"} & plan_flags)   # 对 plan 的输出没有作用、不收
 
 
-def test_device_selection_precedence_flag_env_config(tmp_path, monkeypatch, capsys):
+def test_device_selection_precedence_flag_env_config(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     _toml(tmp_path, "[devices.android]\nos-version = '14'\n")
     feat = _feature(tmp_path, DEVICE_FEATURE)
     cfg_path = (tmp_path / "gherkai.toml").resolve()
-    assert _plan_json([str(feat)], capsys)["devices"] == {"android": {"os_version": "14", "source": f"配置文件 {cfg_path} 的 [devices.android] os-version"}}
+    android_web = {"device": "android", "ui_kind": "web"}
+
+    def plan_json(*argv: str):
+        got = cli_exit(["plan", *argv, "--json"])
+        return got.code, json_doc(got.out), got.err
+
+    from_config = {"os_version": "14", "source": f"配置文件 {cfg_path} 的 [devices.android] os-version"}
+    assert plan_json(str(feat)) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": from_config}, timeout_s=1500.0, target=android_web),
+        _NOVAACT_ANNOTATION_DEGRADED)
     monkeypatch.setenv("GHERKAI_ANDROID_DEVICE_ARN", DEV_ARN)
-    assert _plan_json([str(feat)], capsys)["devices"]["android"] == {"arn": DEV_ARN, "source": "环境变量 GHERKAI_ANDROID_DEVICE_ARN"}
+    assert plan_json(str(feat)) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": {"arn": DEV_ARN, "source": "环境变量 GHERKAI_ANDROID_DEVICE_ARN"}},
+                                         timeout_s=1500.0, target=android_web),
+        _NOVAACT_ANNOTATION_DEGRADED)
     flag_arn = "arn:aws:devicefarm:us-west-2::device:D2"
-    assert _plan_json([str(feat), "--android-device-arn", flag_arn], capsys)["devices"]["android"] == {"arn": flag_arn, "source": "--android-device-arn"}
-    assert m.main(["plan", str(feat), "--android-device-arn", flag_arn]) == 0
-    assert f"设备 android：{flag_arn}（来自 --android-device-arn）" in capsys.readouterr().out
+    assert plan_json(str(feat), "--android-device-arn", flag_arn) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": {"arn": flag_arn, "source": "--android-device-arn"}},
+                                         timeout_s=1500.0, target=android_web),
+        _NOVAACT_ANNOTATION_DEGRADED)
+    got = cli_exit(["plan", str(feat), "--android-device-arn", flag_arn])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, _single_device_scope_plan_tree(feat, device_line=f"设备 android：{flag_arn}（来自 --android-device-arn）", target="android/web"),
+        _NOVAACT_ANNOTATION_DEGRADED)
     monkeypatch.delenv("GHERKAI_ANDROID_DEVICE_ARN", raising=False)
-    assert m.main(["plan", str(feat)]) == 0
-    assert "按系统版本 14 挑选" in capsys.readouterr().out
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, _single_device_scope_plan_tree(feat, device_line=(
+            f"设备 android：按系统版本 14 挑选（来自 配置文件 {cfg_path} 的 [devices.android] os-version；命中 14 与 14.x，"
+            "设备池新增版本时实际分到的版本可能改变，写全版本号可以固定）"), target="android/web"),
+        _NOVAACT_ANNOTATION_DEGRADED)
 
 
 def test_os_version_selection_label_always_carries_match_range_and_pinning_hint():
@@ -682,45 +854,69 @@ def test_os_version_selection_label_always_carries_match_range_and_pinning_hint(
     assert hint not in devsel.selection_label(devsel.DeviceSelection("ios", "配置文件", arn=DEV_ARN), "ios")
 
 
-def test_unspecified_device_plan_warns_but_run_and_submit_exit_2_before_any_cloud_call(tmp_path, monkeypatch, capsys):
+def test_unspecified_device_plan_warns_but_run_and_submit_exit_2_before_any_cloud_call(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     feat = _feature(tmp_path, DEVICE_FEATURE)
-    assert m.main(["plan", str(feat), "--json"]) == 0
-    cap = capsys.readouterr()
-    assert json.loads(cap.out)["devices"] == {"android": None} and "没有指定用哪台设备" in cap.err
-    assert m.main(["plan", str(feat)]) == 0
-    assert "设备 android：未指定" in capsys.readouterr().out
+    got = cli_exit(["plan", str(feat), "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": None}, timeout_s=1500.0, target={"device": "android", "ui_kind": "web"}),
+        _ANDROID_DEVICE_UNSPECIFIED + _NOVAACT_ANNOTATION_DEGRADED)
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, _single_device_scope_plan_tree(feat, device_line=_ANDROID_DEVICE_UNSPECIFIED_LINE, target="android/web"),
+        _ANDROID_DEVICE_UNSPECIFIED + _NOVAACT_ANNOTATION_DEGRADED)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(feat), "--no-report"]) == 2
-    err = capsys.readouterr().err
-    assert "没有指定用哪台设备" in err and "[devices.android]" in err and "--android-device-arn" in err
+    assert cli_exit(["run", str(feat), "--no-report"]) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        f"  - scope='{feat}:3' engine=novaact target=android/web scenarios=1\n"
+        + _ANDROID_DEVICE_UNSPECIFIED))
 
     def forbidden(*a, **k):
         raise AssertionError("未指定设备应在提交前被拒，不该走到云端解析")
 
     monkeypatch.setattr(compose, "resolve_cloud_target", forbidden)
-    assert m.main(["submit", str(feat), "--backend", "cloud"]) == 2
-    assert "没有指定用哪台设备" in capsys.readouterr().err
+    assert cli_exit(["submit", str(feat), "--backend", "cloud"]) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n" + _ANDROID_DEVICE_UNSPECIFIED))
 
 
-def test_arn_type_segment_is_checked_and_names_the_pasted_kind(tmp_path, monkeypatch, capsys):
+def test_arn_type_segment_is_checked_and_names_the_pasted_kind(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     feat = _feature(tmp_path, DEVICE_FEATURE)
-    assert m.main(["plan", str(feat), "--android-device-arn", PROJECT_ARN]) == 2
-    err = capsys.readouterr().err
-    assert "项目 ARN、不是设备 ARN" in err and "--android-device-arn" in err
+    assert cli_exit(["plan", str(feat), "--android-device-arn", PROJECT_ARN]) == Exit(2, "", (
+        "选项 --android-device-arn 给的设备 ARN 形态不对：这看起来是项目 ARN、不是设备 ARN；设备 ARN 形如 "
+        "arn:aws:devicefarm:<区域>::device:<设备 id>，现在是 'arn:aws:devicefarm:us-west-2:111111111111:project:p-1'\n"))
     _toml(tmp_path, f"[devices.android]\narn = '{DEV_ARN}'\n[devices]\nproject-arn = '{DEV_ARN}'\n")
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(feat), "--no-report"]) == 2
-    err = capsys.readouterr().err
-    assert "项目 ARN 形态不对" in err and "设备 ARN、不是项目 ARN" in err
-    assert m.main(["plan", str(feat), "--android-device-arn", "not-an-arn"]) == 2
-    assert "设备 ARN 形态不对" in capsys.readouterr().err
+    assert cli_exit(["run", str(feat), "--no-report"]) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        f"  - scope='{feat}:3' engine=novaact target=android/web scenarios=1\n"
+        f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [devices] project-arn 给的 Device Farm 项目 ARN 形态不对：这看起来是设备 ARN、"
+        "不是项目 ARN；项目 ARN 形如 arn:aws:devicefarm:<区域>:<12 位账号>:project:<项目 id>，现在是 'arn:aws:devicefarm:us-west-2::device:D1'\n"))
+    assert cli_exit(["plan", str(feat), "--android-device-arn", "not-an-arn"]) == Exit(2, "", (
+        "选项 --android-device-arn 给的设备 ARN 形态不对：设备 ARN 形如 arn:aws:devicefarm:<区域>::device:<设备 id>，现在是 'not-an-arn'\n"))
 
 
-def test_local_run_fills_device_request_and_only_warns_on_account_mismatch(tmp_path, monkeypatch, capsys):
+def _project_config_run_clock_tokens_and_release_fixed(monkeypatch) -> None:
+    """消掉建 run 时不受控的部分：墙钟的唯一读取点 `compose.now` 恒为 2030-01-01T00:00:00Z；从调用的这一刻起，随机串按取用的先后依次是
+    1、2、3……的十六进制（按要的长度补零，同一个 run 里的各个 job 分到不同的判定明细标识）；本机 gherkai 的发行版本为 1.5.0。
+    用例里写成字面量的 run 标识 20300101T000000Z-000001 依赖一个前提：调用之后第一次取的随机串是 `compose.new_run_id` 取的那一次
+    （run 标识的随机尾）。建 run 的路径在它之前另取随机串时，run 标识随之后移，这些用例的标准输出、标准错误与报告路径一起不符。
+    一条用例里建几个 run 时，每次建之前调用一次，各个 run 放在不同的报告目录。"""
+    import itertools
+    import secrets
+    from datetime import datetime, timezone
+
+    from _exits import installed_as
+
+    drawn = itertools.count(1)
+    monkeypatch.setattr(compose, "now", lambda: datetime(2030, 1, 1, tzinfo=timezone.utc))
+    monkeypatch.setattr(secrets, "token_hex", lambda nbytes=32: f"{next(drawn):0{2 * nbytes}x}")
+    installed_as(monkeypatch, "1.5.0")
+
+
+def test_local_run_fills_device_request_and_only_warns_on_account_mismatch(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     _toml(tmp_path, (f"[devices]\nproject-arn = '{PROJECT_ARN}'\nacquire-timeout-s = 900\nbilling-method = 'METERED'\n"
@@ -731,41 +927,78 @@ def test_local_run_fills_device_request_and_only_warns_on_account_mismatch(tmp_p
     resolved = []
     real_resolve = devsel.resolve_local_project_arn
     monkeypatch.setattr(devsel, "resolve_local_project_arn", lambda **kw: (resolved.append(1), real_resolve(**kw))[1])
+    scope = f"{feat}:3"
+    run_id = "20300101T000000Z-000001"
+
+    def shown(reports: Path, note: str) -> tuple:
+        """这个 scope 在这台设备上的一次本机 run 的整份出口（标准输出按树读）：标准错误在计划之后、开场提示之前是 note（账号比对的
+        那一句，没有时为空）。"""
+        run_dir = reports / run_id
+        return (0, ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, "设备占用时长合计: 0.0s"),
+                              (1, f"job '{scope}': passed")])], (
+            "plan: 1 job(s)  (default_engine=novaact)\n"
+            f"  - scope='{scope}' engine=novaact target=android/web scenarios=1\n"
+            f"{note}"
+            f"run_id={run_id}  开始运行：启动 worker 建立Device Farm 远程访问会话（将产生 AWS 费用）  max_concurrency=4 "
+            "default_job_timeout=按目标缺省 ...\n"
+            f"[core {scope}:event] scope_started\n"
+            "\n"
+            f"报告: {(run_dir / 'index.html').as_uri()}\n"
+            f"运行元信息: {(run_dir / 'run_meta.json').as_uri()}、{(run_dir / 'run_state.json').as_uri()}\n"
+            f"判定明细: {(run_dir / 'jobs').as_uri()}\n"))
+
     reports = tmp_path / "r"
-    assert m.main(["run", str(feat), "--report-dir", str(reports)]) == 0
-    assert "不一致" not in capsys.readouterr().err
-    assert len(resolved) == 1   # 项目 ARN 连来源只解析一次、随 Prepared 走（不在账号比对时再解析一遍）
-    meta = json.loads(next(reports.glob("*/run_meta.json")).read_text(encoding="utf-8"))
-    assert meta["jobs"][0]["device_request"] == {"provider": "aws-device-farm", "billing_method": "UNMETERED", "project_arn": PROJECT_ARN,
-                                                 "acquire_timeout_s": 900.0, "device_arn": DEV_ARN}   # 平台子表的计费覆盖顶层；获取预算来自配置
-    assert meta["jobs"][0]["timeout_s"] == 1800.0   # 设备缺省墙钟是获取预算 900 秒加 900 秒
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["run", str(feat), "--report-dir", str(reports)])
+    assert (got.code, parse_output(got.out), got.err) == shown(reports, "")
+    assert resolved == [1]   # 项目 ARN 连来源只解析一次、随 Prepared 走（不在账号比对时再解析一遍）
+    # 平台子表的计费覆盖顶层；获取预算来自配置；设备缺省墙钟是获取预算 900 秒加 900 秒，期限是创建时刻加一次性余量 900 秒、这个墙钟预算与
+    # 本机每个 job 的尾段 2 × 停止宽限 + 10 秒（停止宽限 150 秒）
+    assert json_doc((reports / run_id / "run_meta.json").read_bytes().decode("utf-8"), end="") == {
+        "schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+        "created_at": "2030-01-01T00:00:00+00:00", "deadline_at": "2030-01-01T00:50:10+00:00",
+        "jobs": [{"scope_id": scope, "scope_name": "a", "engine": "novaact",
+                  "scenarios": [{"id": scope, "name": "a", "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                  "assertion_votes": 1, "timeout_s": 1800.0, "target": {"device": "android", "ui_kind": "web"},
+                  "device_request": {"provider": "aws-device-farm", "billing_method": "UNMETERED", "project_arn": PROJECT_ARN,
+                                     "acquire_timeout_s": 900.0, "device_arn": DEV_ARN}}],
+        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
+        "session_warmup_url": None}
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: {"account": "222222222222", "arn": "x", "region": "us-east-1"})
-    assert m.main(["run", str(feat), "--report-dir", str(tmp_path / "r2")]) == 0
-    err = capsys.readouterr().err
-    assert "111111111111" in err and "222222222222" in err and "不一致" in err   # 警告点名两个账号、不拦
-    assert "gherkai.toml" in err and "[devices] project-arn" in err and len(resolved) == 2   # 来源说明来自 Prepared 里那一次解析
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["run", str(feat), "--report-dir", str(tmp_path / "r2")])
+    # 警告点名两个账号、不拦；来源说明来自 Prepared 里那一次解析
+    assert (got.code, parse_output(got.out), got.err) == shown(tmp_path / "r2", (
+        f"注意：Device Farm 项目 {PROJECT_ARN}（来自 配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [devices] project-arn）属于账号 "
+        "111111111111，当前凭证属于账号 222222222222，两者不一致——请确认用的是对的项目或凭证；继续执行\n"))
+    assert resolved == [1, 1]
 
     def boom(**kw):
         from botocore.exceptions import NoCredentialsError
         raise NoCredentialsError()
 
     monkeypatch.setattr(compose, "probe_aws_identity", boom)
-    assert m.main(["run", str(feat), "--report-dir", str(tmp_path / "r3")]) == 0
-    assert "未能核对" in capsys.readouterr().err
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["run", str(feat), "--report-dir", str(tmp_path / "r3")])
+    assert (got.code, parse_output(got.out), got.err) == shown(
+        tmp_path / "r3", "未能核对 Device Farm 项目所属的账号（Unable to locate credentials），继续执行\n")
 
 
-def test_local_device_run_without_project_arn_exits_2(tmp_path, monkeypatch, capsys):
+def test_local_device_run_without_project_arn_exits_2(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     _toml(tmp_path, f"[devices.android]\narn = '{DEV_ARN}'\n")
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(_feature(tmp_path, DEVICE_FEATURE)), "--no-report"]) == 2
-    err = capsys.readouterr().err
-    assert "Device Farm 项目" in err and "project-arn" in err and "--device-farm-project-arn" in err
+    feat = _feature(tmp_path, DEVICE_FEATURE)
+    assert cli_exit(["run", str(feat), "--no-report"]) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        f"  - scope='{feat}:3' engine=novaact target=android/web scenarios=1\n"
+        "本机运行设备 scope 需要一个 Device Farm 项目，但没有指定：请在 gherkai.toml 的 [devices] 里给出 project-arn，或用 "
+        "--device-farm-project-arn / 环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 指定。\n"))
 
 
-def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_when_absent(tmp_path, monkeypatch, capsys):
-    from test_backend_cloud import _definition, _patch_cloud_handles
+def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_when_absent(tmp_path, monkeypatch):
+    from test_backend_cloud import _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
@@ -777,13 +1010,45 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
     monkeypatch.setattr(compose, "read_device_farm_project",
                         lambda **kw: (order.append(("ssm", kw["prefix"])), "arn:aws:devicefarm:us-west-2:333333333333:project:cloud")[1])
     feat = _feature(tmp_path, DEVICE_FEATURE)
-    assert m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 0
-    err = capsys.readouterr().err
-    assert "project-arn 不生效" in err   # 配置文件里的项目 ARN 在云端不生效，只提示
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    run_id = "20300101T000000Z-000001"
+    # 配置文件里的项目 ARN 在云端不生效，只提示
+    assert cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == Exit(0, f"{run_id}\n", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "注：云端后端使用部署时建立的 Device Farm 项目，--device-farm-project-arn、环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件里的 "
+        "project-arn 不生效\n"
+        f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status {run_id} --backend cloud --prefix p- "
+        "--region us-east-1 --report-dir reports\n"))
     assert order == ["preflight", ("ssm", "p-")]   # SSM 读在资源 preflight 之后
-    d = _definition(made["ddb_tables"][0], fake_s3)
-    assert d["jobs"][0]["device_request"]["project_arn"].endswith(":project:cloud") and d["jobs"][0]["device_request"]["device_arn"] == DEV_ARN
-    tables_before = len(made["ddb_tables"])
+    [table] = made["ddb_tables"]
+    [meta, state] = table.puts
+    [put] = fake_s3.puts
+    scope = f"{feat}:3"
+    task_def = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
+    jobs_key = f"definitions/{run_id}/00000000000000000000000000000002.json"
+    # 提交记录的头（META）、运行态（STATE）与定义前缀下的 jobs 对象整份比；头里的 meta_json 与 jobs 对象的正文是 JSON 文本，读成值
+    # 再比（不比键的先后与空白），正文按 UTF-8 严格解码。设备请求里的项目是 SSM 里读到的那一个，设备是配置文件给的；期限是创建时刻
+    # 加一次性余量 900 秒、这个 job 的墙钟预算（获取预算 600 秒加 900 秒）与云端每个 job 的尾段 210 秒
+    assert typed(([{**meta, "meta_json": json_doc(meta["meta_json"], end="")}, state],
+                  [{**put, "Body": json_doc(put["Body"].decode("utf-8"), end="")}])) == typed((
+        [{"item_type": "META", "run_id": run_id, "schema_version": 2, "cli_version": "1.5.0",
+          "deadline_at": "2030-01-01T00:43:30+00:00", "jobs_ref": f"s3://p-artifacts/{jobs_key}",
+          "meta_json": {"schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+                        "created_at": "2030-01-01T00:00:00+00:00", "deadline_at": "2030-01-01T00:43:30+00:00",
+                        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": "base",
+                        "worker_task_defs": {"novaact": task_def}, "session_warmup_url": None}},
+         {"item_type": "STATE", "run_id": run_id, "status": "pending", "status_group": "live", "detached": True,
+          "started_at": "2030-01-01T00:00:00+00:00", "claim_count": 0, "write_seq": 0, "jobs": {scope: {"status": "pending"}},
+          "worker_task_def_arns": [task_def]}],
+        [{"Bucket": "p-artifacts", "Key": jobs_key, "ContentType": "application/json", "IfNoneMatch": "*",
+          "Body": [{"scope_id": scope, "scope_name": "a", "engine": "novaact",
+                    "scenarios": [{"id": scope, "name": "a", "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                    "assertion_votes": 1, "timeout_s": 1500.0, "target": {"device": "android", "ui_kind": "web"},
+                    "device_request": {"provider": "aws-device-farm", "billing_method": "METERED",
+                                       "project_arn": "arn:aws:devicefarm:us-west-2:333333333333:project:cloud",
+                                       "acquire_timeout_s": 600.0, "device_arn": DEV_ARN}}]}]))
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: None)
     # 请部署方执行的部署命令带部署 provider 名与这次提交解析出的前缀、region 与 profile（ADR 0041 决策六「照抄的部署命令」一条）
     assert cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-",
@@ -795,27 +1060,26 @@ def test_cloud_submit_reads_project_arn_from_ssm_after_preflight_and_rejects_whe
         "project-arn 不生效\n"
         "部署未启用设备支持：这个后端部署时没有建立 Device Farm 项目（部署方没有 Device Farm 权限时如此）。请部署方用有 Device Farm 权限的"
         "凭证重新执行 gherkai deploy --provider aws --prefix p- --region us-east-1 --profile submitter …，再提交设备 scope。\n"))
-    assert len(made["ddb_tables"]) == tables_before   # 没落库
+    # 没落库，也没往桶里写：表、表里的记录与桶里的对象都还是第一次提交留下的那几项
+    assert (made["ddb_tables"], table.puts, fake_s3.puts) == ([table], [meta, state], [put])
 
 
 @pytest.mark.parametrize("value", [PROJECT_ARN + "\n", f" {PROJECT_ARN} ", "   "])
-def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_path, monkeypatch, capsys, value):
+def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_path, monkeypatch, value):
     """部署写下的项目参数读到的原值整串核（`compose.check_device_farm_project`，与 doctor、部署命令同一个校验）：带首尾空白或只含
     空白的值以退出码 2 结束，说明的第一句与部署命令拒绝它时相同、点名参数路径，并请部署方重新运行 gherkai deploy；不写进设备请求、
     不落库、不往桶里写：scope 带着安装包，安装包也没有上传（核对在上传安装包之前）。读经生产代码，只把 SSM 换成按路径给值的替身。"""
     from botocore.exceptions import ClientError
-    from gherkai_runtime import names as _names
     from test_backend_cloud import _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
     _app_project(tmp_path, app_bucket=None)
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     s3 = _UploadS3()   # 安装包上传与定义对象的写入都经它
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: s3)
-    path = _names.ssm_path("p-", _names.DEVICE_FARM_PROJECT_KEY)
+    path = "/p-backend/device-farm-project"
     reads: list[str] = []
 
     class _Ssm:
@@ -827,11 +1091,9 @@ def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_pa
 
     monkeypatch.setattr(compose, "_make_ssm_client", lambda *, region, profile: _Ssm())
     feat = _feature(tmp_path, "@device:android @app:wiki\nFeature: F\n  Scenario: a\n    When \"做事\"\n")
-    rc = m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"])
-    cap = capsys.readouterr()
     # 第一句与部署命令拒绝它时相同（同一处校验给出）；请部署方执行的部署命令带部署 provider 名与这次提交解析出的前缀与 region（ADR 0041
     # 决策六「照抄的部署命令」一条）
-    assert (rc, cap.out, cap.err) == (2, "", (
+    assert cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == Exit(2, "", (
         "plan: 1 job(s)  (default_engine=novaact)\n"
         "novaact: variant base · digest sha256:abababababab · revision "
         "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
@@ -841,11 +1103,10 @@ def test_cloud_submit_rejects_a_project_parameter_that_is_not_a_valid_arn(tmp_pa
         f"arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 {value!r}\n"
         "这个参数由 gherkai deploy 写入，通常是被手工改过。请部署方重新运行 gherkai deploy --provider aws --prefix p- --region us-east-1 …，"
         "照它给出的办法把参数改回，再提交设备 scope。\n"))
-    assert reads == [path]
-    assert made["ddb_tables"] == [] and s3.puts == [] and s3.uploads == []   # 没落库，也没往桶里写、没上传安装包
+    assert (reads, made["ddb_tables"], s3.puts, s3.uploads) == ([path], [], [], [])   # 没落库，也没往桶里写、没上传安装包
 
 
-def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeypatch):
     """本机给的项目 ARN 在云端只提示、不拦截（ADR 0053 决策 3）：形态不对也不在云端核对、不以退出码 2 结束。"""
     from test_backend_cloud import _patch_cloud_handles
 
@@ -856,11 +1117,19 @@ def test_cloud_submit_only_notes_a_malformed_local_project_arn(tmp_path, monkeyp
     _patch_cloud_handles(monkeypatch, [])
     monkeypatch.setattr(compose, "preflight_cloud_resources", lambda **kw: None)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "arn:aws:devicefarm:us-west-2:333333333333:project:cloud")
-    assert m.main(["submit", str(_feature(tmp_path, DEVICE_FEATURE)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 0
-    assert "project-arn 不生效" in capsys.readouterr().err
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["submit", str(_feature(tmp_path, DEVICE_FEATURE)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"])
+    assert got == Exit(0, "20300101T000000Z-000001\n", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "注：云端后端使用部署时建立的 Device Farm 项目，--device-farm-project-arn、环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件里的 "
+        "project-arn 不生效\n"
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status 20300101T000000Z-000001 --backend cloud --prefix p- "
+        "--region us-east-1 --report-dir reports\n"))
 
 
-def test_cloud_submit_with_a_device_target_compares_only_the_data_versions(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_with_a_device_target_compares_only_the_data_versions(tmp_path, monkeypatch):
     """带设备目标的云端 submit，开头的版本比对同样只看数据版本（ADR 0037 决策 7 总则 2，桌面目标与带隧道的两种见
     test_backend_cloud 与 test_tunnel_cli）：开头只读一次数据版本参数、不读版本戳，三个值与本方相同即通过这一步，后端没有记下
     发行版本也不影响它；所选变体的记录声明了这个目标，之后照常提交。"""
@@ -875,8 +1144,15 @@ def test_cloud_submit_with_a_device_target_compares_only_the_data_versions(tmp_p
     reads: list = []
     stub_backend_data_versions(monkeypatch, release=dv.BackendRelease(dv.ReleaseRecord.NOT_RECORDED), reads=reads)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "arn:aws:devicefarm:us-west-2:333333333333:project:cloud")
-    assert m.main(["submit", str(_feature(tmp_path, DEVICE_FEATURE)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 0
-    assert [r[0] for r in reads] == ["data-versions"]
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["submit", str(_feature(tmp_path, DEVICE_FEATURE)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"])
+    assert got == Exit(0, "20300101T000000Z-000001\n", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status 20300101T000000Z-000001 --backend cloud --prefix p- "
+        "--region us-east-1 --report-dir reports\n"))
+    assert reads == [("data-versions", "p-", "us-east-1", None)]
 
 
 # ---- 应用安装包：定位、上传与填位置（ADR 0051 决策 9、ADR 0048 决策 3）----
@@ -916,45 +1192,73 @@ def _app_project(tmp_path: Path, *, app_bucket: str | None = "my-apps") -> Path:
     return tmp_path / "build" / "app.apk"
 
 
-def test_local_run_uploads_each_installer_once_and_fills_app_location(tmp_path, monkeypatch, capsys):
+def test_local_run_uploads_each_installer_once_and_fills_app_location(tmp_path, monkeypatch):
     import hashlib
 
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
     apk = _app_project(tmp_path)
     s3 = _UploadS3()
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: s3)
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: {"account": "111111111111", "arn": "x", "region": "us-east-1"})
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
     reports = tmp_path / "r"
-    assert m.main(["run", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--report-dir", str(reports)]) == 0
+    feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["run", str(feat), "--report-dir", str(reports)])
     sha = hashlib.sha256(b"apk-bytes").hexdigest()
-    assert s3.uploads == [(str(apk), "my-apps", f"apps/{sha}/app.apk", None)]   # 两个 scope 同一文件：只传一次、本机桶不打标签
-    meta = json.loads(next(reports.glob("*/run_meta.json")).read_text(encoding="utf-8"))
-    for job in meta["jobs"]:
-        assert job["target"]["app"] == {"alias": "wiki", "app_id": "org.wikipedia", "bucket": "my-apps", "key": f"apps/{sha}/app.apk", "sha256": sha}
-    err = capsys.readouterr().err
-    assert "已上传到 s3://my-apps/" in err
+    run_id = "20300101T000000Z-000001"
+    run_dir = reports / run_id
     # 开场提示按目标说明会建立哪种会话：只有设备 scope 时说远程访问会话、不提云端浏览器
-    assert "开始运行：启动 worker 建立Device Farm 远程访问会话（将产生 AWS 费用）" in err
-    assert "AgentCore 云端浏览器会话" not in err
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, "设备占用时长合计: 0.0s"), (1, "job 'a': passed"),
+                      (1, "job 'b': passed")])], (
+            "plan: 2 job(s)  (default_engine=novaact)\n"
+            "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+            "  - scope='b' engine=novaact target=android/app:wiki scenarios=1\n"
+            f"安装包 app.apk：已上传到 s3://my-apps/apps/{sha}/app.apk\n"
+            f"run_id={run_id}  开始运行：启动 worker 建立Device Farm 远程访问会话（将产生 AWS 费用）  max_concurrency=4 "
+            "default_job_timeout=按目标缺省 ...\n"
+            "[core a:event] scope_started\n"
+            "[core b:event] scope_started\n"
+            "\n"
+            f"报告: {(run_dir / 'index.html').as_uri()}\n"
+            f"运行元信息: {(run_dir / 'run_meta.json').as_uri()}、{(run_dir / 'run_state.json').as_uri()}\n"
+            f"判定明细: {(run_dir / 'jobs').as_uri()}\n"))
+    # 两个 scope 同一文件：只传一次、本机桶不打标签；本机后端不往桶里写别的对象
+    assert (s3.uploads, s3.puts) == ([(str(apk), "my-apps", f"apps/{sha}/app.apk", None)], [])
+
+    def job(scope: str, line: int) -> dict:
+        return {"scope_id": scope, "scope_name": scope, "engine": "novaact",
+                "scenarios": [{"id": f"{feat}:{line}", "name": scope, "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                "assertion_votes": 1, "timeout_s": 1500.0,
+                "target": {"device": "android", "ui_kind": "app",
+                           "app": {"alias": "wiki", "app_id": "org.wikipedia", "bucket": "my-apps", "key": f"apps/{sha}/app.apk",
+                                   "sha256": sha}},
+                "device_request": {"provider": "aws-device-farm", "billing_method": "METERED", "project_arn": PROJECT_ARN,
+                                   "acquire_timeout_s": 600.0, "device_arn": DEV_ARN}}
+
+    # 期限是创建时刻加一次性余量 900 秒、两个 job 各自的墙钟预算 1500 秒与各自的本机尾段 310 秒
+    assert json_doc((run_dir / "run_meta.json").read_bytes().decode("utf-8"), end="") == {
+        "schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+        "created_at": "2030-01-01T00:00:00+00:00", "deadline_at": "2030-01-01T01:15:20+00:00", "jobs": [job("a", 3), job("b", 6)],
+        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
+        "session_warmup_url": None}
 
 
 @pytest.mark.parametrize("regions", [("eu-west-1", "eu-west-1"), (None, "eu-west-1")],
                          ids=["both-files-see-region", "first-file-region-unknown"])
-def test_local_run_notes_once_when_app_bucket_is_in_another_region(tmp_path, monkeypatch, capsys, regions):
+def test_local_run_notes_once_when_app_bucket_is_in_another_region(tmp_path, monkeypatch, regions):
     import hashlib
 
     from gherkai_runtime import app_upload
 
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
     _app_project(tmp_path)
     # 第二个别名指向另一个文件：两个文件都走上传分支、落在同一个桶，提示只能出现一次
     (tmp_path / "build" / "app2.apk").write_bytes(b"apk2-bytes")
-    _toml(tmp_path, (tmp_path / "gherkai.toml").read_text(encoding="utf-8")
+    _toml(tmp_path, (tmp_path / "gherkai.toml").read_bytes().decode("utf-8")
           + "\n[apps.wiki2]\nandroid = { file = 'build/app2.apk', package = 'org.wikipedia' }\n")
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: _UploadS3())
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: {"account": "111111111111", "arn": "x", "region": "us-east-1"})
@@ -969,38 +1273,61 @@ def test_local_run_notes_once_when_app_bucket_is_in_another_region(tmp_path, mon
 
     monkeypatch.setattr(app_upload, "ensure_app_object", ensure)
     feature = APP_FEATURE_TWO_SCOPES.replace("@scope:b @device:android @app:wiki", "@scope:b @device:android @app:wiki2")
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
     # 区域显式给出：提示比较的是解析出的区域配置，不让宿主的 AWS_REGION 决定用例结果
-    assert m.main(["run", str(_feature(tmp_path, feature)), "--region", "us-east-1", "--report-dir", str(tmp_path / "r")]) == 0
+    got = cli_exit(["run", str(_feature(tmp_path, feature)), "--region", "us-east-1", "--report-dir", str(tmp_path / "r")])
     assert calls == ["app.apk", "app2.apk"]
-    err = capsys.readouterr().err
-    assert "注意：应用桶 my-apps 在 eu-west-1，当前区域配置为 us-east-1" in err
-    # 两个文件同一个桶：只提示一次；第一个文件没查到桶所在区域时，由第二个文件提示
-    assert err.count("注意：应用桶") == 1
+    first = f"安装包 app.apk：复用 s3://my-apps/apps/{hashlib.sha256(b'apk-bytes').hexdigest()}/app.apk\n"
+    second = f"安装包 app2.apk：复用 s3://my-apps/apps/{hashlib.sha256(b'apk2-bytes').hexdigest()}/app2.apk\n"
+    note = "注意：应用桶 my-apps 在 eu-west-1，当前区域配置为 us-east-1；安装包按桶所在区域处理，不需要改配置\n"
+    run_dir = tmp_path / "r" / "20300101T000000Z-000001"
+    # 两个文件同一个桶：只提示一次，紧跟在第一个查到桶所在区域的文件之后；第一个文件没查到桶所在区域时，由第二个文件提示
+    installers = first + note + second if regions[0] is not None else first + second + note
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, "设备占用时长合计: 0.0s"), (1, "job 'a': passed"),
+                      (1, "job 'b': passed")])], (
+            "plan: 2 job(s)  (default_engine=novaact)\n"
+            "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+            "  - scope='b' engine=novaact target=android/app:wiki2 scenarios=1\n"
+            f"{installers}"
+            "run_id=20300101T000000Z-000001  开始运行：启动 worker 建立Device Farm 远程访问会话（将产生 AWS 费用）  max_concurrency=4 "
+            "default_job_timeout=按目标缺省 ...\n"
+            "[core a:event] scope_started\n"
+            "[core b:event] scope_started\n"
+            "\n"
+            f"报告: {(run_dir / 'index.html').as_uri()}\n"
+            f"运行元信息: {(run_dir / 'run_meta.json').as_uri()}、{(run_dir / 'run_state.json').as_uri()}\n"
+            f"判定明细: {(run_dir / 'jobs').as_uri()}\n"))
 
 
-def test_missing_installer_exits_2_in_plan_and_run(tmp_path, monkeypatch, capsys):
+def test_missing_installer_exits_2_in_plan_and_run(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     _app_project(tmp_path)
     (tmp_path / "build" / "app.apk").unlink()
     feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
-    assert m.main(["plan", str(feat)]) == 2
-    assert "安装包不存在" in capsys.readouterr().err
+    missing = f"安装包不存在：{(tmp_path / 'build' / 'app.apk').resolve()}（配置文件 [apps.wiki.android] 的 file）\n"
+    assert cli_exit(["plan", str(feat)]) == Exit(2, "", missing)
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(feat), "--no-report"]) == 2
-    assert "[apps.wiki.android]" in capsys.readouterr().err
+    assert cli_exit(["run", str(feat), "--no-report"]) == Exit(2, "", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+        "  - scope='b' engine=novaact target=android/app:wiki scenarios=1\n"
+        f"{missing}"))
 
 
-def test_local_app_run_without_bucket_exits_2(tmp_path, monkeypatch, capsys):
+def test_local_app_run_without_bucket_exits_2(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
     _app_project(tmp_path, app_bucket=None)
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: {"account": "111111111111", "arn": "x", "region": "us-east-1"})
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--no-report"]) == 2
-    err = capsys.readouterr().err
-    assert "app-bucket" in err and "--app-bucket" in err and "GHERKAI_APP_BUCKET" in err
+    assert cli_exit(["run", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--no-report"]) == Exit(2, "", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+        "  - scope='b' engine=novaact target=android/app:wiki scenarios=1\n"
+        "本机运行应用 scope 需要一个放安装包的 S3 桶，但没有指定：请在 gherkai.toml 的 [devices] 里给出 app-bucket，或用 --app-bucket / "
+        "环境变量 GHERKAI_APP_BUCKET 指定。\n"))
 
 
 def test_local_app_bucket_and_project_arn_sources_follow_flag_env_config_order():
@@ -1019,27 +1346,68 @@ def test_local_app_bucket_and_project_arn_sources_follow_flag_env_config_order()
     assert not devsel.local_project_arn_given(flag_arn="", env={devsel.PROJECT_ARN_ENV: ""}, config=empty)
 
 
-def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monkeypatch):
     import hashlib
 
-    from test_backend_cloud import _definition, _patch_cloud_handles
+    from test_backend_cloud import _patch_cloud_handles
 
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
-    _app_project(tmp_path)   # 配置里的 app-bucket 在云端不生效
+    apk = _app_project(tmp_path)   # 配置里的 app-bucket 在云端不生效
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     s3 = _UploadS3()
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: s3)
     monkeypatch.setattr(compose, "read_device_farm_project", lambda **kw: "arn:aws:devicefarm:us-west-2:333333333333:project:cloud")
-    assert m.main(["submit", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"]) == 0
-    err = capsys.readouterr().err
-    assert "app-bucket 不生效" in err
+    feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "p-"])
     sha = hashlib.sha256(b"apk-bytes").hexdigest()
-    assert len(s3.uploads) == 1 and s3.uploads[0][1:] == ("p-artifacts", f"apps/{sha}/app.apk", {"Tagging": "gherkai=app"})
-    d = _definition(made["ddb_tables"][0], s3)
-    assert d["jobs"][0]["target"]["app"]["bucket"] == "p-artifacts" and d["jobs"][0]["target"]["app"]["sha256"] == sha
+    run_id = "20300101T000000Z-000001"
+    assert got == Exit(0, f"{run_id}\n", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        "novaact: variant base · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "注：云端后端使用部署时建立的 Device Farm 项目，--device-farm-project-arn、环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件里的 "
+        "project-arn 不生效\n"
+        "注：云端后端把安装包放进部署的产物桶，--app-bucket、环境变量 GHERKAI_APP_BUCKET 与配置文件里的 app-bucket 不生效\n"
+        f"安装包 app.apk：已上传到 s3://p-artifacts/apps/{sha}/app.apk\n"
+        f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：gherkai status {run_id} --backend cloud --prefix p- "
+        "--region us-east-1 --report-dir reports\n"))
+    assert s3.uploads == [(str(apk), "p-artifacts", f"apps/{sha}/app.apk", {"Tagging": "gherkai=app"})]
+    [table] = made["ddb_tables"]
+    [meta, state] = table.puts
+    [put] = s3.puts
+    task_def = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
+    jobs_key = f"definitions/{run_id}/00000000000000000000000000000002.json"
+
+    def job(scope: str, line: int) -> dict:
+        return {"scope_id": scope, "scope_name": scope, "engine": "novaact",
+                "scenarios": [{"id": f"{feat}:{line}", "name": scope, "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                "assertion_votes": 1, "timeout_s": 1500.0,
+                "target": {"device": "android", "ui_kind": "app",
+                           "app": {"alias": "wiki", "app_id": "org.wikipedia", "bucket": "p-artifacts", "key": f"apps/{sha}/app.apk",
+                                   "sha256": sha}},
+                "device_request": {"provider": "aws-device-farm", "billing_method": "METERED",
+                                   "project_arn": "arn:aws:devicefarm:us-west-2:333333333333:project:cloud", "acquire_timeout_s": 600.0,
+                                   "device_arn": DEV_ARN}}
+
+    # 提交记录的头（META）、运行态（STATE）与定义前缀下的 jobs 对象整份比；头里的 meta_json 与 jobs 对象的正文是 JSON 文本，读成值
+    # 再比（不比键的先后与空白），正文按 UTF-8 严格解码。期限是创建时刻加一次性余量 900 秒、两个 job 各自的墙钟预算 1500 秒与各自的
+    # 云端尾段 210 秒
+    assert typed(([{**meta, "meta_json": json_doc(meta["meta_json"], end="")}, state],
+                  [{**put, "Body": json_doc(put["Body"].decode("utf-8"), end="")}])) == typed((
+        [{"item_type": "META", "run_id": run_id, "schema_version": 2, "cli_version": "1.5.0",
+          "deadline_at": "2030-01-01T01:12:00+00:00", "jobs_ref": f"s3://p-artifacts/{jobs_key}",
+          "meta_json": {"schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+                        "created_at": "2030-01-01T00:00:00+00:00", "deadline_at": "2030-01-01T01:12:00+00:00",
+                        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": "base",
+                        "worker_task_defs": {"novaact": task_def}, "session_warmup_url": None}},
+         {"item_type": "STATE", "run_id": run_id, "status": "pending", "status_group": "live", "detached": True,
+          "started_at": "2030-01-01T00:00:00+00:00", "claim_count": 0, "write_seq": 0,
+          "jobs": {"a": {"status": "pending"}, "b": {"status": "pending"}}, "worker_task_def_arns": [task_def]}],
+        [{"Bucket": "p-artifacts", "Key": jobs_key, "ContentType": "application/json", "IfNoneMatch": "*",
+          "Body": [job("a", 3), job("b", 6)]}]))
 
 
 # ---- 复核处置：配置层对没有对应选项的命令同样生效、doctor 只给 --prefix、消息按来源指路、次序 ----
@@ -1047,10 +1415,11 @@ def test_cloud_submit_puts_installer_in_artifacts_bucket_with_tag(tmp_path, monk
 def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_prefix(tmp_path, monkeypatch):
     """[cloud] prefix 与 [common] region / profile 对各云端命令同样生效，表名与桶名只由 prefix 推出（ADR 0033「命名」一节）：同一份
     文件让 submit 与 status、explain、doctor 落到同一个后端。"""
+    from _exits import installed_as
+
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, "[common]\nbackend = 'cloud'\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'p-'\n")
-    for v in ("AWS_RESOURCE_PREFIX", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
-        monkeypatch.delenv(v, raising=False)
+    monkeypatch.delenv("AWS_REGION")   # 共用的测试环境把它定为 us-east-1；这里的 region 要取自配置文件
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: r or kw.get("config_region"))  # 不摸 profile config
     seen: list = []
 
@@ -1059,8 +1428,8 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
         return 2
 
     monkeypatch.setattr(m, "_cloud_data_versions_gate", gate)
-    assert m.main(["status", "r"]) == 2
-    assert m.main(["explain", "r"]) == 2
+    assert cli_exit(["status", "r"]) == Exit(2, "", "")
+    assert cli_exit(["explain", "r"]) == Exit(2, "", "")
     assert seen == [("p-", "p-runs", "p-artifacts", "eu-west-1", "team")] * 2
     captured: list = []
     real_target = compose.resolve_cloud_target
@@ -1072,7 +1441,7 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
     monkeypatch.setattr(compose, "resolve_cloud_target", spy)
     _fake_locator(monkeypatch)
     _no_provider(monkeypatch)
-    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    installed_as(monkeypatch, "1.5.0")
     # doctor 先在本机核配置文件给的 profile 存在（aws.region 一行），云端目标交的是这一行解析出的 region，不再读一次 profile 配置；
     # 凭证链为空，身份一行失败
     (tmp_path / "aws-config").write_text("[profile team]\n", encoding="utf-8")
@@ -1089,14 +1458,13 @@ def test_cloud_config_reaches_every_cloud_command_and_resource_names_follow_the_
 
 
 @pytest.mark.parametrize("key", ["ddb-table", "s3-bucket"])
-def test_retired_per_resource_keys_are_unknown_in_the_cloud_section(tmp_path, monkeypatch, capsys, key):
+def test_retired_per_resource_keys_are_unknown_in_the_cloud_section(tmp_path, monkeypatch, key):
     """[cloud] 没有给单个资源另起名字的键（ADR 0033「命名」一节）：写了即按未知键以退出码 2 结束、点名文件、节与键（ADR 0053 决策 3），
     不静默忽略。"""
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, f"[common]\nbackend = 'cloud'\n[cloud]\n{key} = 'x'\n")
-    assert m.main(["status", "r"]) == 2
-    err = capsys.readouterr().err
-    assert key in err and "[cloud]" in err and "gherkai.toml" in err
+    assert cli_exit(["status", "r"]) == Exit(2, "", (
+        f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [cloud] 里有不认识的键 {key}；可用的键：prefix、worker-variant\n"))
 
 
 def test_doctor_with_prefix_only_treats_report_dir_as_key_prefix_and_applies_cloud_section(tmp_path, monkeypatch):
@@ -1111,42 +1479,53 @@ def test_doctor_with_prefix_only_treats_report_dir_as_key_prefix_and_applies_clo
     assert local.report_dir == str((tmp_path / "reports").resolve()) and "prefix" not in local.config_values
 
 
-def test_invalid_values_from_config_are_reported_with_the_config_source(tmp_path, monkeypatch, capsys):
+def test_invalid_values_from_config_are_reported_with_the_config_source(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     feat = _feature(tmp_path)
+    cfg = (tmp_path / "gherkai.toml").resolve()
     _toml(tmp_path, "[common]\nassertion-votes = 0\n")
-    assert m.main(["plan", str(feat)]) == 2
-    err = capsys.readouterr().err
-    assert "[common] assertion-votes" in err and "gherkai.toml" in err
+    assert cli_exit(["plan", str(feat)]) == Exit(2, "", (
+        f"配置文件 {cfg} 的 [common] assertion-votes 须为 1 到 5 之间的整数（收到 0）：投票次数小于 1 会让 AI 断言不被执行\n"))
     _toml(tmp_path, "[common]\nmax-concurrency = 0\n")
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(feat), "--no-report"]) == 2
-    assert "[common] max-concurrency" in capsys.readouterr().err
-    assert m.main(["plan", str(feat), "--assertion-votes", "0"]) == 2
-    assert "--assertion-votes 须为 1 到 5 之间的整数" in capsys.readouterr().err   # 选项给的仍点名选项
+    assert cli_exit(["run", str(feat), "--no-report"]) == Exit(2, "", (
+        f"配置文件 {cfg} 的 [common] max-concurrency=0 无效：须 ≥ 1（<=0 会让 run 永不起 job、卡死在 pending）\n"))
+    # 选项给的仍点名选项
+    assert cli_exit(["plan", str(feat), "--assertion-votes", "0"]) == Exit(2, "", (
+        "--assertion-votes 须为 1 到 5 之间的整数（收到 0）：投票次数小于 1 会让 AI 断言不被执行\n"))
 
 
 @pytest.mark.parametrize("votes, ok", [(0, False), (1, True), (5, True), (6, False)])
-def test_assertion_votes_from_config_go_through_the_same_range_check(tmp_path, monkeypatch, capsys, votes, ok):
+def test_assertion_votes_from_config_go_through_the_same_range_check(tmp_path, monkeypatch, votes, ok):
     """配置文件的 assertion-votes 与命令行走同一处取值范围检查（1 到 5）：两侧越界都以退出码 2 结束并点名配置文件的节与键。"""
     monkeypatch.chdir(tmp_path)
     feat = _feature(tmp_path)
     _toml(tmp_path, f"[common]\nassertion-votes = {votes}\n")
-    rc = m.main(["plan", str(feat), "--json"])
-    cap = capsys.readouterr()
+    got = cli_exit(["plan", str(feat), "--json"])
+    scope = f"{feat}:2"
     if ok:
-        assert rc == 0 and json.loads(cap.out)["jobs"][0]["assertion_votes"] == votes
+        assert (got.code, json_doc(got.out), got.err) == (0, {
+            "default_engine": "novaact", "job_count": 1, "scenario_count": 1, "device_session_count": 0, "devices": {},
+            "jobs": [{"scope_id": scope, "scope_name": "a", "engine": "novaact",
+                      "scenarios": [{"id": scope, "name": "a",
+                                     "steps": [{"index": 0, "keyword": "When", "text": '"做事"', "deterministic": None}]}],
+                      "assertion_votes": votes, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"},
+                      "device_request": None}]}, "")
     else:
-        assert rc == 2 and "[common] assertion-votes 须为 1 到 5 之间的整数" in cap.err and "gherkai.toml" in cap.err
+        reason = {0: "投票次数小于 1 会让 AI 断言不被执行",
+                  6: "5 票仍判不稳的断言，再增加票数也判不准，请改写这条断言的措辞或改成确定性 step；需要更多票数时分多次执行、合计各次的票"}
+        assert got == Exit(2, "", (
+            f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [common] assertion-votes 须为 1 到 5 之间的整数（收到 {votes}）："
+            f"{reason[votes]}\n"))
 
 
-def test_config_sourced_arn_errors_name_the_config_file(tmp_path, monkeypatch, capsys):
+def test_config_sourced_arn_errors_name_the_config_file(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     cfg = _toml(tmp_path, f"[devices.android]\narn = '{PROJECT_ARN}'\n")
-    assert m.main(["plan", str(_feature(tmp_path, DEVICE_FEATURE))]) == 2
-    err = capsys.readouterr().err
-    assert str(cfg.resolve()) in err and "[devices.android]" in err and "项目 ARN、不是设备 ARN" in err
+    assert cli_exit(["plan", str(_feature(tmp_path, DEVICE_FEATURE))]) == Exit(2, "", (
+        f"配置文件 {cfg.resolve()} 的 [devices.android] 的 arn 给的设备 ARN 形态不对：这看起来是项目 ARN、不是设备 ARN；设备 ARN 形如 "
+        "arn:aws:devicefarm:<区域>::device:<设备 id>，现在是 'arn:aws:devicefarm:us-west-2:111111111111:project:p-1'\n"))
 
 
 def test_arn_check_only_looks_at_service_and_resource_type_segments(tmp_path, monkeypatch, capsys):
@@ -1157,12 +1536,11 @@ def test_arn_check_only_looks_at_service_and_resource_type_segments(tmp_path, mo
     assert _plan_json([str(_feature(tmp_path, DEVICE_FEATURE)), "--android-device-arn", odd], capsys)["devices"]["android"]["arn"] == odd
 
 
-def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_aws_call(tmp_path, monkeypatch, capsys):
+def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_aws_call(tmp_path, monkeypatch):
     """本机后端的账号比对（STS）与安装包上传排在 run 的 --grace 校验、submit 向引擎问停止宽限之后：配置错或引擎自述失败的 run 不该
     先上传再被拒，submit 也不启动后台推进进程。"""
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
     _app_project(tmp_path)
     s3 = _UploadS3()
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: s3)
@@ -1172,30 +1550,38 @@ def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_
     with spawns(refuse="不该启动后台推进进程"):
         monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
         feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
-        assert m.main(["run", str(feat), "--no-report", "--grace", "0"]) == 2
-        assert "--grace" in capsys.readouterr().err and s3.uploads == [] and sts_calls == []
+        assert cli_exit(["run", str(feat), "--no-report", "--grace", "0"]) == Exit(2, "", (
+            "plan: 2 job(s)  (default_engine=novaact)\n"
+            "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+            "  - scope='b' engine=novaact target=android/app:wiki scenarios=1\n"
+            "--grace=0.0 无效：须为有限正数且 ≥ 150.0s（这是本 run 用到的引擎自己报的最短收尾宽限；更短时 worker 可能在释放会话或保存产物"
+            "之前被强制终止）\n"))
+        assert (s3.uploads, s3.puts, sts_calls) == ([], [], [])
 
         def self_description_fails(engine, *, cli_version):
             raise RuntimeError("worker 没有在时限内答出能力自述")
 
         monkeypatch.setattr(compose, "engine_min_grace", self_description_fails)
-        assert m.main(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == 2
-        err = capsys.readouterr().err
-        assert "worker 没有在时限内答出能力自述" in err  # 停在问停止宽限这一步
-        assert s3.uploads == [] and sts_calls == [] and not (tmp_path / "r").exists()
+        # 停在问停止宽限这一步
+        assert cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == Exit(2, "", (
+            "plan: 2 job(s)  (default_engine=novaact)\n"
+            "引擎 novaact 的 worker 自述失败，拒绝运行：worker 没有在时限内答出能力自述\n"))
+        assert (s3.uploads, s3.puts, sts_calls, (tmp_path / "r").exists()) == ([], [], [], False)
 
 
-def test_first_upload_failure_exits_2_with_product_message(tmp_path, monkeypatch, capsys):
+def test_first_upload_failure_exits_2_with_product_message(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
-    monkeypatch.delenv("GHERKAI_APP_BUCKET", raising=False)
-    _app_project(tmp_path)
+    apk = _app_project(tmp_path)
     monkeypatch.setattr(compose, "_make_s3_client", lambda *, region, profile: _UploadS3(upload_error=RuntimeError("S3UploadFailedError: NoSuchBucket")))
     monkeypatch.setattr(compose, "probe_aws_identity", lambda **kw: {"account": "111111111111", "arn": "x", "region": "us-east-1"})
     monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
-    assert m.main(["run", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--no-report"]) == 2
-    err = capsys.readouterr().err
-    assert "上传安装包" in err and "失败" in err and "NoSuchBucket" in err and "Traceback" not in err
+    # 上传抛出的异常折成一句说明，不带回溯
+    assert cli_exit(["run", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--no-report"]) == Exit(2, "", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        "  - scope='a' engine=novaact target=android/app:wiki scenarios=1\n"
+        "  - scope='b' engine=novaact target=android/app:wiki scenarios=1\n"
+        f"上传安装包 {apk.resolve()} 到 S3 桶 my-apps 失败（桶不存在、没有写权限或网络问题）：S3UploadFailedError: NoSuchBucket\n"))
 
 
 def _app_run_with_another_project_elsewhere(tmp_path: Path, monkeypatch) -> tuple[Path, Path, list]:
@@ -1227,46 +1613,85 @@ def _assert_submitted_device_and_app_values(meta) -> None:
         assert job.target.app.bucket == "my-apps" and job.target.app.app_id == "org.wikipedia"
 
 
-def test_local_background_advancer_uses_the_handed_over_device_and_app_values(tmp_path, monkeypatch, capsys,
-                                                                              inline_children):
+def test_local_background_advancer_uses_the_handed_over_device_and_app_values(tmp_path, monkeypatch, inline_children):
     """本机后台推进进程不读配置文件（ADR 0053 决策 1、决策 6 的护栏）：它在另一个工作目录（那里的 gherkai.toml 写着别的项目 ARN、
     设备与应用）里建 run，写下的运行定义与推进用的那一份里的设备与应用值仍是提交时解析、经标准输入交来的。推进与装配所在的模块在结构上
     也不引用 CLI 的配置模块。"""
+    import hashlib
     import inspect
 
     import gherkai_runtime.detached as detached
     from gherkai_core.adapters.run_store.local import LocalRunStore
+    from gherkai_core.model import AppRef, DeviceFarmRequest, Job, RunMeta, Scenario, Step, Target
 
     assert "gherkai_cli" not in inspect.getsource(detached)
 
     reports, other, advanced = _app_run_with_another_project_elsewhere(tmp_path, monkeypatch)
     inline_children.before_child = lambda child: os.chdir(other)
-    assert m.main(["submit", str(_feature(tmp_path, APP_FEATURE_TWO_SCOPES)), "--report-dir", str(reports)]) == 0, \
-        capsys.readouterr().err
+    feat = _feature(tmp_path, APP_FEATURE_TWO_SCOPES)
+    _project_config_run_clock_tokens_and_release_fixed(monkeypatch)
+    got = cli_exit(["submit", str(feat), "--report-dir", str(reports)])
     inline_children.settle()
-    run_id = capsys.readouterr().out.strip()
+    run_id = "20300101T000000Z-000001"
+    sha = hashlib.sha256(b"apk-bytes").hexdigest()
+    assert got == Exit(0, f"{run_id}\n", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        f"安装包 app.apk：已上传到 s3://my-apps/apps/{sha}/app.apk\n"
+        f"已提交（本机后台推进中）。查进度：gherkai status {run_id} --backend local --report-dir {reports.resolve()}\n"))
     assert Path.cwd() == other.resolve()   # 后台推进进程确实在另一个目录里建的 run
-    written = LocalRunStore(reports).load_run_meta(run_id)
-    _assert_submitted_device_and_app_values(written)
-    assert advanced == [written]
+    # 写下的与推进收到的都是提交时解析的项目 ARN、设备、应用桶与包名，不是另一个目录里那份配置文件给的
+    app = {"alias": "wiki", "app_id": "org.wikipedia", "bucket": "my-apps", "key": f"apps/{sha}/app.apk", "sha256": sha}
+    device_request = {"provider": "aws-device-farm", "billing_method": "METERED", "project_arn": PROJECT_ARN, "acquire_timeout_s": 600.0,
+                      "device_arn": DEV_ARN}
+
+    def job(scope: str, line: int) -> dict:
+        return {"scope_id": scope, "scope_name": scope, "engine": "novaact",
+                "scenarios": [{"id": f"{feat}:{line}", "name": scope, "steps": [{"index": 0, "keyword": "When", "text": '"做事"'}]}],
+                "assertion_votes": 1, "timeout_s": 1500.0, "target": {"device": "android", "ui_kind": "app", "app": app},
+                "device_request": device_request}
+
+    # 期限是创建时刻加一次性余量 900 秒、两个 job 各自的墙钟预算 1500 秒与各自的本机尾段 310 秒
+    assert json_doc((reports / run_id / "run_meta.json").read_bytes().decode("utf-8"), end="") == {
+        "schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": run_id,
+        "created_at": "2030-01-01T00:00:00+00:00", "deadline_at": "2030-01-01T01:15:20+00:00", "jobs": [job("a", 3), job("b", 6)],
+        "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
+        "session_warmup_url": None}
+
+    def job_meta(scope: str, line: int) -> Job:
+        return Job(scope_id=scope, scope_name=scope, engine="novaact",
+                   scenarios=(Scenario(id=f"{feat}:{line}", name=scope,
+                                       steps=(Step(index=0, keyword="When", text='"做事"', argument=None),)),),
+                   assertion_votes=1, timeout_s=1500.0,
+                   target=Target(device="android", ui_kind="app",
+                                 app=AppRef(alias="wiki", app_id="org.wikipedia", bucket="my-apps", key=f"apps/{sha}/app.apk",
+                                            sha256=sha)),
+                   device_request=DeviceFarmRequest(project_arn=PROJECT_ARN, device_arn=DEV_ARN, os_version=None,
+                                                    billing_method="METERED", acquire_timeout_s=600.0, provider="aws-device-farm"))
+
+    expected = RunMeta(
+        run_id=run_id, created_at="2030-01-01T00:00:00+00:00", jobs=(job_meta("a", 3), job_meta("b", 6)),
+        deadline_at="2030-01-01T01:15:20+00:00", worker_protocol_version=2, extra_http_headers=None, max_concurrency=4, steps_dir=None,
+        worker_variant=None, worker_task_defs=None, cli_version="1.5.0", session_warmup_url=None)
+    # 推进收到的那一份，与本机的读端从 run_meta.json 读回的那一份，都是这一份运行定义
+    assert typed((advanced, LocalRunStore(reports).load_run_meta(run_id))) == typed(([expected], expected))
 
 
-def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_path, monkeypatch, capsys,
-                                                                           inline_children):
+def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_path, monkeypatch, inline_children):
     """云端的隧道守护进程同样不读配置文件（ADR 0053 决策 1）：配置文件给的 prefix（由它推出 runs 表）、region 与 profile 由 submit 解析后经标准输入交来；
     守护进程在另一个工作目录（那里的 gherkai.toml 写着别的值）里照这三个值打开 runs 表、读这个 run 的状态，读到终态即关闭会话。"""
     import threading
+    import time
+    from datetime import datetime, timezone
 
+    from _inline_children import daemon_logs
     from test_backend_cloud import ORIGIN, _install_fake_tunnel, _patch_cloud_handles
-    from test_tunnel_cli import _daemon_logs_with_times_elided, _watched_to_the_end
 
     monkeypatch.chdir(tmp_path)
     _toml(tmp_path, "[common]\nregion = 'eu-west-1'\nprofile = 'team'\n[cloud]\nprefix = 'team-'\n")
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     _toml(elsewhere, "[common]\nregion = 'sa-east-1'\nprofile = 'other'\n[cloud]\nprefix = 'other-'\n")
-    for v in ("AWS_RESOURCE_PREFIX", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
-        monkeypatch.delenv(v, raising=False)
+    monkeypatch.delenv("AWS_REGION")   # 共用的测试环境把它定为 us-east-1；去掉之后 region 才取自配置文件
     _patch_cloud_handles(monkeypatch, [])
     service = _install_fake_tunnel(monkeypatch)
     opened_by_daemon: list = []
@@ -1281,25 +1706,55 @@ def test_cloud_tunnel_daemon_reads_the_run_with_the_values_submit_resolved(tmp_p
         return t
 
     monkeypatch.setattr(compose, "_make_ddb_table", make)
+    # 创建时刻、run 的标识与本机时区都固定：submit 的输出与守护进程日志里的到点时刻（创建时刻加运行期限再加 300 秒）因此可以整份写出。
+    # 时区取 Asia/Shanghai（UTC+8）：到点时刻按本机时区写，取 UTC 时换算与不换算写出同一个值、比不出来。
+    monkeypatch.setattr(compose, "now", lambda: datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
+    run_id = "20300102T030405Z-abcdef"
+    # 标识只给一次：交给守护进程的、打到标准输出的与照抄命令里的，有一处另生成一个标识，用例即以 StopIteration 失败
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None, ids=iter([run_id]): next(ids))
     inline_children.watch_kwargs = {"poll_interval_s": 0.05}   # 不注入存储：守护进程按交来的值自己打开 runs 表
     inline_children.before_child = lambda child: os.chdir(elsewhere)
-    assert m.main(["submit", str(_feature(tmp_path)), "--backend", "cloud", "--expose-local", ORIGIN]) == 0, \
-        capsys.readouterr().err
-    inline_children.settle()
-    run_id = capsys.readouterr().out.strip()
-    assert opened_by_daemon == [("team-runs", "eu-west-1", "team")]
-    child = inline_children.only()
-    assert _daemon_logs_with_times_elided() == _watched_to_the_end(run_id)
-    assert child.returncode == 0 and service.closed
+    try:
+        with pytest.MonkeyPatch.context() as zone:
+            zone.setenv("TZ", "Asia/Shanghai")
+            time.tzset()
+            got = cli_exit(["submit", str(_feature(tmp_path)), "--backend", "cloud", "--expose-local", ORIGIN])
+            inline_children.settle()
+    finally:
+        time.tzset()
+    log = tmp_path / f"gherkai-tunnel-watch-{run_id}.log"
+    assert (got, daemon_logs(), opened_by_daemon, inline_children.only().returncode, service.closed) == (
+        Exit(0, f"{run_id}\n", (
+            "plan: 1 job(s)  (default_engine=novaact)\n"
+            "novaact: variant base · digest sha256:abababababab · revision "
+            "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+            "隧道已建立：http://localhost:3000 → https://t.ngrok-free.app（访问受本次运行专用的会话保护；"
+            "持有隧道的 gherkai 进程退出时隧道随之关闭）\n"
+            f"隧道由本机的后台进程持有（日志 {log}），它在 run 结束时关闭隧道。注意：本机需保持开机联网直到 run 终态——"
+            "关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败告终。\n"
+            "已提交到云端（提交记录已落库，云端已接管推进）。"
+            f"查进度：gherkai status {run_id} --backend cloud --prefix team- --region eu-west-1 --profile team "
+            "--report-dir reports\n")),
+        {log.name: (f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 2030-01-02 11:32:35 关闭）\n"
+                    f"tunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n")},
+        [("team-runs", "eu-west-1", "team")], 0, True)
 
 
-def test_account_check_only_swallows_credential_and_network_failures(monkeypatch, capsys):
+def test_account_check_only_swallows_credential_and_network_failures(tmp_path, monkeypatch, capsys):
     """账号比对是辅助提示（ADR 0053 决策 3）：凭证 / 网络类失败（botocore）只提示一句、继续；别的异常是程序错误，原样上抛、不吞。"""
     from botocore.exceptions import NoCredentialsError
 
-    from gherkai_cli import submission
-
-    args = SimpleNamespace(region="us-east-1", profile=None, project_config=cfgmod.NO_CONFIG)
+    monkeypatch.chdir(tmp_path)
+    _android_env(monkeypatch)
+    monkeypatch.setattr(m, "schedule", _fake_schedule_factory())
+    run_id = "20300102T030405Z-abcdef"
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: run_id)   # 开场一行里的 run 标识因此可以写出
+    # 本机设备 run：没有配置文件，region 与项目 ARN 由选项给出、profile 不给
+    feat = _feature(tmp_path, DEVICE_FEATURE)
+    argv = ["run", str(feat), "--no-report", "--region", "us-east-1", "--android-device-arn", DEV_ARN,
+            "--device-farm-project-arn", PROJECT_ARN]
+    plan = ("plan: 1 job(s)  (default_engine=novaact)\n"
+            f"  - scope='{feat}:3' engine=novaact target=android/web scenarios=1\n")
 
     def raise_(exc):
         def _f(**kw):
@@ -1307,8 +1762,15 @@ def test_account_check_only_swallows_credential_and_network_failures(monkeypatch
         return _f
 
     monkeypatch.setattr(compose, "probe_aws_identity", raise_(NoCredentialsError()))
-    submission.warn_project_account(args, PROJECT_ARN, "x")
-    assert "未能核对" in capsys.readouterr().err
+    got = cli_exit(argv)
+    assert (got.code, parse_output(got.out), got.err) == (
+        0,
+        ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, "设备占用时长合计: 0.0s"),
+                   (1, f"job '{feat}:3': passed")])],
+        plan + "未能核对 Device Farm 项目所属的账号（Unable to locate credentials），继续执行\n"
+        f"run_id={run_id}  开始运行：启动 worker 建立Device Farm 远程访问会话（将产生 AWS 费用）  max_concurrency=4 "
+        "default_job_timeout=按目标缺省 ...\n"
+        f"[core {feat}:3:event] scope_started\n")
     monkeypatch.setattr(compose, "probe_aws_identity", raise_(RuntimeError("bug")))
-    with pytest.raises(RuntimeError):
-        submission.warn_project_account(args, PROJECT_ARN, "x")
+    # 入口抛出时 cli_exit 不返回出口，至此写出的两条流写回测试进程，从 capsys 读
+    assert (outcome(cli_exit, argv), capsys.readouterr()) == (Raised(RuntimeError, "bug"), ("", plan))

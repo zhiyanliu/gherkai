@@ -219,8 +219,8 @@ def test_machine_coordinate_is_caught_inside_js_comments(tmp_path):
     """TS / JS 注释里反引号包着的路径也要拦（注释抽取会先遮蔽字符串，本机坐标另按注释原文扫）。"""
     f = tmp_path / "x.mts"
     f.write_text("const a = 1;\n// 参见 `/Users/alice/repo/file.ts`\n/* 块注释 /home/bob/x */\nconst u = \"https://h/home/alice/\";\n", encoding="utf-8")
-    hits = [(line_no, label) for line_no, label, _ in scan("code", f)]
-    assert sorted(ln for ln, label in hits if label.startswith("本机坐标")) == [2, 3]
+    assert scan("code", f) == [(3, "本机坐标（个人目录下的绝对路径或 clone 目录名）", "块注释 /home/bob/x"),
+                               (2, "本机坐标（个人目录下的绝对路径或 clone 目录名）", "参见 `/Users/alice/repo/file.ts`")]
 
 
 def _imports_tool_notes(line: str) -> bool:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,17 +32,17 @@ import pytest
 
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
-from gherkai_core.errors import DefinitionContractError, UnsupportedDefinitionSchema
+from gherkai_core.errors import DefinitionContractError, NamedDetailMissing, UnsupportedDefinitionSchema
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.persist import initial_run_state
 from gherkai_core.run_status import RUN_ENDINGS
-from gherkai_core.serialize import instant_to_iso
+from gherkai_core.serialize import CommonPartUnreadable, instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose, settle
 from gherkai_runtime.settle import DefinitionRead, Outcome, Reason, RecordFailure, ReportMissing
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import FileOp, Raised, file_ops, tree, typed  # noqa: E402
+from _exits import FileOp, Logged, Raised, call_exit, file_ops, json_doc, matching_text, outcome, tree, typed  # noqa: E402
 
 _TIMEOUT_S = 30
 _NOW = datetime(2026, 11, 21, 12, 0, tzinfo=timezone.utc)
@@ -83,11 +84,13 @@ def _state_bytes(root: Path, run_id: str = _RID) -> bytes:
 
 
 def _fixed_clock(*readings: datetime):
-    """依次给出 readings 的墙钟；多读一次即失败。"""
+    """依次给出 readings 的墙钟；多读一次即让用例失败。多读以 `pytest.fail` 报出：它不是 Exception 的子类，生成报告那一步把 Exception
+    隔离在处置之内，接不住它。"""
     left = list(readings)
 
     def clock() -> datetime:
-        assert left, "墙钟被多读了一次"
+        if not left:
+            pytest.fail("墙钟被多读了一次")
         return left.pop(0)
 
     return clock
@@ -115,7 +118,7 @@ def _set_definition(root: Path, kind: str, run_id: str = _RID) -> None:
     elif kind == "malformed":
         path.write_text("{写坏了", encoding="utf-8")
     elif kind in ("bad_deadline", "other_version"):
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = json_doc(path.read_bytes().decode("utf-8"), end="").value
         if kind == "bad_deadline":
             d["deadline_at"] = "快到了"
         else:
@@ -123,6 +126,36 @@ def _set_definition(root: Path, kind: str, run_id: str = _RID) -> None:
         path.write_text(json.dumps(d), encoding="utf-8")
     else:
         assert kind == "readable", kind
+
+
+def _inside(root: Path, run_id: str = _RID) -> dict:
+    """对 run 目录这一次打开的边界检查（`_fields` 展开的形态）：在清单里，类型是 conftest 换上的本平台清单的第一项。"""
+    run = str(root / run_id)
+    return {"verdict": run_dir.Boundary.INSIDE, "requested": run, "checked": run,
+            "fs_type": run_dir.ALLOWED_FILESYSTEMS[sys.platform][0], "unknown_reason": None}
+
+
+def _fields(value):
+    """处置结果按字段展开成可以整份相等比较的形态：嵌套的数据类（边界检查、报告没有生成的原因）同样展开，异常记成
+    `Raised(确切类型, 整句)`（异常对象之间不按内容比较）。"""
+    if isinstance(value, BaseException):
+        return Raised(type(value), str(value))
+    if hasattr(value, "__dataclass_fields__") and not isinstance(value, type):
+        return {name: _fields(getattr(value, name)) for name in value.__dataclass_fields__}
+    return value
+
+
+def _result(result_outcome: Outcome, reason: Reason, definition: DefinitionRead, **given) -> dict:
+    """一次处置结果的整份字段：给出的字段取 given，其余都是 None。"""
+    fields = {"run_id": given.pop("run_id", None), "outcome": result_outcome, "reason": reason, "definition": definition, "deadline": None,
+              "definition_error": None, "state_error": None, "boundary": None, "lock": None, "lock_error": None,
+              "report_written": None, "report_missing": None}
+    assert set(given) <= set(fields), given
+    return {**fields, **given}
+
+
+# 不阻塞的取锁得到 ENOLCK 时取锁的原错误（`_lock_unavailable`）
+_ENOLCK = Raised(OSError, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}")
 
 
 def _lock_unavailable(monkeypatch) -> None:
@@ -207,13 +240,24 @@ _COMBINATIONS = [
 ]
 
 
+# 各种提交记录读出的结果与读端的原异常
+_DEFINITION_READS = {
+    "readable": (DefinitionRead.READABLE, None), "missing": (DefinitionRead.MISSING, None),
+    "malformed": (DefinitionRead.MALFORMED, Raised(DefinitionContractError, "definition 不是合法的 JSON")),
+    "bad_deadline": (DefinitionRead.MALFORMED, Raised(
+        DefinitionContractError, "definition 里 run_meta 的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 '快到了'）")),
+    "other_version": (DefinitionRead.OTHER_VERSION, Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 99，本读端读写的是 2")),
+}
+
+
 @pytest.mark.parametrize("state, definition, boundary, lock, deadline, dry_run, outcome, reason",
                          [c[1:] for c in _COMBINATIONS], ids=[c[0] for c in _COMBINATIONS])
 def test_each_combination_gets_its_reason_and_only_the_settled_ones_write(
         tmp_path, monkeypatch, lock_holder, state, definition, boundary, lock, deadline, dry_run, outcome, reason):
     """每种组合的 reason 与 outcome（ADR 0054 决策八「settle-runs」一条的次序）。只有 SETTLED 改记录：它的运行态按说明表写成终态、
     run 级说明对应它的 reason；其余的 run_state.json 逐字节不变，也不生成报告。提交记录读得出时期限记在结果里，读不出时为 None；写成
-    的那一种提交记录读得出才有报告。"""
+    的那一种提交记录读得出才有报告。结果的其余字段按这一格的布置写出：提交记录由别的格式写出、运行态读不出或已结束时不打开 run 目录（没有
+    边界检查与锁）；边界检查不过时不试拿；锁不可用时带取锁的原错误；提交记录读不出而写成时报告没有生成的原因是它。"""
     root = tmp_path / "reports"
     store = _make_run(root, lock_holder, deadline=deadline, claim=() if state in ("pending", "finished") else ("a",))
     if state == "finished":
@@ -237,27 +281,45 @@ def test_each_combination_gets_its_reason_and_only_the_settled_ones_write(
     r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW + timedelta(seconds=1)),
                           dry_run=dry_run)
 
-    assert (r.run_id, r.outcome, r.reason) == (_RID, outcome, reason)
-    expected_read = {"readable": DefinitionRead.READABLE, "missing": DefinitionRead.MISSING,
-                     "malformed": DefinitionRead.MALFORMED, "bad_deadline": DefinitionRead.MALFORMED,
-                     "other_version": DefinitionRead.OTHER_VERSION}[definition]
-    assert r.definition is expected_read
-    assert r.deadline == (deadline if definition == "readable" else None)
-    if outcome is not _SETTLED:
+    read, definition_error = _DEFINITION_READS[definition]
+    state_read = definition != "other_version"   # 提交记录由别的格式写出时不读运行态
+    opened = state_read and state not in ("unreadable", "finished")
+    tried = opened and boundary == "inside"
+    checked = {"inside": _inside(root),
+               "outside": {**_inside(root), "verdict": run_dir.Boundary.OUTSIDE, "fs_type": "nfs4"},
+               "unknown": {**_inside(root), "verdict": run_dir.Boundary.UNKNOWN, "fs_type": None,
+                           "unknown_reason": "挂载信息里找不到这个目录所在的挂载"}}[boundary]
+    settled = outcome is _SETTLED
+    report_missing = None
+    if settled and definition != "readable":
+        report_missing = {"kind": ReportMissing.DEFINITION_UNREADABLE, "error": definition_error,
+                          "detail": {"missing": "这个 run 的提交记录不存在，报告要按提交记录列出各个 job",
+                                     "malformed": "这个 run 的提交记录不完整或形态不对，报告要按提交记录列出各个 job"}[definition]}
+    assert typed(_fields(r)) == typed(_result(
+        outcome, reason, read, run_id=_RID, deadline=deadline if definition == "readable" else None,
+        definition_error=definition_error,
+        state_error=Raised(ValueError, "运行态不是合法的 JSON") if state_read and state == "unreadable" else None,
+        boundary=checked if opened else None,
+        lock={"free": run_dir.LockState.ACQUIRED, "held": run_dir.LockState.HELD,
+              "unavailable": run_dir.LockState.UNAVAILABLE}[lock] if tried else None,
+        lock_error=_ENOLCK if tried and lock == "unavailable" else None,
+        report_written=(definition == "readable") if settled else None, report_missing=report_missing))
+    if not settled:
         assert _state_bytes(root) == before
-        assert not (root / _RID / "index.html").exists() and r.report_written is None
+        assert not (root / _RID / "index.html").exists()
         return
-    after = LocalRunStore(root).load_run_state(_RID)
-    assert after.status is Status.ABORTED and after.message == _RUN_MESSAGE[reason]
-    assert after.ended_at == instant_to_iso(_NOW)  # 判定与结束时刻共用一个读数
+    # 运行态按说明表写成终态，run 级说明对应它的 reason；判定与结束时刻共用一个读数
     rows = _EXITED if reason is Reason.ADVANCER_EXITED else _OVERDUE
-    for sid, js in after.jobs.items():
-        kind = "skipped" if js.status is Status.SKIPPED else "aborted"
-        assert js.message == rows[kind], sid
-    assert r.report_written is (definition == "readable")
+    claimed = state == "running"
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(RunState(
+        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
+        high_water_mark=None, message=rows["run"], claim_count=1 if claimed else 0,
+        jobs={"a": JobState(scope_id="a", status=Status.ABORTED if claimed else Status.SKIPPED, session_id=None,
+                            claimed_at="2026-11-21T10:00:00+00:00" if claimed else None, result_id=None,
+                            message=rows["aborted" if claimed else "skipped"]),
+              "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                            message=rows["skipped"])}))
     assert (root / _RID / "index.html").exists() is (definition == "readable")
-    if definition != "readable":
-        assert r.report_missing.kind is ReportMissing.DEFINITION_UNREADABLE
 
 
 def test_the_result_carries_what_the_decision_used(tmp_path, monkeypatch, lock_holder):
@@ -274,21 +336,28 @@ def test_the_result_carries_what_the_decision_used(tmp_path, monkeypatch, lock_h
     target = settle.local_target(root)
 
     other = settle.settle_run(target, "20261121T120001Z-000001", clock=_fixed_clock(), dry_run=False)
-    assert isinstance(other.definition_error, UnsupportedDefinitionSchema)
+    assert typed(_fields(other)) == typed(_result(
+        _SKIPPED, Reason.OTHER_VERSION, DefinitionRead.OTHER_VERSION, run_id="20261121T120001Z-000001",
+        definition_error=Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 99，本读端读写的是 2")))
     assert (other.definition_error.found, other.definition_error.supported, other.definition_error.cli_version) == (
         99, 2, "9.9.9")
     unreadable = settle.settle_run(target, "20261121T120002Z-000002", clock=_fixed_clock(), dry_run=False)
-    assert unreadable.reason is Reason.UNREADABLE and unreadable.state_error is not None
+    assert typed(_fields(unreadable)) == typed(_result(
+        _SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id="20261121T120002Z-000002", deadline=_FAR,
+        state_error=Raised(CommonPartUnreadable, "运行态不是对象")))
 
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: "nfs4")
     outside = settle.settle_run(target, "20261121T120003Z-000003", clock=_fixed_clock(), dry_run=False)
-    assert outside.reason is Reason.UNSUPPORTED_FILESYSTEM
-    assert (outside.boundary.verdict, outside.boundary.fs_type, outside.lock) == (run_dir.Boundary.OUTSIDE, "nfs4", None)
+    assert typed(_fields(outside)) == typed(_result(
+        _SKIPPED, Reason.UNSUPPORTED_FILESYSTEM, DefinitionRead.READABLE, run_id="20261121T120003Z-000003", deadline=_FAR,
+        boundary={**_inside(root, "20261121T120003Z-000003"), "verdict": run_dir.Boundary.OUTSIDE, "fs_type": "nfs4"}))
 
     monkeypatch.setattr(run_dir, "filesystem_type", lambda fd: run_dir.ALLOWED_FILESYSTEMS[sys.platform][0])
     _lock_unavailable(monkeypatch)
     unavailable = settle.settle_run(target, "20261121T120004Z-000004", clock=_fixed_clock(_NOW), dry_run=False)
-    assert (unavailable.reason, unavailable.lock) == (Reason.UNDETERMINED, run_dir.LockState.UNAVAILABLE)
+    assert typed(_fields(unavailable)) == typed(_result(
+        _SKIPPED, Reason.UNDETERMINED, DefinitionRead.READABLE, run_id="20261121T120004Z-000004", deadline=_FAR,
+        boundary=_inside(root, "20261121T120004Z-000004"), lock=run_dir.LockState.UNAVAILABLE, lock_error=_ENOLCK))
     assert unavailable.lock_error.errno == errno.ENOLCK
 
 
@@ -303,12 +372,16 @@ def test_without_a_lock_only_the_deadline_decides(tmp_path, lock_holder):
     target = replace(settle.local_target(root), run_dirs=None)
 
     def one(run_id):
-        r = settle.settle_run(target, run_id, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-        return r.outcome, r.reason, r.boundary, r.lock
+        return typed(_fields(settle.settle_run(target, run_id, clock=_fixed_clock(_NOW, _NOW), dry_run=False)))
 
-    assert one("20261121T120001Z-000001") == (_SKIPPED, Reason.WITHIN_DEADLINE, None, None)
-    assert one("20261121T120002Z-000002") == (_SKIPPED, Reason.UNDETERMINED, None, None)
-    assert one("20261121T120003Z-000003") == (_SETTLED, Reason.PAST_DEADLINE, None, None)
+    assert one("20261121T120001Z-000001") == typed(_result(
+        _SKIPPED, Reason.WITHIN_DEADLINE, DefinitionRead.READABLE, run_id="20261121T120001Z-000001", deadline=_FAR))
+    assert one("20261121T120002Z-000002") == typed(_result(
+        _SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, run_id="20261121T120002Z-000002",
+        definition_error=Raised(DefinitionContractError, "definition 不是合法的 JSON")))
+    assert one("20261121T120003Z-000003") == typed(_result(
+        _SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id="20261121T120003Z-000003", deadline=_PAST,
+        report_written=True))
 
 
 def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
@@ -326,7 +399,6 @@ def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
     for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
                  "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     with mock_aws():
         ddb = boto3.resource("dynamodb", region_name="us-east-1")
         table = ddb.create_table(
@@ -349,17 +421,18 @@ def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
         assert target.run_dirs is None
 
         within = settle.settle_run(target, "20261121T120001Z-000001", clock=_fixed_clock(_NOW), dry_run=False)
-        assert (within.outcome, within.reason, within.deadline) == (_SKIPPED, Reason.WITHIN_DEADLINE, _FAR)
-        assert writer.load_run_state("20261121T120001Z-000001").status == Status.RUNNING
+        assert typed(_fields(within)) == typed(_result(_SKIPPED, Reason.WITHIN_DEADLINE, DefinitionRead.READABLE,
+                                                       run_id="20261121T120001Z-000001", deadline=_FAR))
+        assert typed(writer.load_run_state("20261121T120001Z-000001")) == typed(
+            replace(_RUNNING_CLOUD_STATE, run_id="20261121T120001Z-000001"))
 
         past = settle.settle_run(target, "20261121T120002Z-000002", clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-        assert (past.outcome, past.reason, past.report_written) == (_SETTLED, Reason.PAST_DEADLINE, True)
-        state = writer.load_run_state("20261121T120002Z-000002")
-        ending = RUN_ENDINGS["settle-past-deadline"]
-        assert (state.status, state.message) == (Status.ABORTED, ending.run_message)
-        assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.ABORTED, Status.SKIPPED)
-        listed = s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix="reports/20261121T120002Z-000002/")
-        assert any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
+        assert typed(_fields(past)) == typed(_result(_SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE,
+                                                     run_id="20261121T120002Z-000002", deadline=_PAST, report_written=True))
+        assert typed(writer.load_run_state("20261121T120002Z-000002")) == typed(_OVERDUE_CLOUD_STATE)
+        listed = s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix="reports/")
+        assert [o["Key"] for o in listed.get("Contents", [])] == [
+            "reports/20261121T120002Z-000002/index.html", "reports/20261121T120002Z-000002/manifest.json"]
 
 
 # ---------- 云端的处置目标：读写记录失败的类别、jobs 对象、结束写这一步的失败与 SDK 的重发、列举（ADR 0054 决策六到八，ADR 0030 决定六）----------
@@ -368,15 +441,19 @@ def test_the_cloud_target_settles_on_the_cloud_stores(monkeypatch):
 # 条件写的裁定都是生产代码与真实的 botocore。真实 AWS 上没有列举权限时取不存在的键得到什么，替身照不出，列在部署之后要核的项里。
 
 _CLOUD_RID = "20261121T120002Z-000002"
+# 建 run 时 jobs 对象键里的随机段（`cloud` 夹具把它的来源固定成这一个）
+_JOBS_SEGMENT = "5e9a" * 8
 
 
 @pytest.fixture
 def cloud(monkeypatch):
     """moto 上的 runs 表（带状态分组索引）与产物桶，加一个写入方与 `settle.cloud_target`；`run(run_id, deadline)` 用生产的建 run 入口
-    建一个两个 job 的 run，a 认领成 running。"""
+    建一个两个 job 的 run，a 认领成 running，jobs 对象键里的随机段是 `_JOBS_SEGMENT`。`jobs_key(run_id)` 是提交记录的头点名的 jobs 对象
+    键，布置用。"""
     import boto3
     from moto import mock_aws
 
+    from gherkai_core.adapters.run_store import jobs_object
     from gherkai_core.adapters.run_store.ddb import DynamoDBRunStore
     from gherkai_core.adapters.run_store.jobs_object import S3JobsObjects
     from gherkai_runtime import names
@@ -384,7 +461,7 @@ def cloud(monkeypatch):
     for k, v in {"AWS_ACCESS_KEY_ID": "testing", "AWS_SECRET_ACCESS_KEY": "testing", "AWS_SESSION_TOKEN": "testing",
                  "AWS_DEFAULT_REGION": "us-east-1"}.items():
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.setattr(jobs_object, "_new_segment", lambda: _JOBS_SEGMENT)
     with mock_aws():
         ddb = boto3.resource("dynamodb", region_name="us-east-1")
         table = ddb.create_table(
@@ -428,6 +505,30 @@ def _client_error(code: str, op: str = "GetItem"):
     from botocore.exceptions import ClientError
 
     return ClientError({"Error": {"Code": code, "Message": code}}, op)
+
+
+def _failure(got: Raised) -> dict:
+    """处置或列举抛出的读写记录失败的整份：异常本身（确切类型与整句）、各个结构化字段、原异常，以及起因是不是原异常。"""
+    error = got.error
+    return {"raised": got, "category": error.category, "run_id": error.run_id,
+            "jobs_object_unavailable": error.jobs_object_unavailable, "write_uncertain": error.write_uncertain,
+            "error": Raised.of(error.error), "caused_by_the_error": error.__cause__ is error.error}
+
+
+def _failed(category: RecordFailure, error: Raised, *, run_id: str | None = _CLOUD_RID, jobs_object_unavailable: bool = False,
+            write_uncertain: bool = False) -> dict:
+    """期望的读写记录失败（`_failure` 的形态）：整句即原异常的整句，起因是原异常。"""
+    return {"raised": Raised(settle.RecordAccessFailed, error.message), "category": category, "run_id": run_id,
+            "jobs_object_unavailable": jobs_object_unavailable, "write_uncertain": write_uncertain, "error": error,
+            "caused_by_the_error": True}
+
+
+def _jobs_object_unreadable(what: str, run_id: str = _CLOUD_RID) -> Raised:
+    """取这个 run 的 jobs 对象失败时读端的原异常：点名 jobs 对象的位置（定义前缀、run 标识与 `cloud` 夹具固定的随机段）与失败的情形 what。"""
+    from gherkai_core.adapters.run_store.jobs_object import JobsObjectUnreadable
+
+    return Raised(JobsObjectUnreadable,
+                  f"读取 run {run_id} 的提交记录里的 job 列表（s3://gherkai-artifacts/definitions/{run_id}/{_JOBS_SEGMENT}.json）失败：{what}")
 
 
 def _raising_once(real, error, *, when=lambda kw: True, nth: int = 1):
@@ -494,8 +595,25 @@ def test_a_corrupted_jobs_object_makes_the_deadline_unreadable_and_nothing_is_wr
     cloud.s3.put_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key(), Body=b"{not json")
     before = cloud.state_item()
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, None)
+    assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, run_id=_CLOUD_RID,
+                                              definition_error=Raised(DefinitionContractError, "提交记录里的 job 列表不是合法的 JSON")))
     assert cloud.state_item() == before
+
+
+# 云端两个 job 的 run（a 在 _NOW 认领、执行中，b 没有启动）的运行态：建出之后的那一份，与按期限结束之后读回的那一份（说明取结束写
+# 说明表里按期限的那一行，结束时刻是判定那一次的墙钟读数）
+_RUNNING_CLOUD_STATE = RunState(
+    run_id=_CLOUD_RID, status=Status.RUNNING, started_at="t0", ended_at=None, high_water_mark=None, message=None, claim_count=1,
+    jobs={"a": JobState(scope_id="a", status=Status.RUNNING, session_id=None, claimed_at="2026-11-21T12:00:00+00:00",
+                        result_id=None, message=None),
+          "b": JobState(scope_id="b", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None)})
+_OVERDUE_CLOUD_STATE = RunState(
+    run_id=_CLOUD_RID, status=Status.ABORTED, started_at="t0", ended_at="2026-11-21T12:00:00+00:00", high_water_mark=None,
+    message=_OVERDUE["run"], claim_count=1,
+    jobs={"a": JobState(scope_id="a", status=Status.ABORTED, session_id=None, claimed_at="2026-11-21T12:00:00+00:00",
+                        result_id=None, message=_OVERDUE["aborted"]),
+          "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                        message=_OVERDUE["skipped"])})
 
 
 def _record_protocol_in_the_head(cloud, value, run_id: str = _CLOUD_RID) -> None:
@@ -504,25 +622,6 @@ def _record_protocol_in_the_head(cloud, value, run_id: str = _CLOUD_RID) -> None
     meta = json.loads(head["meta_json"])
     meta["worker_protocol_version"] = value
     cloud.table.put_item(Item={**head, "meta_json": json.dumps(meta)})
-
-
-def _fields(value):
-    """处置结果按字段展开成可以整份相等比较的形态：嵌套的数据类（边界检查、报告没有生成的原因）同样展开，异常记成
-    `Raised(确切类型, 整句)`（异常对象之间不按内容比较）。"""
-    if isinstance(value, BaseException):
-        return Raised(type(value), str(value))
-    if hasattr(value, "__dataclass_fields__") and not isinstance(value, type):
-        return {name: _fields(getattr(value, name)) for name in value.__dataclass_fields__}
-    return value
-
-
-def _result(outcome: Outcome, reason: Reason, definition: DefinitionRead, **given) -> dict:
-    """一次处置结果的整份字段：给出的字段取 given，其余都是 None。"""
-    fields = {"run_id": given.pop("run_id", None), "outcome": outcome, "reason": reason, "definition": definition, "deadline": None,
-              "definition_error": None, "state_error": None, "boundary": None, "lock": None, "lock_error": None,
-              "report_written": None, "report_missing": None}
-    assert set(given) <= set(fields), given
-    return {**fields, **given}
 
 
 # 运行定义里的 worker_protocol_version 为 null 时读端的原异常（异常的文字只进日志）
@@ -568,18 +667,14 @@ def test_a_null_worker_protocol_leaves_a_local_run_to_its_lock(tmp_path, monkeyp
     if lock == "unavailable":
         _lock_unavailable(monkeypatch)
     before = _state_bytes(root)
-    run = str(root / _RID)
-    boundary = {"verdict": run_dir.Boundary.INSIDE, "requested": run, "checked": run,
-                "fs_type": run_dir.ALLOWED_FILESYSTEMS[sys.platform][0], "unknown_reason": None}
-
     r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=dry_run)
 
-    common = {"run_id": _RID, "definition_error": _NULL_PROTOCOL_ERROR, "boundary": boundary}
+    common = {"run_id": _RID, "definition_error": _NULL_PROTOCOL_ERROR, "boundary": _inside(root)}
     if lock == "held":
         expected = _result(_SKIPPED, Reason.LOCK_HELD, DefinitionRead.MALFORMED, lock=run_dir.LockState.HELD, **common)
     elif lock == "unavailable":
         expected = _result(_SKIPPED, Reason.UNDETERMINED, DefinitionRead.MALFORMED, lock=run_dir.LockState.UNAVAILABLE,
-                           lock_error=Raised(OSError, f"[Errno {errno.ENOLCK}] {os.strerror(errno.ENOLCK)}"), **common)
+                           lock_error=_ENOLCK, **common)
     elif dry_run:
         expected = _result(_WOULD, Reason.ADVANCER_EXITED, DefinitionRead.MALFORMED, lock=run_dir.LockState.ACQUIRED, **common)
     else:
@@ -593,11 +688,7 @@ def test_a_null_worker_protocol_leaves_a_local_run_to_its_lock(tmp_path, monkeyp
     if expected["outcome"] is not _SETTLED:
         assert _state_bytes(root) == before
         return
-    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(RunState(
-        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
-        message=_EXITED["run"], claim_count=1,
-        jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T10:00:00+00:00", message=_EXITED["aborted"]),
-              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])}))
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
@@ -619,12 +710,7 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_the_cloud_settle_p
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
     assert typed(_fields(r)) == typed(_result(_SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID,
                                                 deadline=_PAST, report_written=True))
-    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(RunState(
-        run_id=_CLOUD_RID, status=Status.ABORTED, started_at="t0", ended_at="2026-11-21T12:00:00+00:00",
-        message="已超过允许运行的时间（已记为已结束）", claim_count=1,
-        jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T12:00:00+00:00",
-                            message="这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"),
-              "b": JobState("b", Status.SKIPPED, message="这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）")}))
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(_OVERDUE_CLOUD_STATE)
 
 
 @pytest.mark.parametrize("recorded", [1, 3], ids=["lower", "higher"])
@@ -644,10 +730,26 @@ def test_a_worker_protocol_other_than_this_cli_one_leaves_a_cloud_run_within_the
     assert [o["Key"] for o in listed.get("Contents", [])] == []
 
 
+# 本机两个 job 的 run（a 执行中、b 没有启动）在锁空闲时由处置结束之后读回的整份运行态：run 与 a 记 aborted、b 记 skipped，说明取结束写
+# 说明表里进程已退出的那一行（`_EXITED`），结束时刻是判定那一次的墙钟读数（_NOW）
+_EXITED_STATE = RunState(
+    run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
+    high_water_mark=None, message=_EXITED["run"], claim_count=1,
+    jobs={"a": JobState(scope_id="a", status=Status.ABORTED, session_id=None, claimed_at="2026-11-21T10:00:00+00:00",
+                        result_id=None, message=_EXITED["aborted"]),
+          "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                        message=_EXITED["skipped"])})
+
+
+def _manifest(path: Path) -> object:
+    """报告目录里的 manifest.json（被测代码写下、末尾没有换行）读成的值。"""
+    return json_doc(path.read_bytes().decode("utf-8"), end="")
+
+
 def _record_protocol_in_the_run_meta(root: Path, value: int, run_id: str = _RID) -> None:
     """把本机 run 的 run_meta.json 记下的 worker 协议版本改成 value。"""
     path = root / run_id / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = json_doc(path.read_bytes().decode("utf-8"), end="").value
     d["worker_protocol_version"] = value
     path.write_text(json.dumps(d), encoding="utf-8")
 
@@ -666,10 +768,7 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_a_local_run_be_set
     lock_holder.close_all()
     before = _state_bytes(root)
 
-    run = str(root / _RID)
-    common = {"run_id": _RID, "deadline": _FAR, "lock": run_dir.LockState.ACQUIRED,
-              "boundary": {"verdict": run_dir.Boundary.INSIDE, "requested": run, "checked": run,
-                           "fs_type": run_dir.ALLOWED_FILESYSTEMS[sys.platform][0], "unknown_reason": None}}
+    common = {"run_id": _RID, "deadline": _FAR, "lock": run_dir.LockState.ACQUIRED, "boundary": _inside(root)}
 
     preview = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=True)
     assert typed(_fields(preview)) == typed(_result(_WOULD, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, **common))
@@ -680,12 +779,9 @@ def test_a_worker_protocol_other_than_this_cli_one_still_lets_a_local_run_be_set
     assert typed(_fields(r)) == typed(_result(_SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, report_written=True,
                                                 **common))
     assert (root / _RID / "index.html").is_file()
-    assert json.loads((root / _RID / "manifest.json").read_text(encoding="utf-8"))["run_id"] == _RID
-    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(RunState(
-        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
-        message=_EXITED["run"], claim_count=1,
-        jobs={"a": JobState("a", Status.ABORTED, claimed_at="2026-11-21T10:00:00+00:00", message=_EXITED["aborted"]),
-              "b": JobState("b", Status.SKIPPED, message=_EXITED["skipped"])}))
+    assert _manifest(root / _RID / "manifest.json") == {
+        "schema_version": 1, "run_id": _RID, "created_at": "2026-11-21T12:00:00+00:00", "report_index": []}
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)
 
 
 @pytest.mark.parametrize("how", ["deleted", "access-denied"])
@@ -698,21 +794,20 @@ def test_a_jobs_object_that_cannot_be_fetched_is_a_credentials_failure_that_may_
     else:
         cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("AccessDenied", "GetObject"))
     before = cloud.state_item()
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    failure = raised.value
-    assert failure.category is RecordFailure.CREDENTIALS and failure.jobs_object_unavailable is True
-    assert (failure.run_id, failure.write_uncertain) == (_CLOUD_RID, False)
-    assert cloud.state_item() == before
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    error = _jobs_object_unreadable({"deleted": "对象不存在", "access-denied": "被拒绝访问"}[how])
+    assert (_failure(got), cloud.state_item()) == (
+        _failed(RecordFailure.CREDENTIALS, error, jobs_object_unavailable=True), before)
 
 
 def test_a_throttled_jobs_object_fetch_is_classified_by_its_own_error_without_the_incomplete_record_hint(cloud):
     """取 jobs 对象时得到拒绝访问与「键不存在」之外的错误（S3 的限流）：按原错误归类为限流，不带「jobs 对象取不到」那一项。"""
     cloud.run()
     cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("SlowDown", "GetObject"))
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert raised.value.category is RecordFailure.THROTTLED and raised.value.jobs_object_unavailable is False
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert _failure(got) == _failed(
+        RecordFailure.THROTTLED,
+        _jobs_object_unreadable("An error occurred (SlowDown) when calling the GetObject operation: SlowDown"))
 
 
 @pytest.mark.parametrize("how", ["deleted", "access-denied"])
@@ -729,9 +824,10 @@ def test_a_finished_run_whose_jobs_object_cannot_be_fetched_is_already_finished(
         cloud.s3.get_object = _raising_once(cloud.s3.get_object, _client_error("AccessDenied", "GetObject"))
     before = cloud.state_item()
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
-    assert (r.outcome, r.reason, r.definition, r.deadline) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED,
-                                                                None)
-    assert isinstance(r.definition_error, settle.RecordAccessFailed) and r.definition_error.jobs_object_unavailable is True
+    unreadable = _jobs_object_unreadable({"deleted": "对象不存在", "access-denied": "被拒绝访问"}[how])
+    assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED, run_id=_CLOUD_RID,
+                                              definition_error=Raised(settle.RecordAccessFailed, unreadable.message)))
+    assert _failure(Raised.of(r.definition_error)) == _failed(RecordFailure.CREDENTIALS, unreadable, jobs_object_unavailable=True)
     assert cloud.state_item() == before
 
 
@@ -742,12 +838,12 @@ def test_a_definition_failure_is_still_raised_when_the_state_cannot_be_read_eith
     cloud.s3.delete_object(Bucket="gherkai-artifacts", Key=cloud.jobs_key())
     cloud.table.get_item = _raising_once(cloud.table.get_item, _client_error("ThrottlingException"),
                                          when=lambda kw: kw["Key"]["item_type"] == "STATE")
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
-    assert (raised.value.category, raised.value.jobs_object_unavailable) == (RecordFailure.CREDENTIALS, True)
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    assert _failure(got) == _failed(RecordFailure.CREDENTIALS, _jobs_object_unreadable("对象不存在"),
+                                    jobs_object_unavailable=True)
     cloud.table.delete_item(Key={"run_id": _CLOUD_RID, "item_type": "STATE"})
-    with pytest.raises(settle.RunGone):
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    assert (got, got.error.run_id) == (Raised(settle.RunGone, _CLOUD_RID), _CLOUD_RID)
 
 
 def test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished_without_a_report(cloud):
@@ -758,11 +854,10 @@ def test_an_end_write_resent_by_the_sdk_after_it_took_effect_is_already_finished
     seen = _resend_applied_update(cloud.table.meta.client)
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
     assert seen == [("resent", 1)], "第一次结束写没有被重发，断言会空转"
-    assert (r.outcome, r.reason, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None)
-    state = cloud.writer.load_run_state(_CLOUD_RID)
-    assert (state.status, state.ended_at, state.message) == (Status.ABORTED, instant_to_iso(_NOW), _OVERDUE["run"])
-    listed = cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix=f"reports/{_CLOUD_RID}/")
-    assert not any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
+    assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=_CLOUD_RID,
+                                              deadline=_PAST))
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(_OVERDUE_CLOUD_STATE)
+    assert _report_keys(cloud) == []
 
 
 def test_an_end_write_that_took_effect_then_was_throttled_on_every_resend_is_uncertain(cloud, monkeypatch):
@@ -773,12 +868,14 @@ def test_an_end_write_that_took_effect_then_was_throttled_on_every_resend_is_unc
     cloud.run()
     monkeypatch.setattr(time, "sleep", lambda s: None)  # SDK 重试之间的退避
     seen = _resend_applied_update(cloud.table.meta.client, then_throttle=True)
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
     assert seen[0] == ("resent", 1) and len(seen) > 2, "没有出现「生效、重发、限流到重试用尽」这一先后，断言会空转"
-    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.THROTTLED, True)
-    state = cloud.writer.load_run_state(_CLOUD_RID)
-    assert (state.status, state.ended_at) == (Status.ABORTED, instant_to_iso(_NOW))
+    # 重试的次数是 botocore 对 DynamoDB 的缺省（legacy 重试模式下 10 次尝试）
+    assert _failure(got) == _failed(RecordFailure.THROTTLED, Raised(
+        cloud.table.meta.client.exceptions.ThrottlingException,
+        "An error occurred (ThrottlingException) when calling the UpdateItem operation (reached max retries: 9): "
+        "Rate of requests exceeds the allowed throughput."), write_uncertain=True)
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(_OVERDUE_CLOUD_STATE)
 
 
 def test_a_botocore_error_that_is_a_value_error_is_a_record_failure_not_a_malformed_definition(cloud):
@@ -790,9 +887,9 @@ def test_a_botocore_error_that_is_a_value_error_is_a_record_failure_not_a_malfor
     assert issubclass(UnknownEndpointError, ValueError)
     cloud.table.get_item = _raising_once(cloud.table.get_item, UnknownEndpointError(service_name="dynamodb", region_name="x"),
                                          when=lambda kw: kw["Key"]["item_type"] == "META")
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert raised.value.category is RecordFailure.OTHER
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert _failure(got) == _failed(RecordFailure.OTHER,
+                                    Raised(UnknownEndpointError, "Unable to construct an endpoint for dynamodb in region x"))
 
 
 def _aws_error(name: str, op: str = "UpdateItem"):
@@ -810,6 +907,29 @@ def _aws_error(name: str, op: str = "UpdateItem"):
             "internal": lambda: _client_error("InternalServerError", op)}[name]()
 
 
+def _aws_error_raised(name: str, op: str = "UpdateItem") -> Raised:
+    """`_aws_error(name, op)` 做出的那个异常的确切类型与整句。"""
+    from botocore import exceptions as bx
+    from botocore.exceptions import ClientError
+
+    codes = {"throttled": "ProvisionedThroughputExceededException", "denied": "AccessDeniedException",
+             "missing-table": "ResourceNotFoundException", "internal": "InternalServerError"}
+    if name in codes:
+        return Raised(ClientError, f"An error occurred ({codes[name]}) when calling the {op} operation: {codes[name]}")
+    return {"read-timeout": Raised(bx.ReadTimeoutError, 'Read timeout on endpoint URL: "https://dynamodb"'),
+            "connection-closed": Raised(bx.ConnectionClosedError, 'Connection was closed before we received a valid response from '
+                                                                  'endpoint URL: "https://dynamodb".'),
+            "cannot-connect": Raised(bx.EndpointConnectionError, 'Could not connect to the endpoint URL: "https://dynamodb"'),
+            "credential-refresh": Raised(bx.CredentialRetrievalError, "Error when retrieving credentials from sso: expired"),
+            "no-credentials": Raised(bx.NoCredentialsError, "Unable to locate credentials"),
+            "invalid-parameter": Raised(bx.ParamValidationError, "Parameter validation failed:\nbad")}[name]
+
+
+def _permission_denied(path: Path) -> Raised:
+    """打开 path 没有权限时的 PermissionError：错误号的说明取本平台的。"""
+    return Raised(PermissionError, f"[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: {str(path)!r}")
+
+
 _CATEGORY = {"read-timeout": RecordFailure.OTHER, "connection-closed": RecordFailure.OTHER, "cannot-connect": RecordFailure.OTHER,
              "credential-refresh": RecordFailure.CREDENTIALS, "throttled": RecordFailure.THROTTLED,
              "denied": RecordFailure.CREDENTIALS, "no-credentials": RecordFailure.CREDENTIALS,
@@ -825,10 +945,9 @@ def test_any_failure_of_the_end_write_itself_is_uncertain(cloud, error):
     cloud.run()
     before = cloud.state_item()
     cloud.table.update_item = _raising_once(cloud.table.update_item, _aws_error(error))
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (raised.value.category, raised.value.write_uncertain) == (_CATEGORY[error], True)
-    assert cloud.state_item() == before
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (_failure(got), cloud.state_item()) == (
+        _failed(_CATEGORY[error], _aws_error_raised(error), write_uncertain=True), before)
 
 
 def test_an_end_write_contended_until_its_retries_run_out_is_uncertain(cloud, monkeypatch):
@@ -836,6 +955,7 @@ def test_an_end_write_contended_until_its_retries_run_out_is_uncertain(cloud, mo
     写入竞争，写成与否同样不确定。"""
     import time
 
+    from gherkai_core.adapters.run_store.ddb import RunStateWriteContended
     from gherkai_core.serialize import WRITE_SEQ_KEY
 
     cloud.run()
@@ -848,10 +968,11 @@ def test_an_end_write_contended_until_its_retries_run_out_is_uncertain(cloud, mo
 
     cloud.table.update_item = update_item
     monkeypatch.setattr(time, "sleep", lambda s: None)  # adapter 重读之前的退避
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.CONTENDED, True)
-    assert cloud.writer.load_run_state(_CLOUD_RID).status is Status.RUNNING
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert _failure(got) == _failed(RecordFailure.CONTENDED, Raised(
+        RunStateWriteContended, f"写入运行状态表 gherkai-runs 里 run {_CLOUD_RID} 的状态时，连续 11 次都有同时进行的其他写入先落下，"
+                                "这次没有写成；请稍后重试。"), write_uncertain=True)
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(_RUNNING_CLOUD_STATE)
 
 
 @pytest.mark.parametrize("where", ["read-inside-the-end-write", "reread-after-it-was-not-written"])
@@ -880,9 +1001,8 @@ def test_a_read_failure_within_the_end_write_step_is_uncertain(cloud, monkeypatc
     monkeypatch.setattr(time, "sleep", lambda s: None)
     nth = 2 if where == "read-inside-the-end-write" else 4
     cloud.table.get_item = _raising_once(cloud.table.get_item, _aws_error("throttled", "GetItem"), when=_is_state, nth=nth)
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (raised.value.category, raised.value.write_uncertain) == (RecordFailure.THROTTLED, True)
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert _failure(got) == _failed(RecordFailure.THROTTLED, _aws_error_raised("throttled", "GetItem"), write_uncertain=True)
 
 
 @pytest.mark.parametrize("step, error", [
@@ -899,10 +1019,12 @@ def test_a_failure_before_the_end_write_leaves_the_record_unchanged_and_certain(
     else:
         when = (lambda kw: kw["Key"]["item_type"] == "META") if step == "head" else _is_state
         cloud.table.get_item = _raising_once(cloud.table.get_item, _aws_error(error, "GetItem"), when=when)
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
-    assert raised.value.write_uncertain is False
-    assert cloud.state_item() == before
+    got = outcome(settle.settle_run, cloud.target(), _CLOUD_RID, clock=_fixed_clock(), dry_run=False)
+    if step == "jobs-object":
+        raised = _jobs_object_unreadable(_aws_error_raised(error, "GetObject").message)
+    else:
+        raised = _aws_error_raised(error, "GetItem")
+    assert (_failure(got), cloud.state_item()) == (_failed(_CATEGORY[error], raised), before)
 
 
 def test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_already_finished(cloud):
@@ -920,24 +1042,35 @@ def test_a_run_ended_elsewhere_between_the_read_and_the_cloud_end_write_is_alrea
 
     cloud.table.update_item = update_item
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None)
-    state = cloud.writer.load_run_state(_CLOUD_RID)
-    assert (state.ended_at, state.message) == ("elsewhere", RUN_ENDINGS["settle-advancer-exited"].run_message)
-    listed = cloud.s3.list_objects_v2(Bucket="gherkai-artifacts", Prefix=f"reports/{_CLOUD_RID}/")
-    assert not any(o["Key"].endswith("index.html") for o in listed.get("Contents", []))
+    assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=_CLOUD_RID,
+                                              deadline=_PAST))
+    # 记录是另一方的结束写写下的：进程已退出的那一行，结束时刻是它给的
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(RunState(
+        run_id=_CLOUD_RID, status=Status.ABORTED, started_at="t0", ended_at="elsewhere", high_water_mark=None,
+        message=_EXITED["run"], claim_count=1,
+        jobs={"a": JobState(scope_id="a", status=Status.ABORTED, session_id=None, claimed_at="2026-11-21T12:00:00+00:00",
+                            result_id=None, message=_EXITED["aborted"]),
+              "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                            message=_EXITED["skipped"])}))
+    assert _report_keys(cloud) == []
 
 
 def test_a_report_that_cannot_be_read_or_written_on_the_cloud_is_an_access_failure(cloud):
     """云端处置写成之后写报告得到拒绝访问：处置照样写成，报告没有生成、类别是读写失败并带上原错误（与 explain 对同一情形的说法一样指向
     产物桶里对象的读写权限），不是「别的异常」（ADR 0054 决策七「报告」）。"""
+    from botocore.exceptions import ClientError
+
     cloud.run()
     cloud.s3.put_object = _raising_once(cloud.s3.put_object, _client_error("AccessDenied", "PutObject"),
                                         when=lambda kw: kw["Key"].startswith("reports/"))
     r = settle.settle_run(cloud.target(), _CLOUD_RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.report_written) == (_SETTLED, Reason.PAST_DEADLINE, False)
-    assert r.report_missing.kind is ReportMissing.ACCESS_FAILED and "AccessDenied" in r.report_missing.detail
-    assert "产物桶" in r.report_missing.detail
-    assert cloud.writer.load_run_state(_CLOUD_RID).status is Status.ABORTED
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.PAST_DEADLINE, DefinitionRead.READABLE, run_id=_CLOUD_RID, deadline=_PAST, report_written=False,
+        report_missing={"kind": ReportMissing.ACCESS_FAILED,
+                        "detail": "读写这个 run 的判定明细或报告失败，需要产物桶里这些对象的读写权限："
+                                  "An error occurred (AccessDenied) when calling the PutObject operation: AccessDenied",
+                        "error": Raised(ClientError, "An error occurred (AccessDenied) when calling the PutObject operation: AccessDenied")}))
+    assert typed(cloud.writer.load_run_state(_CLOUD_RID)) == typed(_OVERDUE_CLOUD_STATE)
 
 
 def test_the_cloud_target_lists_only_when_asked_and_checks_the_index_first(cloud):
@@ -946,8 +1079,8 @@ def test_the_cloud_target_lists_only_when_asked_and_checks_the_index_first(cloud
     cloud.run("20261121T120001Z-000001", deadline=_FAR)
     cloud.run("20261121T120002Z-000002")
     assert settle.unfinished_run_ids(cloud.target(listing=True)) == ["20261121T120002Z-000002", "20261121T120001Z-000001"]
-    with pytest.raises(RuntimeError, match="list_index_name"):
-        cloud.target().run_store.list_runs([Status.PENDING], limit=None)
+    assert outcome(cloud.target().run_store.list_runs, [Status.PENDING], limit=None) == Raised(
+        RuntimeError, "本进程的 RunStore 没有配置列举 run 用的索引名，列不出 run（配置缺失：起 RunStore 的地方须注入 list_index_name）")
 
     real_describe = cloud.table.meta.client.describe_table
 
@@ -957,8 +1090,8 @@ def test_the_cloud_target_lists_only_when_asked_and_checks_the_index_first(cloud
         return desc
 
     cloud.table.meta.client.describe_table = without_index
-    with pytest.raises(compose.RunListIndexUnavailable):
-        cloud.target(listing=True)
+    assert outcome(cloud.target, listing=True) == Raised(
+        compose.RunListIndexUnavailable, "runs 表 gherkai-runs 的索引 status_group-run_id-index 不能查询（不存在）")
 
 
 class _ListedStore:
@@ -1002,7 +1135,7 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
 
         def corrupt(run_id, **attrs):
             path = root / run_id / "run_state.json"
-            d = json.loads(path.read_text(encoding="utf-8"))
+            d = json_doc(path.read_bytes().decode("utf-8"), end="").value
             if "job_status" in attrs:
                 d["jobs"][0]["status"] = attrs.pop("job_status")
             path.write_text(json.dumps({**d, **attrs}), encoding="utf-8")
@@ -1024,11 +1157,15 @@ def test_the_runs_to_settle_are_scoped_by_the_run_status_on_both_backends(reques
         grouped_id = "20261121T120004Z-000004"
         cloud.run(grouped_id)
         cloud.table.put_item(Item={**cloud.state_item(grouped_id), "status": "cancelled", "status_group": "aborted"})
-        assert grouped_id not in settle.unfinished_run_ids(target)
+    # 云端那一条状态分组是终态值的不在其中
     assert settle.unfinished_run_ids(target) == [stateless_id, open_id]
     # 给出 run 标识时同一条判断（ADR 0054 决策八「处置的次序」）：不在范围里的那一条给出 already_finished，在范围里的读不出的给出 unreadable
-    given = {rid: settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=True).reason for rid in (ended_id, stateless_id)}
-    assert given == {ended_id: Reason.ALREADY_FINISHED, stateless_id: Reason.UNREADABLE}
+    deadline = _FAR if backend == "local" else _PAST
+    given = {rid: typed(_fields(settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=True))) for rid in (ended_id, stateless_id)}
+    assert given == {
+        ended_id: typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=ended_id, deadline=deadline)),
+        stateless_id: typed(_result(_SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id=stateless_id, deadline=deadline,
+                                    state_error=Raised(CommonPartUnreadable, "run 级状态缺失或不是认得的状态值")))}
 
 
 # ---------- 给出 run 标识的处置读一次运行态，先按 run 级状态判断是否已结束（ADR 0054 决策六末条、决策八「处置的次序」）----------
@@ -1073,7 +1210,7 @@ def _damaged_run(request, tmp_path, lock_holder, backend: str, damage: str, *, f
         if finished:
             assert store.end_run(_RID, RUN_ENDINGS["settle-past-deadline"], ended_at="t") is True
         path = root / _RID / "run_state.json"
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = json_doc(path.read_bytes().decode("utf-8"), end="").value
         _REST_DAMAGE[damage][0](d)
         path.write_text(json.dumps(d), encoding="utf-8")
         local = settle.local_target(root)
@@ -1124,7 +1261,8 @@ def test_a_finished_run_whose_rest_cannot_be_parsed_is_already_finished_after_on
     for dry_run in (True, False):
         reads.clear()
         r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=dry_run)
-        assert (r.outcome, r.reason, r.state_error, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None, None)
+        assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=_RID,
+                                                  deadline=_FAR if backend == "local" else _PAST))
         assert list(reads) == _ONE_STATE_READ[backend], reads
     assert snapshot() == before
 
@@ -1138,9 +1276,12 @@ def test_an_unfinished_run_whose_rest_cannot_be_parsed_stays_unreadable_after_on
     target, reads, snapshot = _damaged_run(request, tmp_path, lock_holder, backend, damage, finished=False)
     before = snapshot()
     r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-    assert (r.outcome, r.reason, list(reads)) == (_SKIPPED, Reason.UNREADABLE, _ONE_STATE_READ[backend])
-    with pytest.raises(type(r.state_error), match=re.escape(str(r.state_error))):
-        target.run_store.load_run_state(_RID)
+    state_error = {"job-status-unknown": Raised(CommonPartUnreadable, "某个 job 的状态缺失或不是认得的状态值"),
+                   "claim-count-not-an-integer": Raised(ValueError, "运行态的 claim_count 须为整数")}[damage]
+    assert (typed(_fields(r)), list(reads)) == (typed(_result(
+        _SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR if backend == "local" else _PAST,
+        state_error=state_error)), _ONE_STATE_READ[backend])
+    assert outcome(target.run_store.load_run_state, _RID) == state_error
     assert snapshot() == before
 
 
@@ -1166,14 +1307,20 @@ def test_a_definition_read_failure_then_a_damaged_state_is_decided_by_the_run_st
     before = snapshot()
     restore = _definition_unreadable(request, tmp_path, backend)
     try:
+        if backend == "local":
+            expected = _failed(RecordFailure.CREDENTIALS, _permission_denied(tmp_path / "reports" / _RID / "run_meta.json"),
+                               run_id=_RID)
+        else:
+            expected = _failed(RecordFailure.CREDENTIALS, _jobs_object_unreadable("对象不存在", _RID),
+                               run_id=_RID, jobs_object_unavailable=True)
         if finished:
             r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-            assert (r.outcome, r.reason, r.definition) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED)
-            assert isinstance(r.definition_error, settle.RecordAccessFailed)
+            assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED, run_id=_RID,
+                                                      definition_error=expected["raised"]))
+            assert _failure(Raised.of(r.definition_error)) == expected
         else:
-            with pytest.raises(settle.RecordAccessFailed) as raised:
-                settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-            assert raised.value.category is RecordFailure.CREDENTIALS and raised.value.write_uncertain is False
+            got = outcome(settle.settle_run, target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert _failure(got) == expected
     finally:
         restore()
     assert (list(reads), snapshot()) == (_ONE_STATE_READ[backend], before)
@@ -1184,12 +1331,18 @@ def test_a_listing_that_cannot_be_read_in_full_is_a_record_failure():
     表或索引不存在，不带 run 标识。"""
     from gherkai_core.adapters.run_store.ddb import RunListingIncomplete
 
-    for error, category in ((RunListingIncomplete("gherkai-runs", 3, 5), RecordFailure.LISTING_INCOMPLETE),
-                            (_client_error("ResourceNotFoundException", "Query"), RecordFailure.RESOURCE_MISSING)):
+    from botocore.exceptions import ClientError
+
+    for error, category, raised in (
+            (RunListingIncomplete("gherkai-runs", 3, 5), RecordFailure.LISTING_INCOMPLETE,
+             Raised(RunListingIncomplete, "读取运行状态表 gherkai-runs 时重试 5 次后仍有 3 个 run 没有读回（通常是读取被限流），"
+                                          "为免给出缺行的清单，这次没有列出；请稍后重试。")),
+            (_client_error("ResourceNotFoundException", "Query"), RecordFailure.RESOURCE_MISSING,
+             Raised(ClientError, "An error occurred (ResourceNotFoundException) when calling the Query operation: "
+                                 "ResourceNotFoundException"))):
         target = settle.SettleTarget(run_store=_ListedStore(error=error), result_store=None, report_store=None, run_dirs=None)
-        with pytest.raises(settle.RecordAccessFailed) as raised:
-            settle.unfinished_run_ids(target)
-        assert (raised.value.category, raised.value.run_id, raised.value.error) == (category, None, error)
+        got = outcome(settle.unfinished_run_ids, target)
+        assert (_failure(got), got.error.error is error) == (_failed(category, raised, run_id=None), True)
 
 
 def _record_errors():
@@ -1279,8 +1432,7 @@ def test_a_run_dir_removed_after_the_state_was_read_is_gone(tmp_path, lock_holde
     target = settle.local_target(root)
     target = replace(target, run_dirs=_InterposedDirs(target.run_dirs, **hooks))
 
-    with pytest.raises(settle.RunGone):
-        settle.settle_run(target, _RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert outcome(settle.settle_run, target, _RID, clock=_fixed_clock(_NOW), dry_run=False) == Raised(settle.RunGone, _RID)
     assert os.listdir(root) == ([] if when != "replaced-by-a-file-after-probe" else [_RID])
     assert not path.is_dir()
 
@@ -1301,8 +1453,8 @@ def test_a_run_dir_removed_in_the_middle_of_the_end_write_is_gone(tmp_path, monk
         return real_mkstemp(*args, **kwargs)
 
     monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
-    with pytest.raises(settle.RunGone):
-        settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
+    assert outcome(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False) == Raised(
+        settle.RunGone, _RID)
     assert os.listdir(root) == []
 
 
@@ -1317,8 +1469,8 @@ def test_a_name_that_is_not_a_run_is_gone(tmp_path, lock_holder, run_id):
     shutil.copytree(root / "20261121T120000Z-ffffff", staging)
     before = sorted(p.relative_to(root) for p in root.rglob("*"))
 
-    with pytest.raises(settle.RunGone):
-        settle.settle_run(settle.local_target(root), run_id, clock=_fixed_clock(_NOW), dry_run=False)
+    got = outcome(settle.settle_run, settle.local_target(root), run_id, clock=_fixed_clock(_NOW), dry_run=False)
+    assert (got, got.error.run_id) == (Raised(settle.RunGone, run_id), run_id)
     assert sorted(p.relative_to(root) for p in root.rglob("*")) == before
 
 
@@ -1333,8 +1485,9 @@ def test_a_state_damaged_between_the_read_and_the_end_write_is_unreadable(tmp_pa
                                                       inside=lambda: state_file.write_bytes(b'{"jobs": ')))
 
     r = settle.settle_run(target, _RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.lock) == (_SKIPPED, Reason.UNREADABLE, run_dir.LockState.ACQUIRED)
-    assert isinstance(r.state_error, ValueError)
+    assert typed(_fields(r)) == typed(_result(
+        _SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
+        lock=run_dir.LockState.ACQUIRED, state_error=Raised(ValueError, "运行态不是合法的 JSON")))
     assert state_file.read_bytes() == b'{"jobs": '
 
 
@@ -1360,8 +1513,6 @@ def test_an_end_write_refused_then_an_unfinished_run_that_cannot_be_read_is_unre
                                                                                        backend):
     """结束写没有写成，随后的重读读到 run 未结束而运行态读不出（jobs 不是容器，公共部分读不出）：给出 unreadable，带的原异常与读完整
     运行态时抛出的相同；不说成已结束，也不说成这个名字下已没有 run。两个后端一样。"""
-    from gherkai_core.serialize import CommonPartUnreadable
-
     if backend == "local":
         root = tmp_path / "reports"
         _make_run(root, lock_holder)
@@ -1380,10 +1531,14 @@ def test_an_end_write_refused_then_an_unfinished_run_that_cannot_be_read_is_unre
     target = replace(target, run_store=_GoneAtTheEndWrite(target.run_store, drop, put))
 
     r = settle.settle_run(target, _RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (r.outcome, r.reason) == (_SKIPPED, Reason.UNREADABLE)
-    assert isinstance(r.state_error, CommonPartUnreadable)
-    with pytest.raises(CommonPartUnreadable, match=re.escape(str(r.state_error))):
-        target.run_store.load_run_state(_RID)
+    unreadable = Raised(CommonPartUnreadable, "job 清单缺失或形态不对")
+    if backend == "local":
+        expected = _result(_SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, state_error=unreadable,
+                           boundary=_inside(tmp_path / "reports"), lock=run_dir.LockState.ACQUIRED)
+    else:
+        expected = _result(_SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id=_RID, deadline=_PAST, state_error=unreadable)
+    assert typed(_fields(r)) == typed(expected)
+    assert outcome(target.run_store.load_run_state, _RID) == unreadable
 
 
 def test_a_run_ended_elsewhere_between_the_read_and_the_end_write_is_already_finished(tmp_path, lock_holder):
@@ -1399,9 +1554,16 @@ def test_a_run_ended_elsewhere_between_the_read_and_the_end_write_is_already_fin
 
     target = replace(target, run_dirs=_InterposedDirs(target.run_dirs, inside=end_elsewhere))
     r = settle.settle_run(target, _RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.report_written) == (_SKIPPED, Reason.ALREADY_FINISHED, None)
-    state = LocalRunStore(root).load_run_state(_RID)
-    assert (state.ended_at, state.message) == ("elsewhere", RUN_ENDINGS["interrupt"].run_message)
+    assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR,
+                                              boundary=_inside(root), lock=run_dir.LockState.ACQUIRED))
+    # 记录是先写成的那一方的：结束写说明表里中断的那一行，结束时刻是它给的
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(RunState(
+        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="elsewhere", high_water_mark=None,
+        message="收到中断信号，余下的 job 不再启动", claim_count=0,
+        jobs={"a": JobState(scope_id="a", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                            message="收到中断信号，本 job 没有启动"),
+              "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                            message="收到中断信号，本 job 没有启动")}))
     assert not (root / _RID / "index.html").exists()
 
 
@@ -1418,9 +1580,14 @@ def test_finished_and_unreadable_runs_are_decided_without_opening_the_run_dir(tm
     dirs = _InterposedDirs(target.run_dirs)
     target = replace(target, run_dirs=dirs)
 
-    reasons = [settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=False).reason
+    results = [typed(_fields(settle.settle_run(target, rid, clock=_fixed_clock(), dry_run=False)))
                for rid in ("20261121T120001Z-000001", "20261121T120002Z-000002", "20261121T120003Z-000003")]
-    assert reasons == [Reason.ALREADY_FINISHED, Reason.UNREADABLE, Reason.OTHER_VERSION]
+    assert results == [
+        typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.READABLE, run_id="20261121T120001Z-000001", deadline=_FAR)),
+        typed(_result(_SKIPPED, Reason.UNREADABLE, DefinitionRead.READABLE, run_id="20261121T120002Z-000002", deadline=_FAR,
+                      state_error=Raised(ValueError, "运行态不是合法的 JSON"))),
+        typed(_result(_SKIPPED, Reason.OTHER_VERSION, DefinitionRead.OTHER_VERSION, run_id="20261121T120003Z-000003",
+                      definition_error=Raised(UnsupportedDefinitionSchema, "提交记录的 run 记录格式版本是 99，本读端读写的是 2")))]
     assert dirs.probed == 0
 
 
@@ -1435,15 +1602,11 @@ def test_a_run_dir_that_cannot_be_opened_is_a_record_access_failure(tmp_path, lo
     before = _state_bytes(root)
     os.chmod(root / _RID, 0o300)
     try:
-        with pytest.raises(settle.RecordAccessFailed) as raised:
-            settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
+        got = outcome(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
     finally:
         os.chmod(root / _RID, 0o700)
-    failure = raised.value
-    assert failure.category is RecordFailure.CREDENTIALS and isinstance(failure.error, PermissionError)
-    assert failure.__cause__ is failure.error and failure.run_id == _RID
-    assert (failure.write_uncertain, failure.jobs_object_unavailable) == (False, False)
-    assert _state_bytes(root) == before
+    assert (_failure(got), _state_bytes(root)) == (
+        _failed(RecordFailure.CREDENTIALS, _permission_denied(root / _RID), run_id=_RID), before)
 
 
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root 不受文件权限限制")
@@ -1465,12 +1628,13 @@ def test_a_definition_that_cannot_be_read_only_counts_when_the_run_is_unfinished
     try:
         if finished:
             r = settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-            assert (r.outcome, r.reason, r.definition) == (_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED)
-            assert isinstance(r.definition_error.error, PermissionError)
+            denied = _failed(RecordFailure.CREDENTIALS, _permission_denied(meta_file), run_id=_RID)
+            assert typed(_fields(r)) == typed(_result(_SKIPPED, Reason.ALREADY_FINISHED, DefinitionRead.ACCESS_FAILED, run_id=_RID,
+                                                      definition_error=denied["raised"]))
+            assert _failure(Raised.of(r.definition_error)) == denied
         else:
-            with pytest.raises(settle.RecordAccessFailed) as raised:
-                settle.settle_run(target, _RID, clock=_fixed_clock(), dry_run=False)
-            assert raised.value.category is RecordFailure.CREDENTIALS
+            got = outcome(settle.settle_run, target, _RID, clock=_fixed_clock(), dry_run=False)
+            assert _failure(got) == _failed(RecordFailure.CREDENTIALS, _permission_denied(meta_file), run_id=_RID)
     finally:
         meta_file.chmod(0o644)
     assert dirs.probed == 0 and _state_bytes(root) == before
@@ -1492,10 +1656,9 @@ def test_a_local_end_write_that_fails_is_uncertain(tmp_path, monkeypatch, lock_h
         raise (PermissionError if error == errno.EACCES else OSError)(error, os.strerror(error))
 
     monkeypatch.setattr(tempfile, "mkstemp", mkstemp)
-    with pytest.raises(settle.RecordAccessFailed) as raised:
-        settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
-    assert (raised.value.category, raised.value.write_uncertain) == (category, True)
-    assert _state_bytes(root) == before
+    got = outcome(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW), dry_run=False)
+    raised = Raised(PermissionError if error == errno.EACCES else OSError, f"[Errno {error}] {os.strerror(error)}")
+    assert (_failure(got), _state_bytes(root)) == (_failed(category, raised, run_id=_RID, write_uncertain=True), before)
 
 
 # ---------- 报告：写成之后按被处置的标识生成，失败隔离在处置之内（ADR 0054 决策七「报告」）----------
@@ -1519,12 +1682,14 @@ def test_the_report_is_written_while_the_lock_is_still_held_and_from_two_clock_r
     t1, t2 = _NOW, _NOW + timedelta(seconds=7)
     r = settle.settle_run(replace(target, report_store=_ProbingReports()), _RID, clock=_fixed_clock(t1, t2),
                           dry_run=False)
-    assert (r.outcome, r.report_written) == (_SETTLED, True)
+    assert typed(_fields(r)) == typed(_result(_SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR,
+                                              boundary=_inside(root), lock=run_dir.LockState.ACQUIRED, report_written=True))
     assert seen == [run_dir.LockState.HELD]
     with run_dir.probe_run_dir(root / _RID) as probe:
         assert probe.lock.state is run_dir.LockState.ACQUIRED
-    assert LocalRunStore(root).load_run_state(_RID).ended_at == instant_to_iso(t1)
-    assert json.loads((root / _RID / "manifest.json").read_text(encoding="utf-8"))["created_at"] == instant_to_iso(t2)
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)  # 结束时刻是 t1
+    assert _manifest(root / _RID / "manifest.json") == {
+        "schema_version": 1, "run_id": _RID, "created_at": "2026-11-21T12:00:07+00:00", "report_index": []}
 
 
 def test_a_copied_run_dir_is_reported_under_its_own_name(tmp_path, lock_holder):
@@ -1537,30 +1702,58 @@ def test_a_copied_run_dir_is_reported_under_its_own_name(tmp_path, lock_holder):
 
     r = settle.settle_run(settle.local_target(root), "20261121T120000Z-000002", clock=_fixed_clock(_NOW, _NOW),
                           dry_run=False)
-    assert (r.outcome, r.report_written) == (_SETTLED, True)
-    manifest = json.loads((root / "20261121T120000Z-000002" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["run_id"] == "20261121T120000Z-000002"
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id="20261121T120000Z-000002", deadline=_FAR,
+        boundary=_inside(root, "20261121T120000Z-000002"), lock=run_dir.LockState.ACQUIRED, report_written=True))
+    assert _manifest(root / "20261121T120000Z-000002" / "manifest.json") == {
+        "schema_version": 1, "run_id": "20261121T120000Z-000002", "created_at": "2026-11-21T12:00:00+00:00", "report_index": []}
     assert _state_bytes(root, "20261121T120000Z-000001") == original
     assert not (root / "20261121T120000Z-000001" / "manifest.json").exists()
 
 
-def test_a_report_that_cannot_be_written_is_a_fact_in_the_result_and_nothing_is_logged(tmp_path, lock_holder, capsys,
+class _RootRecords(logging.Handler):
+    """挂在根 logger 上、不设级别的记录器：记下到达根的每一条记录（级别名、消息，带异常时是它的 `Raised`）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: list[Logged] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        exc = Raised.of(record.exc_info[1]) if record.exc_info and record.exc_info[1] is not None else None
+        self.logged.append(Logged(record.levelname, record.getMessage(), exc))
+
+
+def test_a_report_that_cannot_be_written_is_a_fact_in_the_result_and_nothing_is_logged(tmp_path, monkeypatch, lock_holder,
                                                                                      caplog):
     """写报告失败（manifest.json 的位置被一个目录占着，原子写的改名失败）：处置照样写成，结果里报告没有生成、类别是读写失败、带原
-    异常；不记日志，标准错误上什么都没有（CLI 进程没有配置日志，记下的警告会连同回溯落到终端）。"""
+    异常；不记日志，两条流上什么都没有（CLI 进程没有配置日志，记下的警告会连同回溯落到终端），也没有记录到达根 logger（后端到期结束
+    在推进 Lambda 里调用同一个函数，那里根 logger 上有处理器，到达根的记录都进日志）。"""
     root = tmp_path / "reports"
     _make_run(root, lock_holder)
     lock_holder.close_all()
     (root / _RID / "manifest.json").mkdir()
+    # 根 logger 放到 DEBUG，任何级别的记录都产生出来：向上传播的记录由根上的记录器收下；传不到根、一路上又没有处理器的，落到兜底的
+    # 那一个处理器（它也收 DEBUG）、写到标准错误。记录器为空、标准错误为空即一条都没有记
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(logging.lastResort, "level", logging.DEBUG)
+    records = _RootRecords()
+    logging.getLogger().addHandler(records)
+    try:
+        got = call_exit(settle.settle_run, settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
+    finally:
+        logging.getLogger().removeHandler(records)
 
-    with caplog.at_level("DEBUG"):
-        r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert (r.outcome, r.reason, r.report_written) == (_SETTLED, Reason.ADVANCER_EXITED, False)
-    assert r.report_missing.kind is ReportMissing.ACCESS_FAILED and isinstance(r.report_missing.error, OSError)
-    assert r.report_missing.detail
-    assert LocalRunStore(root).load_run_state(_RID).status is Status.ABORTED
-    assert not (root / _RID / "index.html").exists()
-    assert caplog.records == [] and capsys.readouterr().err == ""
+    # 改名失败的说明里点名原子写的临时文件，它的名字带 tempfile 给的随机段，按要素比
+    manifest = re.escape(str(root / _RID / "manifest.json"))
+    rename_failed = (f"\\[Errno {errno.EISDIR}\\] {re.escape(os.strerror(errno.EISDIR))}: '{manifest}\\.[a-z0-9_]{{8}}\\.tmp' -> "
+                     f"'{manifest}'")
+    assert (typed(_fields(got.value)), got.out, got.err, records.logged) == (typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
+        lock=run_dir.LockState.ACQUIRED, report_written=False,
+        report_missing={"kind": ReportMissing.ACCESS_FAILED, "detail": matching_text(f"读写这个 run 的记录或报告失败：{rename_failed}"),
+                        "error": Raised(IsADirectoryError, matching_text(rename_failed))})), "", "", [])
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)
+    assert sorted(os.listdir(root / _RID)) == [".runstate.lock", "manifest.json", "run_meta.json", "run_state.json"]
 
 
 def test_a_definition_that_does_not_match_the_state_leaves_the_run_settled_without_a_report(tmp_path, lock_holder):
@@ -1569,14 +1762,17 @@ def test_a_definition_that_does_not_match_the_state_leaves_the_run_settled_witho
     _make_run(root, lock_holder)
     lock_holder.close_all()
     path = root / _RID / "run_meta.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = json_doc(path.read_bytes().decode("utf-8"), end="").value
     d["jobs"].append({**d["jobs"][0], "scope_id": "c", "scope_name": "c"})
     path.write_text(json.dumps(d), encoding="utf-8")
 
     r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert (r.outcome, r.report_written, r.report_missing.kind) == (_SETTLED, False, ReportMissing.RECORD_UNREADABLE)
-    assert isinstance(r.report_missing.error, ValueError)
-    assert LocalRunStore(root).load_run_state(_RID).status is Status.ABORTED
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
+        lock=run_dir.LockState.ACQUIRED, report_written=False,
+        report_missing={"kind": ReportMissing.RECORD_UNREADABLE, "detail": f"这个 run 的记录读不出：run {_RID} 的运行态里没有 job 'c'",
+                        "error": Raised(ValueError, f"run {_RID} 的运行态里没有 job 'c'")}))
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)
     assert not (root / _RID / "index.html").exists()
 
 
@@ -1592,9 +1788,12 @@ def test_any_other_failure_while_writing_the_report_is_isolated_too(tmp_path, lo
 
     target = replace(settle.local_target(root), report_store=_Broken())
     r = settle.settle_run(target, _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert (r.outcome, r.report_written, r.report_missing.kind) == (_SETTLED, False, ReportMissing.OTHER)
-    assert "报告模板坏了" in r.report_missing.detail
-    assert LocalRunStore(root).load_run_state(_RID).status is Status.ABORTED
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
+        lock=run_dir.LockState.ACQUIRED, report_written=False,
+        report_missing={"kind": ReportMissing.OTHER, "detail": "生成报告时出错：报告模板坏了",
+                        "error": Raised(RuntimeError, "报告模板坏了")}))
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(_EXITED_STATE)
 
 
 def test_a_named_detail_that_cannot_be_read_leaves_the_run_settled_without_a_report(tmp_path, lock_holder):
@@ -1605,10 +1804,22 @@ def test_a_named_detail_that_cannot_be_read_leaves_the_run_settled_without_a_rep
     lock_holder.close_all()
 
     r = settle.settle_run(settle.local_target(root), _RID, clock=_fixed_clock(_NOW, _NOW), dry_run=False)
-    assert (r.outcome, r.report_written, r.report_missing.kind) == (_SETTLED, False, ReportMissing.DETAIL_MISSING)
-    assert r.report_missing.detail == str(r.report_missing.error)
-    state = LocalRunStore(root).load_run_state(_RID)
-    assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.PASSED, Status.SKIPPED)
+    # 说明就是读端给使用者的那一句
+    missing = (f"run {_RID} 中 job a 的判定明细读不到（标识 0123456789abcdef）：运行记录指向的那一份不在判定明细的存放处，"
+               "可能已被删除")
+    assert typed(_fields(r)) == typed(_result(
+        _SETTLED, Reason.ADVANCER_EXITED, DefinitionRead.READABLE, run_id=_RID, deadline=_FAR, boundary=_inside(root),
+        lock=run_dir.LockState.ACQUIRED, report_written=False,
+        report_missing={"kind": ReportMissing.DETAIL_MISSING, "detail": missing, "error": Raised(NamedDetailMissing, missing)}))
+    # a 由执行结果结束、点名那一份明细，b 由结束写记为没有启动
+    assert typed(LocalRunStore(root).load_run_state(_RID)) == typed(RunState(
+        run_id=_RID, status=Status.ABORTED, started_at="2026-11-21T10:00:00+00:00", ended_at="2026-11-21T12:00:00+00:00",
+        high_water_mark=None,
+        message=_EXITED["run"], claim_count=1,
+        jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id=None, claimed_at="2026-11-21T10:00:00+00:00",
+                            result_id="0123456789abcdef", message=None),
+              "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                            message=_EXITED["skipped"])}))
 
 
 # ---------- 不给 run 标识时处理哪些 run ----------

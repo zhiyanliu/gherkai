@@ -276,7 +276,7 @@ def test_aws_region_row_does_not_fetch_credentials(side, doctor_env, monkeypatch
             ("✗", "aws.identity", True, f"AWS 凭证不可用：Error when retrieving credentials from custom-process: no credentials"
                                         f"{_CREDENTIALS_ORIGIN}"),
             ("·", "backend.reachability", False, "未查：AWS 身份检查未通过"), _PROVIDER]
-    assert (got.code, json_doc(got.out), got.err, list(requests), marker.read_text(encoding="utf-8")) == (
+    assert (got.code, json_doc(got.out), got.err, list(requests), marker.read_bytes().decode("utf-8")) == (
         2, _doc(rows, False), "", [], "asked")
 
 
@@ -730,14 +730,39 @@ options:
 """
 _DOCTOR_LISTING = ("    doctor              自检环境（只读），按参数只查一边：查本机列引擎 worker、steps 目录与 region，查云端列 region、凭证、"
                    "后端资源与数据版本、部署工具链；必修项全过则退出码为 0，任一必修项失败则退出码为 2（可选能力缺失只标 -）")
+_COMMANDS = "{run,plan,submit,status,explain,list-runs,settle-runs,list-engines,doctor,list-deterministic,skill,deploy,destroy}"
+# 终端宽 200 列时 `gherkai --help` 的整份输出
+_TOP_HELP = (
+    f"usage: gherkai [-h] [--version] {_COMMANDS} ...\n"
+    "\n"
+    "解析 .feature → 分组 scope → 调度两个 AI 引擎 → 汇总运行结果（会产生真实 AWS 费用）。\n"
+    "\n"
+    "positional arguments:\n"
+    f"  {_COMMANDS}\n"
+    "    run                 运行一个或多个 .feature\n"
+    "    plan                对 .feature 做用例预检：看 scope/job 分组 + 校验配置，不实际运行（零费用）\n"
+    "    submit              [后台运行] 提交 .feature 到后台运行、立即返回 run_id（提交完就走）\n"
+    "    status              [后台运行] 查一个 run 的进度/结果（--wait 轮询到完成）\n"
+    "    explain             看一个 run 的每步证据：问了 AI 什么、AI 看见了什么、为什么这么判（只读；不表判定，退出码只有 0/2）\n"
+    "    list-runs           列出一个后端里的 run（全部未结束的，加最近几条已结束的），用来找回 run_id；只读\n"
+    "    settle-runs         把执行它的 gherkai 进程已不在（本机后端）、或到了允许运行的时间之后再过 5 分钟仍未结束的 run 记为已结束；"
+    "不给 run_id 时处理这个后端里全部未结束的 run，本机后端另清理建立 run 时中断留下的暂存目录（--dry-run 只判断、不改动）\n"
+    "    list-engines        列出两个引擎在本机能否使用：可用、不可用（附原因）或未定位到 worker（附处置指引），以及 worker 的拉起命令与"
+    "来源；要拉起每个找到的 worker 问一次能力自述\n"
+    f"{_DOCTOR_LISTING}\n"
+    "    list-deterministic  列出指定引擎支持的确定性 step（供 feature 作者复用；零费用）\n"
+    "    skill               装给 AI agent 用的 gherkai agent skill（教它怎么驾驭本工具）\n"
+    "    deploy              [部署方] 部署/更新云端后端\n"
+    "    destroy             [部署方] 拆掉云端后端（数据类资源保留、不随之删）\n"
+    "\n"
+    "options:\n"
+    "  -h, --help            show this help message and exit\n"
+    "  --version             show program's version number and exit\n")
 
 
 def test_doctor_help_says_it_checks_the_one_side_its_arguments_select(monkeypatch):
     """`gherkai doctor --help` 整份输出：`--backend` 的说明写按参数只查一边、查本机也核 region、两个参数不能相抵。`gherkai --help` 的
-    命令清单里 doctor 那一项写同样的意思；顶层帮助的其余各项属别的命令，这里只比 doctor 那一行整行，其余由各命令自己的用例守。终端宽度
-    固定，让说明各占一行。"""
+    命令清单里 doctor 那一项写同样的意思。终端宽度固定，让说明各占一行。"""
     monkeypatch.setenv("COLUMNS", "200")
     assert cli_exit(["doctor", "--help"]) == Exit(0, _DOCTOR_HELP, "")
-    got = cli_exit(["--help"])
-    listing = [line for line in got.out.splitlines() if line.startswith("    doctor ")]
-    assert (got.code, listing, got.err) == (0, [_DOCTOR_LISTING], "")
+    assert cli_exit(["--help"]) == Exit(0, _TOP_HELP, "")

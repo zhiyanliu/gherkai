@@ -27,7 +27,7 @@ from gherkai_core.ports import ResultStore
 from tests.test_stores import _job_def, _sample_run
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import outcome  # noqa: E402
+from _exits import AwsRequest, Raised, aws_requests, json_doc, outcome, typed  # noqa: E402
 
 _ID_A = "00000000000000a1"
 _ID_B = "00000000000000b2"
@@ -91,9 +91,8 @@ def test_saves_round_trip_by_id_with_the_definition_embedded(side):
     ids = {jr.scope_id: f"{n:016x}" for n, jr in enumerate(r.details)}
     for jr in r.details:
         side.store.save_job_result("run-2", ids[jr.scope_id], jr)
-    for jr in r.details:
-        got = side.store.load_job_result("run-2", ids[jr.scope_id])
-        assert got == jr
+    got = [side.store.load_job_result("run-2", ids[jr.scope_id]) for jr in r.details]
+    assert typed(got) == typed(list(r.details))
     assert side.store.load_job_result("run-2", ids["features/wiki.feature:6"]).job.scenarios[0].steps[1].text == "搜索 OpenAI"
 
 
@@ -155,7 +154,7 @@ def test_a_saved_detail_reads_back_whole_as_written(side):
     """存下的一份判定明细读回落盘的整份字节，与逐键写出的字面量相等（两个 adapter 同一形态）：step 级的票数、错误类型、失败原因、产物
     与短路标记，scenario 级与 job 级的产物，会话记录与设备计量都在原位、用原来的键名。"""
     side.store.save_job_result("run-d", _ID_A, _full_detail())
-    assert json.loads(side.raw("run-d", _ID_A)) == _full_detail_record()
+    assert json_doc(side.raw("run-d", _ID_A).decode("utf-8"), end="") == _full_detail_record()
 
 
 def test_reading_a_detail_ignores_keys_it_does_not_know(side):
@@ -179,7 +178,7 @@ def test_reading_a_detail_ignores_keys_it_does_not_know(side):
     for name, record, result_id in (("plain", _full_detail_record(), _ID_A), ("with-unknown", unknown, _ID_B)):
         side.put_raw("run-d", result_id, json.dumps(record, ensure_ascii=False).encode("utf-8"))
         got[name] = outcome(side.store.load_job_result, "run-d", result_id)
-    assert got["with-unknown"] == got["plain"] == _full_detail()
+    assert typed(got) == typed({"plain": _full_detail(), "with-unknown": _full_detail()})
 
 
 def test_two_saves_of_one_job_under_two_ids_stay_apart(side):
@@ -187,8 +186,10 @@ def test_two_saves_of_one_job_under_two_ids_stay_apart(side):
     first, second = _jr("a", Status.PASSED, session="s-1"), _jr("a", Status.FAILED, session="s-2")
     side.store.save_job_result("run-1", _ID_A, first)
     side.store.save_job_result("run-1", _ID_B, second)
-    assert side.store.load_job_result("run-1", _ID_A) == first
-    assert side.store.load_job_result("run-1", _ID_B) == second
+    got = (side.store.load_job_result("run-1", _ID_A), side.store.load_job_result("run-1", _ID_B))
+    # 期望里的两份明细经同一个构造函数：各自读回的那一份另按状态与会话与字面量比，两份分得开
+    assert typed((got, [(g.status, g.session_id) for g in got])) == typed(
+        ((first, second), [(Status.PASSED, "s-1"), (Status.FAILED, "s-2")]))
     assert side.names("run-1") == [f"{_ID_A}.json", f"{_ID_B}.json"]
 
 
@@ -197,7 +198,9 @@ def test_saving_again_under_the_same_id_overwrites(side):
     side.store.save_job_result("run-1", _ID_A, _jr("a", Status.ERROR, session="s-1"))
     later = _jr("a", Status.ERROR, session="s-2")
     side.store.save_job_result("run-1", _ID_A, later)
-    assert side.store.load_job_result("run-1", _ID_A) == later
+    got = side.store.load_job_result("run-1", _ID_A)
+    # 期望经同一个构造函数：读回的是后存的那一份，会话另与字面量比
+    assert typed((got, got.session_id)) == typed((later, "s-2"))
     assert side.names("run-1") == [f"{_ID_A}.json"]
 
 
@@ -218,7 +221,7 @@ def test_the_name_is_the_id_alone_whatever_the_scope_id(side, scope_id):
     jr = _jr(scope_id, Status.FAILED, session="s")
     side.store.save_job_result("run-s", _ID_A, jr)
     assert side.names("run-s") == [f"{_ID_A}.json"]
-    assert side.store.load_job_result("run-s", _ID_A) == jr
+    assert typed(side.store.load_job_result("run-s", _ID_A)) == typed(jr)
 
 
 def test_an_id_that_is_not_a_plain_name_stays_one_segment(side):
@@ -226,7 +229,7 @@ def test_an_id_that_is_not_a_plain_name_stays_one_segment(side):
     odd = "x/y z"
     side.store.save_job_result("run-o", odd, _jr("a"))
     assert side.names("run-o") == [quote(odd, safe="") + ".json"]
-    assert side.store.load_job_result("run-o", odd) == _jr("a")
+    assert typed(side.store.load_job_result("run-o", odd)) == typed(_jr("a"))
 
 
 # ---------- 不提供列举 ----------
@@ -269,35 +272,24 @@ def test_preflight_is_a_local_interface_off_the_three_store_ports():
     assert _public(ResultStoreWithPreflight) == _public(RetryingResultStore)
 
 
-class _RecordingClient:
-    """包住 boto3 的 s3 client，记下 adapter 调用了哪些 client 方法。"""
-
-    def __init__(self, inner) -> None:
-        self._inner = inner
-        self.calls: list[str] = []
-
-    def __getattr__(self, name):
-        attr = getattr(self._inner, name)
-        if not callable(attr):
-            return attr
-
-        def call(*args, **kwargs):
-            self.calls.append(name)
-            return attr(*args, **kwargs)
-        return call
-
-
-def test_s3_store_saves_and_reads_without_listing(aws):
-    """S3 adapter 存一份、按标识取回、取一个不存在的标识，发出的只有 PutObject 与 GetObject，没有列举请求（读明细不需要
-    `s3:ListBucket`）。"""
+def test_s3_store_saves_and_reads_without_listing(aws, monkeypatch):
+    """S3 adapter 存一份、按标识取回、取一个不存在的标识，发出的请求整份比对：只有一次 PutObject 与两次 GetObject，没有列举请求（读
+    明细不需要 `s3:ListBucket`）。"""
     from gherkai_core.adapters.result_store.s3 import S3ResultStore
 
-    client = _RecordingClient(aws["s3"])
-    store = S3ResultStore(client, aws["bucket"])
+    store = S3ResultStore(aws["s3"], aws["bucket"])
+    requests = aws_requests(monkeypatch)
     store.save_job_result("run-1", _ID_A, _jr("a"))
-    assert store.load_job_result("run-1", _ID_A) == _jr("a")
-    assert store.load_job_result("run-1", _ID_B) is None
-    assert client.calls == ["put_object", "get_object", "get_object"]
+    got = (store.load_job_result("run-1", _ID_A), store.load_job_result("run-1", _ID_B))
+    body = ('{"job": {"scope_id": "a", "scope_name": "a", "engine": "midscene", "scenarios": [{"id": "a", "name": "a", "steps": '
+            '[{"index": 0, "keyword": "Given", "text": "\\"https://x\\""}, {"index": 1, "keyword": "When", "text": "搜索 OpenAI"}]}], '
+            '"assertion_votes": 3, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": null}, '
+            '"status": "passed", "duration_ms": null, "total_tokens": null, "total_time_worked_s": null, "session_id": null, '
+            '"error_type": null, "message": null, "report_refs": [], "scenarios": []}')
+    assert typed((got, list(requests))) == typed(((_jr("a"), None), [
+        AwsRequest("s3", "PutObject", {"Bucket": "gherkai-artifacts", "Key": f"run-1/jobs/{_ID_A}.json", "Body": body.encode("utf-8")}),
+        AwsRequest("s3", "GetObject", {"Bucket": "gherkai-artifacts", "Key": f"run-1/jobs/{_ID_A}.json"}),
+        AwsRequest("s3", "GetObject", {"Bucket": "gherkai-artifacts", "Key": f"run-1/jobs/{_ID_B}.json"})]))
 
 
 # ---------- S3 一侧 ----------
@@ -307,10 +299,12 @@ def test_prefix_isolates_runs(aws):
     from gherkai_core.adapters.result_store.s3 import S3ResultStore
 
     store = S3ResultStore(aws["s3"], aws["bucket"], prefix="tenantX/")
-    store.save_job_result("rA", _ID_A, _jr("s", Status.PASSED))
-    store.save_job_result("rB", _ID_A, _jr("s", Status.FAILED))
-    assert store.load_job_result("rA", _ID_A).status == Status.PASSED
-    assert store.load_job_result("rB", _ID_A).status == Status.FAILED
+    passed, failed = _jr("s", Status.PASSED), _jr("s", Status.FAILED)
+    store.save_job_result("rA", _ID_A, passed)
+    store.save_job_result("rB", _ID_A, failed)
+    got = (store.load_job_result("rA", _ID_A), store.load_job_result("rB", _ID_A))
+    # 期望里的两份明细经同一个构造函数：两个 run 各读回自己的那一份，状态另与字面量比
+    assert typed((got, [g.status for g in got])) == typed(((passed, failed), [Status.PASSED, Status.FAILED]))
     listed = aws["s3"].list_objects_v2(Bucket=aws["bucket"], Prefix="tenantX/")
     assert sorted(o["Key"] for o in listed["Contents"]) == [f"tenantX/rA/jobs/{_ID_A}.json", f"tenantX/rB/jobs/{_ID_A}.json"]
 
@@ -322,10 +316,18 @@ def test_s3_load_lets_errors_other_than_no_such_key_through(aws):
 
     from gherkai_core.adapters.result_store.s3 import S3ResultStore
 
-    class _Denying(_RecordingClient):
+    class _Denying:
+        """包住 boto3 的 s3 client：取对象一律回 AccessDenied，别的方法交给原来的 client。"""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
         def get_object(self, **kwargs):
             raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "GetObject")
 
     store = S3ResultStore(_Denying(aws["s3"]), aws["bucket"])
-    with pytest.raises(ClientError, match="AccessDenied"):
-        store.load_job_result("run-1", _ID_A)
+    assert outcome(store.load_job_result, "run-1", _ID_A) == Raised(
+        ClientError, "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied")

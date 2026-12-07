@@ -8,10 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import re
+import sys
+from pathlib import Path
 
 import pytest
 
 from gherkai_runtime import names
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 
 def test_schedule_group_name_carries_the_prefix():
@@ -44,8 +49,8 @@ def test_run_timer_kinds_are_exactly_deadline_and_overdue_and_others_are_rejecte
     assert names.RUN_TIMER_KINDS == ("deadline", "overdue")
     assert (names.RUN_TIMER_DEADLINE, names.RUN_TIMER_OVERDUE) == names.RUN_TIMER_KINDS
     assert names.run_timer_schedule_name("run-1", "deadline") != names.run_timer_schedule_name("run-1", "overdue")
-    with pytest.raises(ValueError, match="种类"):
-        names.run_timer_schedule_name("run-1", "expiry")
+    assert outcome(names.run_timer_schedule_name, "run-1", "expiry") == Raised(
+        ValueError, "run 级定时触发的种类须是 ('deadline', 'overdue') 之一，现在是 'expiry'")
 
 
 def test_the_two_families_do_not_share_a_name_space():

@@ -33,7 +33,8 @@ from gherkai_core.adapters.event_log import SqliteEventLog
 from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import NamedDetailMissing
-from gherkai_core.model import Job, JobResult, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.model import (
+    Job, JobOutcome, JobResult, JobState, RunMeta, RunResult, RunState, Scenario, ScenarioResult, Status, Step)
 from gherkai_core.project import DEADLINE_TIMEOUT_MESSAGE
 from gherkai_core.reconcile import TickOutcome, TickResult, generate_report_from_record, tick, write_report_from_record
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
@@ -43,7 +44,8 @@ from tests.fake_engine import FAR_DEADLINE
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, FileOp, Raised, aws_requests, file_ops, outcome, typed  # noqa: E402
+from _exits import (  # noqa: E402
+    AwsRequest, CallExit, File, FileOp, Raised, aws_requests, call_exit, file_ops, json_doc, matching, outcome, tree, typed)
 
 T0 = datetime(2030, 1, 1, tzinfo=timezone.utc)  # 假墙钟的零点（远早于 FAR_DEADLINE）
 
@@ -682,6 +684,19 @@ def test_proposed_starts_follow_the_definition_order_not_the_stored_order(any_st
     assert launcher.launched == ["a"]
 
 
+def _entry(scope_id: str, status: Status, *, session_id: str | None = "s", claimed_at: str | None = _iso(0),
+           result_id: str | None = None) -> JobState:
+    """期望读回的一个 job，每个字段都写出：执行过的 job 带事件里的会话 s，认领时刻缺省是 T0（假墙钟停在 0 时的认领）。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=claimed_at, result_id=result_id, message=None)
+
+
+def _run_1(*jobs: JobState, status: Status = Status.RUNNING, ended_at: str | None = None, high_water_mark: int,
+           claim_count: int) -> RunState:
+    """期望读回的 run-1 的运行态，每个字段都写出：jobs 按给出的先后；开始时刻是建 run 时的 T0。"""
+    return RunState(run_id="run-1", status=status, jobs={js.scope_id: js for js in jobs}, started_at=_iso(0), ended_at=ended_at,
+                    high_water_mark=high_water_mark, message=None, claim_count=claim_count)
+
+
 def test_verdict_write_failure_fails_tick_before_commit_and_retry_heals(tmp_path, lock_holder):
     """判定真值落库失败 → 异常原样抛出、**未**写终态（job 与 run 仍为 running，不点名）；下一轮 tick（触发源重试）成功落完并写下终态，
     点名的是这一轮存下的那一份。若反过来先写终态再落，失败发生在终态写之后就没有下一轮了。"""
@@ -689,17 +704,16 @@ def test_verdict_write_failure_fails_tick_before_commit_and_retry_heals(tmp_path
     meta, log, store = _setup(tmp_path, "a", lock_holder=lock_holder)
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(), result_store=_RecordingResultStore())
     _done_events(log, "a")
-    with pytest.raises(OSError):
-        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(5),
-             result_store=_RecordingResultStore(seq, fail=True))
-    state = store.load_run_state("run-1")
-    assert (state.status, state.jobs["a"].status, state.jobs["a"].result_id) == (Status.RUNNING, Status.RUNNING, None)
+    assert outcome(tick, "run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(5),
+                   result_store=_RecordingResultStore(seq, fail=True)) == Raised(OSError, "S3 不可达")
+    assert store.load_run_state("run-1") == _run_1(_entry("a", Status.RUNNING), high_water_mark=3, claim_count=1)
     healthy = _RecordingResultStore(seq)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=1, clock=Clock(6),
                 result_store=healthy).outcome is TickOutcome.COMMITTED
-    state = store.load_run_state("run-1")
-    assert [jr.scope_id for jr in healthy.saved] == ["a"] and state.status == Status.PASSED
-    assert state.jobs["a"].result_id == healthy.id_of("a")
+    assert seq == [("verdict", "a", Status.PASSED)]
+    assert store.load_run_state("run-1") == _run_1(
+        _entry("a", Status.PASSED, result_id=healthy.id_of("a")), status=Status.PASSED, ended_at=_iso(6), high_water_mark=3,
+        claim_count=1)
 
 
 class _FailsOnSecondSave(_RecordingResultStore):
@@ -720,20 +734,20 @@ def test_later_verdict_write_failure_leaves_the_run_uncommitted(tmp_path, lock_h
     tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(), result_store=_RecordingResultStore())
     _done_events(log, "a"); _done_events(log, "b", base=10)
     failing = _FailsOnSecondSave(seq)
-    with pytest.raises(OSError):
-        tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(5), result_store=failing)
-    assert [x[0] for x in seq] == ["verdict"]  # 前一个保存了，没有终态写
-    state = store.load_run_state("run-1")
-    assert (state.status, state.jobs["a"].status, state.jobs["b"].status) == (Status.RUNNING, Status.RUNNING, Status.RUNNING)
-    assert (state.jobs["a"].result_id, state.jobs["b"].result_id) == (None, None)
+    assert outcome(tick, "run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(5),
+                   result_store=failing) == Raised(OSError, "S3 不可达")
+    assert seq == [("verdict", "a", Status.PASSED)]  # 前一个保存了，没有终态写
+    assert store.load_run_state("run-1") == _run_1(_entry("a", Status.RUNNING), _entry("b", Status.RUNNING), high_water_mark=12,
+                                                   claim_count=2)
     retry = _RecordingResultStore(seq)
     assert tick("run-1", meta, log, store, FakeLauncher(), max_concurrency=2, clock=Clock(6),
                 result_store=retry).outcome is TickOutcome.COMMITTED
-    assert [x[0] for x in seq] == ["verdict", "verdict", "verdict", "commit"]
-    state = store.load_run_state("run-1")
-    assert state.status == Status.PASSED
-    assert (state.jobs["a"].result_id, state.jobs["b"].result_id) == (retry.id_of("a"), retry.id_of("b"))
-    assert state.jobs["a"].result_id != failing.id_of("a")
+    assert seq == [("verdict", "a", Status.PASSED), ("verdict", "a", Status.PASSED), ("verdict", "b", Status.PASSED),
+                   ("commit", (("a", Status.PASSED), ("b", Status.PASSED)), {"a": retry.id_of("a"), "b": retry.id_of("b")})]
+    assert store.load_run_state("run-1") == _run_1(
+        _entry("a", Status.PASSED, result_id=retry.id_of("a")), _entry("b", Status.PASSED, result_id=retry.id_of("b")),
+        status=Status.PASSED, ended_at=_iso(6), high_water_mark=12, claim_count=2)
+    assert retry.id_of("a") != failing.id_of("a")
 
 
 def test_a_round_that_cannot_save_a_verdict_starts_no_job(any_store, tmp_path):
@@ -746,23 +760,24 @@ def test_a_round_that_cannot_save_a_verdict_starts_no_job(any_store, tmp_path):
     store.clear()
     launcher = FakeLauncher()
 
-    with pytest.raises(OSError):
-        tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(5), result_store=_FailsOnSecondSave())
+    assert outcome(tick, "run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(5),
+                   result_store=_FailsOnSecondSave()) == Raised(OSError, "S3 不可达")
 
     assert store.writes == ["project_state"] and launcher.launched == []
-    state = store.load_run_state("run-1")
-    assert [state.jobs[s].status for s in ("a", "b", "c")] == [Status.RUNNING, Status.RUNNING, Status.PENDING]
-    assert state.status == Status.RUNNING
+    assert store.load_run_state("run-1") == _run_1(
+        _entry("a", Status.RUNNING), _entry("b", Status.RUNNING), _entry("c", Status.PENDING, session_id=None, claimed_at=None),
+        high_water_mark=12, claim_count=2)
 
     healthy = _RecordingResultStore()
     store.clear()
     assert tick("run-1", meta, log, store, launcher, max_concurrency=2, clock=Clock(6),
                 result_store=healthy).outcome is TickOutcome.CONTINUE
-    assert [jr.scope_id for jr in healthy.saved] == ["a", "b"]
+    assert healthy.seq == [("verdict", "a", Status.PASSED), ("verdict", "b", Status.PASSED)]
     assert store.commits == [(("a", Status.PASSED), ("b", Status.PASSED))]
     assert store.writes == ["project_state", "commit_job_states", "try_claim_job"] and launcher.launched == ["c"]
-    state = store.load_run_state("run-1")
-    assert (state.jobs["a"].result_id, state.jobs["b"].result_id) == (healthy.id_of("a"), healthy.id_of("b"))
+    assert store.load_run_state("run-1") == _run_1(
+        _entry("a", Status.PASSED, result_id=healthy.id_of("a")), _entry("b", Status.PASSED, result_id=healthy.id_of("b")),
+        _entry("c", Status.RUNNING, session_id=None, claimed_at=_iso(6)), high_water_mark=12, claim_count=3)
 
 
 # ---------- 按 job 判断快照（ADR 0054 决策二后台推进条「快照」）----------
@@ -1057,9 +1072,39 @@ def _committed_two_job_run(tmp_path, lock_holder):
     return meta, store, rs
 
 
-def test_generating_the_report_raises_each_failure_as_it_is_and_logs_nothing(tmp_path, caplog, lock_holder):
+def _committed_two_job_result(run_meta: RunMeta, ids: dict[str, str]) -> RunResult:
+    """`_committed_two_job_run` 的 run 从记录组装出的结果，每个字段都写出：运行态是 run-1 的（记录里的标识），两个 job 都在 T0 认领、
+    由事件得出 passed、带会话 s，job 的墙钟是 scope_started 到 scope_done 的 2 秒，run 的墙钟是运行态的起止之差 5 秒。run_meta 是交给
+    组装的运行定义，ids 是运行态点名的各 job 的标识。"""
+    state = _run_1(_entry("a", Status.PASSED, result_id=ids["a"]), _entry("b", Status.PASSED, result_id=ids["b"]),
+                   status=Status.PASSED, ended_at=_iso(5), high_water_mark=12, claim_count=2)
+
+    def outcome_of(job: Job) -> JobOutcome:
+        detail = JobResult(
+            job=job, status=Status.PASSED,
+            scenarios=[ScenarioResult(scenario_id=f"{job.scope_id}:1", status=Status.PASSED, steps=[], duration_ms=None, report_refs=())],
+            session_id="s", total_tokens=None, total_time_worked_s=None, duration_ms=2000.0, report_refs=(), error_type=None,
+            message=None, sessions=[], device_observed_s=None, device_observed_missing=None)
+        return JobOutcome(job=job, state=state.jobs[job.scope_id], detail=detail)
+
+    return RunResult(run_meta=run_meta, state=state, jobs=[outcome_of(job) for job in run_meta.jobs], duration_ms=5000.0,
+                     total_tokens=None, total_time_worked_s=None, device_observed_s=None, device_observed_missing=None)
+
+
+def _logging_everything(fn: Callable[..., object]) -> Callable[..., object]:
+    """在真实进程的缺省之上把根 logger 的级别降到 DEBUG 再调用 fn：任何一条日志都按 `logging.basicConfig` 的格式写进标准错误。"""
+
+    def call(*args, **kwargs):
+        logging.basicConfig(level=logging.DEBUG)
+        return fn(*args, **kwargs)
+
+    return call
+
+
+def test_generating_the_report_raises_each_failure_as_it_is_and_logs_nothing(tmp_path, lock_holder):
     """`generate_report_from_record` 不做失败隔离、不记日志：写报告失败、读运行态失败、运行态不存在、被点名的那一份读不到，各以原来的
-    异常抛出，什么报告都没写，日志里没有任何一条；都能读到时写出的报告与推进器那一路（`write_report_from_record`）的相同。"""
+    异常抛出，什么报告都没写，两条流上什么都没有（任何级别的日志都会写到标准错误上）；都能读到时写出的报告与推进器那一路
+    （`write_report_from_record`）的相同。"""
 
     class _Boom:
         def write(self, run_id, result, *, created_at):
@@ -1070,50 +1115,126 @@ def test_generating_the_report_raises_each_failure_as_it_is_and_logs_nothing(tmp
             raise PermissionError(errno.EACCES, "Permission denied")
 
     meta, store, rs = _committed_two_job_run(tmp_path, lock_holder)
+    ids = {sid: js.result_id for sid, js in store.load_run_state("run-1").jobs.items()}
     reports = _Report()
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(OSError) as exc:
-            generate_report_from_record("run-1", meta, store, rs, _Boom(), created_at="t")
-        assert exc.value.errno == errno.ENOSPC
-        with pytest.raises(PermissionError):
-            generate_report_from_record("run-1", meta, _ReadFails(tmp_path), rs, reports, created_at="t")
-        with pytest.raises(FileNotFoundError):
-            generate_report_from_record("run-1", meta, LocalRunStore(tmp_path / "elsewhere"), rs, reports, created_at="t")
-        named = tmp_path / "run-1" / "jobs" / f"{store.load_run_state('run-1').jobs['b'].result_id}.json"
-        saved = named.read_bytes()
-        named.unlink()
-        with pytest.raises(NamedDetailMissing):
-            generate_report_from_record("run-1", meta, store, rs, reports, created_at="t")
-        named.write_bytes(saved)
+    generate = _logging_everything(generate_report_from_record)
+    got = call_exit(generate, "run-1", meta, store, rs, _Boom(), created_at="t")
+    assert (got, got.value.error.errno) == (CallExit(Raised(OSError, f"[Errno {errno.ENOSPC}] No space left on device"), "", ""),
+                                            errno.ENOSPC)
+    assert call_exit(generate, "run-1", meta, _ReadFails(tmp_path), rs, reports, created_at="t") == CallExit(
+        Raised(PermissionError, f"[Errno {errno.EACCES}] Permission denied"), "", "")
+    assert call_exit(generate, "run-1", meta, LocalRunStore(tmp_path / "elsewhere"), rs, reports, created_at="t") == CallExit(
+        Raised(FileNotFoundError, "run run-1 的运行状态不存在，无法生成报告"), "", "")
+    named = tmp_path / "run-1" / "jobs" / f"{ids['b']}.json"
+    saved = named.read_bytes()
+    named.unlink()
+    assert call_exit(generate, "run-1", meta, store, rs, reports, created_at="t") == CallExit(Raised(
+        NamedDetailMissing, f"run run-1 中 job b 的判定明细读不到（标识 {ids['b']}）：运行记录指向的那一份不在判定明细的存放处，可能已被删除"),
+        "", "")
+    named.write_bytes(saved)
     assert reports.written == []
-    assert caplog.records == []
 
     via_advancer = _Report()
-    generate_report_from_record("run-1", meta, store, rs, reports, created_at="t")
+    assert call_exit(generate, "run-1", meta, store, rs, reports, created_at="t") == CallExit(None, "", "")
     write_report_from_record(meta, store, rs, via_advancer, created_at="t")
-    assert reports.written == via_advancer.written and len(reports.written) == 1
+    expected = [("run-1", _committed_two_job_result(meta, ids), "t")]
+    assert (typed(reports.written), typed(via_advancer.written)) == (expected, expected)
+
+
+def _copied_run_page() -> str:
+    """`_committed_two_job_run` 的 run 复制成 copy 之后按 copy 生成的入口页：标识处处是 copy，两个 job 各一棵判定明细树，没有报告产物。"""
+    dot = '<span class="dot" style="background:#1a7f37"></span>'
+    job = ('<div class="job" id="node-j{i}"><div class="jobhd">' + dot + '<code>{sid}</code> <b>passed</b><div class="jobmeta">novaact'
+           ' · 墙钟 2.0s · 会话 <code>s</code></div></div><ul class="scns"><li id="node-j{i}-s0">' + dot + '<span class="scn">{sid}:1</span>'
+           ' passed <span class="t">?</span></li></ul></div>\n')
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh"><head><meta charset="utf-8">\n'
+        "<title>运行报告 copy</title>\n"
+        "<style>\n"
+        "  body { font: 14px/1.5 -apple-system, system-ui, sans-serif; margin: 2rem; color: #1f2328; }\n"
+        "  h1 { font-size: 1.2rem; }\n"
+        "  h2 { font-size: 1rem; margin: 1.4rem 0 .5rem; }\n"
+        "  .summary { padding: .6rem .9rem; border-left: 4px solid #1a7f37; background: #f6f8fa; margin: 1rem 0; }\n"
+        "  .status { font-weight: 700; color: #1a7f37; text-transform: uppercase; }\n"
+        "  .job { margin: .8rem 0; padding: .5rem .8rem; border: 1px solid #e1e4e8; border-radius: 6px; }\n"
+        "  .jobhd b { text-transform: uppercase; font-size: .85em; }\n"
+        "  .jobmeta { color: #57606a; font-size: .85em; margin: .2rem 0 .3rem 1.1rem; }\n"
+        "  ul.scns, ul.steps { list-style: none; padding-left: 1.1rem; margin: .2rem 0; }\n"
+        "  ul.steps { padding-left: 1.6rem; }\n"
+        "  ul.scns li, ul.steps li { padding: .15rem 0; }\n"
+        "  .scn { color: #1f2328; }\n"
+        "  .stp { color: #57606a; }\n"
+        "  .t { color: #8c959f; font-size: .85em; }\n"
+        "  .votes { color: #0969da; font-size: .85em; }\n"
+        "  .err { color: #cf222e; font-size: .85em; }\n"
+        "  .note { color: #57606a; font-size: .85em; }\n"
+        "  .taint { color: #9a6700; font-size: .85em; }\n"
+        "  ul.refs { list-style: none; padding: 0; }\n"
+        "  ul.refs li { padding: .35rem 0; border-bottom: 1px solid #eee; }\n"
+        "  .dot { display: inline-block; width: .6rem; height: .6rem; border-radius: 50%; margin-right: .5rem; vertical-align: middle; }\n"
+        "  .eng { color: #57606a; }\n"
+        "  .kind { color: #8250df; font-size: .85em; }\n"
+        "  code { background: #eff1f3; padding: .1rem .3rem; border-radius: 4px; }\n"
+        "  .empty { color: #57606a; }\n"
+        "  /* 判定明细树 ↔ 产物列表的双向关联：📎（树→产物）、↑（产物→树），点击平滑滚动 + 高亮落点 */\n"
+        "  .clip, .uplink { text-decoration: none; font-size: .85em; }\n"
+        "  .clip { color: #8250df; }\n"
+        "  .uplink { color: #57606a; }\n"
+        "  html { scroll-behavior: smooth; }\n"
+        "  :target { background: #fff8c5; border-radius: 4px; box-shadow: 0 0 0 4px #fff8c5; }\n"
+        "</style></head>\n"
+        "<body>\n"
+        "<h1>运行报告</h1>\n"
+        '<div class="summary">\n'
+        "  <div>run_id: <code>copy</code></div>\n"
+        '  <div>总状态: <span class="status">passed</span> · 墙钟 5.0s · 成本 —</div>\n'
+        "</div>\n"
+        "<h2>判定明细（2 job）</h2>\n"
+        + job.format(i=0, sid="a") + job.format(i=1, sid="b")
+        + "<h2>报告产物（0）——引擎原生产物 + 每个 AI 步骤的证据</h2>\n"
+        '<p class="empty">本次 run 无报告产物（纯确定性步骤既不产引擎报告、也不产 AI 步骤证据；判定明细见上）。</p>\n'
+        "</body></html>\n"
+    )
 
 
 def test_the_report_follows_the_given_run_identifier_not_the_one_in_the_definition(tmp_path, lock_holder):
     """复制出来的 run 目录里，提交记录的标识（原来那个 run 的）与目录名不同：按传入的标识读运行态与判定明细、写报告，报告里写的标识也是
     它；原来那个标识的位置什么都不读、什么都不写。"""
-    import json
     import shutil
 
     from gherkai_core.adapters.report_store.local import LocalReportStore
+
+    class _Recording(LocalReportStore):
+        """照常写报告，另记下每次 write 收到的 (run_id, result, created_at)。"""
+
+        def __init__(self, root) -> None:
+            super().__init__(root)
+            self.written: list = []
+
+        def write(self, run_id, result, *, created_at=""):
+            self.written.append((run_id, result, created_at))
+            return super().write(run_id, result, created_at=created_at)
 
     meta, store, rs = _committed_two_job_run(tmp_path, lock_holder)
     shutil.copytree(tmp_path / "run-1", tmp_path / "copy")
     shutil.rmtree(tmp_path / "run-1")
     copied = store.load_run_meta("copy")
     assert copied.run_id == "run-1"  # 前提：提交记录里是原来那个 run 的标识
+    ids = {sid: js.result_id for sid, js in store.load_run_state("copy").jobs.items()}
+    before = tree(tmp_path)
+    reports = _Recording(tmp_path)
 
-    generate_report_from_record("copy", copied, store, rs, LocalReportStore(tmp_path), created_at="2030-01-01T00:00:09+00:00")
+    generate_report_from_record("copy", copied, store, rs, reports, created_at="2030-01-01T00:00:09+00:00")
 
-    manifest = json.loads((tmp_path / "copy" / "manifest.json").read_text(encoding="utf-8"))
-    assert (manifest["run_id"], manifest["created_at"]) == ("copy", "2030-01-01T00:00:09+00:00")
-    assert "run_id: <code>copy</code>" in (tmp_path / "copy" / "index.html").read_bytes().decode("utf-8")
-    assert not (tmp_path / "run-1").exists()
+    assert typed(reports.written) == [
+        ("copy", _committed_two_job_result(replace(copied, run_id="copy"), ids), "2030-01-01T00:00:09+00:00")]
+    manifest = {"schema_version": 1, "run_id": "copy", "created_at": "2030-01-01T00:00:09+00:00", "report_index": []}
+    assert typed(tree(tmp_path)) == {
+        **before,
+        "copy/manifest.json": matching("<manifest>", lambda f: json_doc(f.data.decode("utf-8"), end="") == manifest),
+        "copy/index.html": File(data=_copied_run_page().encode("utf-8"), mode=None, mtime_ns=None),
+    }
 
 
 # ---------- 补写的超时退出（云端超时处置找不到 task 时；ADR 0034「job timeout」节「`timed_out` 归因链」）----------
@@ -1297,17 +1418,16 @@ def test_a_save_failure_in_the_redo_pass_keeps_what_the_first_pass_wrote(any_sto
     _done_events(log, "a")
     store.clear()
     rs = _CannotSaveB()
-    with pytest.raises(OSError, match="判定存储写不进"):
-        tick("run-1", meta, log, store, _BFails(), max_concurrency=2, clock=Clock(30, 31, 32, 50, 51), result_store=rs)
+    assert outcome(tick, "run-1", meta, log, store, _BFails(), max_concurrency=2, clock=Clock(30, 31, 32, 50, 51),
+                   result_store=rs) == Raised(OSError, "判定存储写不进")
 
-    assert [jr.scope_id for jr in rs.saved] == ["a"]
+    assert rs.seq == [("verdict", "a", Status.PASSED)]
     assert store.writes == ["project_state", "commit_job_states", "try_claim_job", "project_state"]  # 重做那一遍只有投影写
     assert store.commits == [(("a", Status.PASSED),)]
-    state = store.load_run_state("run-1")
-    assert (state.status, state.ended_at) == (Status.RUNNING, None)
-    assert [state.jobs[s].status for s in ("a", "b", "c")] == [Status.PASSED, Status.RUNNING, Status.PENDING]
-    assert state.jobs["b"].claimed_at == _iso(31)
-    assert (state.jobs["a"].result_id, state.jobs["b"].result_id) == (rs.id_of("a"), None)
+    assert store.load_run_state("run-1") == _run_1(
+        _entry("a", Status.PASSED, claimed_at=_iso(1), result_id=rs.id_of("a")),
+        _entry("b", Status.RUNNING, session_id=None, claimed_at=_iso(31)), _entry("c", Status.PENDING, session_id=None, claimed_at=None),
+        high_water_mark=3, claim_count=2)
 
 
 def test_no_writes_and_no_event_reads_in_a_round_that_cannot_read_the_run_state(tmp_path, lock_holder):
@@ -1499,7 +1619,7 @@ def _damage_the_rest_of_an_ended_run(inner) -> object:
 
     if isinstance(inner, LocalRunStore):
         path = inner._root / "run-1" / "run_state.json"
-        d = _json.loads(path.read_text(encoding="utf-8"))
+        d = json_doc(path.read_bytes().decode("utf-8"), end="").value
         d["status"] = "aborted"
         d.pop("jobs")
         path.write_text(_json.dumps(d), encoding="utf-8")
@@ -1538,7 +1658,7 @@ def _damage_the_jobs_of_an_unfinished_run(inner) -> None:
 
     if isinstance(inner, LocalRunStore):
         path = inner._root / "run-1" / "run_state.json"
-        path.write_text(_json.dumps({**_json.loads(path.read_text(encoding="utf-8")), "jobs": "坏了"}), encoding="utf-8")
+        path.write_text(_json.dumps({**json_doc(path.read_bytes().decode("utf-8"), end="").value, "jobs": "坏了"}), encoding="utf-8")
         return
     inner._table.update_item(Key={"run_id": "run-1", "item_type": "STATE"}, UpdateExpression="SET jobs = :v",
                              ExpressionAttributeValues={":v": "坏了"})
@@ -1550,7 +1670,8 @@ def _set_the_claim_count_of_an_unfinished_run(inner) -> None:
 
     if isinstance(inner, LocalRunStore):
         path = inner._root / "run-1" / "run_state.json"
-        path.write_text(_json.dumps({**_json.loads(path.read_text(encoding="utf-8")), "claim_count": "many"}), encoding="utf-8")
+        path.write_text(_json.dumps({**json_doc(path.read_bytes().decode("utf-8"), end="").value, "claim_count": "many"}),
+                        encoding="utf-8")
         return
     inner._table.update_item(Key={"run_id": "run-1", "item_type": "STATE"}, UpdateExpression="SET claim_count = :v",
                              ExpressionAttributeValues={":v": "many"})

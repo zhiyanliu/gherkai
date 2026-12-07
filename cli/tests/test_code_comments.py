@@ -10,12 +10,14 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from _doc_rules import REPO, classify, code_comment_files, comment_units, scan
+from _exits import WorkerExit, process_exit
 
 
 def _rel(p: Path) -> str:
@@ -47,16 +49,15 @@ def test_inline_code_in_comments_is_not_symbolic_shorthand(tmp_path):
     其余规则仍扫注释原文，反引号里的 journey 文件链接照报（本机坐标同理，路径多半写在反引号里）。"""
     src = tmp_path / "sample.py"
     src.write_text("# 参见 `job = 范围`\n# 判据 = 范围\n# 记录见 `docs/journey/0001-sample.md`\n", encoding="utf-8")
-    hits = {(line_no, label) for line_no, label, _ in scan("code", src)}
-    assert hits == {(2, "符号当谓语"), (3, "指向 journey 文件的悬空指针")}
+    assert scan("code", src) == [(3, "指向 journey 文件的悬空指针", "# 记录见 `docs/journey/0001-sample.md`"),
+                                 (2, "符号当谓语", "# 判据 = 范围")]
 
 
 def test_fenced_code_in_docstrings_is_not_symbolic_shorthand(tmp_path):
     """docstring 里围栏代码块中的 `job = 范围` 是代码示例、不报；围栏闭合之后的正文照报。"""
     src = tmp_path / "sample.py"
     src.write_text('"""示例模块。\n\n```python\njob = 范围\n```\n\n判据 = 范围\n"""\n', encoding="utf-8")
-    hits = {(line_no, label) for line_no, label, _ in scan("code", src)}
-    assert hits == {(7, "符号当谓语")}
+    assert scan("code", src) == [(7, "符号当谓语", "判据 = 范围")]
 
 
 @pytest.mark.parametrize("text, hit", [
@@ -73,8 +74,7 @@ def test_colloquial_comment_words_and_their_exemptions(tmp_path, text: str, hit:
     """注释层同事口头语的词形边界：「炸」放行「爆炸」，「真验」连同「真验证」都报、放行「认真验证」。"""
     src = tmp_path / "sample.py"
     src.write_text(text + "\n", encoding="utf-8")
-    labels = {label for _, label, _ in scan("code", src)}
-    assert ("口头语或自造复合词" in labels) is hit
+    assert scan("code", src) == ([(1, "口头语或自造复合词", text)] if hit else [])
 
 
 def test_ts_comment_line_numbers_survive_multiline_template_literals(tmp_path):
@@ -83,20 +83,15 @@ def test_ts_comment_line_numbers_survive_multiline_template_literals(tmp_path):
     source = ("const page = `\n  <main>\n    <h1>标题</h1>\n  </main>`;\n"
               "// 判据 = 范围\n/* 块注释\n   判据 = 范围 */\n")
     src.write_text(source, encoding="utf-8")
-    lines = source.splitlines()
-    units = comment_units(src)
-    assert [line_no for line_no, _ in units] == [5, 6, 7]
-    assert all(text in lines[line_no - 1] for line_no, text in units)
-    hits = {(line_no, label) for line_no, label, _ in scan("code", src)}
-    assert hits == {(5, "符号当谓语"), (7, "符号当谓语")}
+    assert comment_units(src) == [(5, " 判据 = 范围"), (6, " 块注释"), (7, "   判据 = 范围 ")]
+    assert scan("code", src) == [(5, "符号当谓语", "判据 = 范围"), (7, "符号当谓语", "判据 = 范围")]
 
 
 def test_scan_reads_the_given_text_instead_of_the_file(tmp_path):
     """`scan` 给了 text 就扫它、不读文件：提交闸门靠它扫暂存区里的版本，工作区里的内容不影响结论。"""
     src = tmp_path / "sample.py"
     src.write_text("# 干净的注释\n", encoding="utf-8")
-    hits = {(line_no, label) for line_no, label, _ in scan("code", src, text="# 判据 = 范围\n")}
-    assert hits == {(1, "符号当谓语")}
+    assert scan("code", src, text="# 判据 = 范围\n") == [(1, "符号当谓语", "# 判据 = 范围")]
 
 
 def _load_guard_cli():
@@ -118,12 +113,12 @@ def test_staged_mode_scans_the_index_version(tmp_path, monkeypatch):
     (tmp_path / "b.md").unlink()
     guard = _load_guard_cli()
     monkeypatch.setattr(guard, "REPO", tmp_path)
-    assert sorted(guard._staged_targets()) == [(tmp_path / "a.md", None, "暂存的版本\n"),
-                                              (tmp_path / "b.md", None, "暂存后删掉\n")]
+    assert guard._staged_targets() == [(tmp_path / "a.md", None, "暂存的版本\n"),
+                                       (tmp_path / "b.md", None, "暂存后删掉\n")]
 
 
 def test_guard_cli_exits_2_on_its_own_error():
     """命令行入口自身出错（这里是指定的文件不存在）以退出码 2 结束：hook 只在退出码 1 时阻断，工具故障不应被当成命中。"""
-    proc = subprocess.run([sys.executable, str(REPO / "tools" / "doc_rules_check.py"), "docs/no-such-page.md"],
-                          cwd=REPO, capture_output=True, text=True)
-    assert proc.returncode == 2 and "自身出错" in proc.stderr, proc.stderr
+    assert process_exit([sys.executable, str(REPO / "tools" / "doc_rules_check.py"), "docs/no-such-page.md"],
+                        cwd=REPO, env=dict(os.environ)) == WorkerExit(
+        2, "", "doc_rules_check：自身出错（FileNotFoundError: 指定的路径不存在或不是文件：docs/no-such-page.md）\n")

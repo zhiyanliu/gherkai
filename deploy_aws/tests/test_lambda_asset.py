@@ -5,13 +5,13 @@
 （ImportError / zip 臃肿 / 往只读的 site-packages 写）。
 
 **证据边界（绿≠对）**：多数用例用**假**复制源验「摆放规则」；`test_asset_imports_with_only_stdlib_beside_it`
-则用真依赖 + 剥掉 site-packages 的**子进程**真 import 一遍——这一条才验「清单是否完整」（漏传递依赖只有真
+则用真依赖、在 sys.path 只留 asset 与标准库的**子进程**里真 import 一遍——这一条才验「清单是否完整」（漏传递依赖只有真
 import 才看得见，本项目就是这么抓到 gherkin-official 的 `typing_extensions` 漏项的）。
 仍在边界之外：真 zip 打包、Lambda runtime 自带的 boto3、真 handler 被 AWS 调起。
 """
 from __future__ import annotations
 
-import subprocess
+import os
 import sys
 from pathlib import Path
 
@@ -21,6 +21,10 @@ import gherkai_deploy_aws
 from gherkai_deploy_aws import names
 from gherkai_deploy_aws.stack import BackendStack
 from synth_fixture import make_stack
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, WorkerExit, outcome, process_exit  # noqa: E402
 
 # 假源里故意做成**单文件模块**的那一项（真实世界里 typing_extensions 就是 `typing_extensions.py`）——
 # 「包即目录」一刀切会把它判成「找不到」，这个问题实际出现过，故两种形态都要有用例覆盖。
@@ -115,8 +119,10 @@ def test_falls_back_to_tempdir_without_env(tmp_path, monkeypatch):
 
 def test_missing_dependency_fails_loud_naming_it():
     """漏一项 → fail-fast 点名它。静默漏了的后果是 Lambda 运行期 ImportError，要到真起 run 才暴露。"""
-    with pytest.raises(RuntimeError, match="no_such_import_package_xyz"):
-        BackendStack._installed_import_source("no_such_import_package_xyz")
+    assert outcome(BackendStack._installed_import_source, "no_such_import_package_xyz") == Raised(
+        RuntimeError,
+        "Lambda asset 缺依赖 'no_such_import_package_xyz'：当前 venv 里定位不到它。部署须在装了 `gherkai[deploy-aws]` 的同一个环境里"
+        "执行——asset 从已安装包复制，漏一项的后果是 Lambda 运行期 ImportError、要到真起 run 才暴露")
 
 
 def test_source_lookup_handles_both_packages_and_single_file_modules():
@@ -133,11 +139,12 @@ def test_source_lookup_handles_both_packages_and_single_file_modules():
 # ---- 清单完整性（真依赖 + 真 import，跨 mock 边界）----
 
 def test_asset_imports_with_only_stdlib_beside_it(tmp_path, monkeypatch):
-    """把**真** asset 摊出来，在**剥掉 site-packages** 的子进程里 import 一遍。
+    """把**真** asset 摊出来，在 sys.path **只留 asset 与标准库**的子进程里 import 一遍，并逐个比对每个模块取自 asset 里的哪个文件。
 
     这是清单完整性的唯一有效判据：`LAMBDA_ASSET_PACKAGES` 是手写清单，漏掉某个**传递依赖**时上面所有
     「摆放规则」用例照样绿——只有真 import 才会暴露缺失的传递依赖（例如 `gherkin-official` 依赖的 `typing_extensions`）。
-    子进程 + 剥 site-packages 是关键：留着 site-packages 会让漏项从开发机的 venv 里悄悄补上、假绿。
+    子进程 + 只留 asset 与标准库是关键：留着别的目录（site-packages、PYTHONPATH、editable 安装加进来的源码目录）会让漏项从开发机的
+    环境里悄悄补上、假绿。
 
     只 import 不需要 boto3 的那几个模块（boto3 由 Lambda runtime 自带、有意不打进 asset，故本地无从提供）；
     `gherkai_core.parse` 是必测的一个——它是 gherkin → typing_extensions 那条链的入口。
@@ -148,16 +155,30 @@ def test_asset_imports_with_only_stdlib_beside_it(tmp_path, monkeypatch):
     asset = Path(make_stack()._build_lambda_asset())  # 真复制源（不打桩）
 
     probe = "\n".join([
-        "import sys",
-        f"sys.path = [{str(asset)!r}] + [p for p in sys.path if 'site-packages' not in p]",
+        "import os, sys",
+        # sys.path 只留 asset 与解释器自带的标准库目录（在 sys.base_prefix、sys.base_exec_prefix 之下、不是第三方包目录的那几项）。
+        # PYTHONPATH 与 editable 安装加进来的源码目录不在 site-packages 之下，只剔除 site-packages 剔不掉它们
+        "bases = tuple(os.path.realpath(b) + os.sep for b in (sys.base_prefix, sys.base_exec_prefix))",
+        f"sys.path = [{str(asset)!r}] + [p for p in sys.path if p and os.path.realpath(p).startswith(bases)"
+        " and 'site-packages' not in p and 'dist-packages' not in p]",
         "import reconciler, exit_observer",
         # 处置的入口：后端到期结束经它处置，它连带的生命期锁与报告目录的模块同样要在 asset 里
         "import gherkai_core.parse, gherkai_core.reconcile, gherkai_runtime.names, gherkai_runtime.settle",
         "import gherkin, packaging.version, typing_extensions",
         "assert reconciler.TIMEOUT_STOP_SENTINEL",
-        f"assert gherkai_core.parse.__file__.startswith({str(asset)!r}), gherkai_core.parse.__file__",
-        "print('OK')",
+        # 每个模块取自哪里：相对 asset 的路径，取自 asset 之外的会写成 ../ 开头
+        "for m in (reconciler, exit_observer, gherkai_core.parse, gherkai_core.reconcile, gherkai_runtime.names,"
+        " gherkai_runtime.settle, gherkin, packaging.version, typing_extensions):",
+        f"    print(m.__name__, os.path.relpath(m.__file__, {str(asset)!r}))",
     ])
-    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-    assert done.returncode == 0, f"asset 自身 import 不通（清单漏项？）：\n{done.stderr}"
-    assert done.stdout.strip().endswith("OK")
+    # 子进程继承测试进程的整个环境，import 只看探针自己摆的 sys.path；import 不通时标准错误里是那一处的回溯
+    assert process_exit([sys.executable, "-c", probe], env=dict(os.environ)) == WorkerExit(0, (
+        "reconciler reconciler.py\n"
+        "exit_observer exit_observer.py\n"
+        "gherkai_core.parse gherkai_core/parse.py\n"
+        "gherkai_core.reconcile gherkai_core/reconcile.py\n"
+        "gherkai_runtime.names gherkai_runtime/names.py\n"
+        "gherkai_runtime.settle gherkai_runtime/settle.py\n"
+        "gherkin gherkin/__init__.py\n"
+        "packaging.version packaging/version.py\n"
+        "typing_extensions typing_extensions.py\n"), "")

@@ -351,8 +351,7 @@ def test_scan_checks_internal_references_across_the_whole_changelog(tmp_path):
     changelog = tmp_path / "CHANGELOG.md"
     changelog.write_text("# 变更记录\n\n## [Unreleased]\n\n- 新增一项。\n\n## [1.0.0]\n\n- 见 ADR 0039。\n- 跑一遍即可。\n",
                          encoding="utf-8")
-    hits = {(line_no, label) for line_no, label, _ in scan("user-doc", changelog)}
-    assert hits == {(9, "内部指代")}
+    assert scan("user-doc", changelog) == [(9, "内部指代", "- 见 ADR 0039。")]
 
 
 # ── 演示材料的定稿口播稿（ADR 0045 决策六「演示材料的定稿口播稿」条）──────────────────────────────
@@ -385,13 +384,14 @@ def test_final_transcript_exemption_follows_the_manifest_hash(tmp_path):
     manifest.write_text(json.dumps({"narration_sha256": hashlib.sha256(narration.read_bytes()).hexdigest()}),
                         encoding="utf-8")
     assert final_transcript(narration) and wording_scope(narration, narration.read_text(encoding="utf-8")) == ""
-    hits = {(line_no, label) for line_no, label, _ in scan("user-doc", narration)}
-    assert hits == {(5, "内部指代"), (7, "裸 WP 编号"), (9, "退役旧名")}
+    assert scan("user-doc", narration) == [(5, "内部指代", "见 ADR 0039。"), (9, "退役旧名", "打开深链。"),
+                                           (7, "裸 WP 编号", "进度见 WP3。")]
 
     narration.write_text(narration.read_text(encoding="utf-8") + "\n新写的一句。\n", encoding="utf-8")
     assert not final_transcript(narration)
-    labels = {label for _, label, _ in scan("user-doc", narration)}
-    assert {"口头语或自造复合词", "正文箭头", "内部指代", "裸 WP 编号", "退役旧名"} <= labels
+    assert scan("user-doc", narration) == [
+        (5, "内部指代", "见 ADR 0039。"), (3, "口头语或自造复合词", "测试自动跑起来之后，A → B。"), (9, "退役旧名", "打开深链。"),
+        (3, "正文箭头", "测试自动跑起来之后，A → B。"), (7, "裸 WP 编号", "进度见 WP3。")]
 
 
 @pytest.mark.parametrize("flag, label", [("--config", "`--config FILE`"), ("--steps-dir", "`--steps-dir DIR`")])
@@ -441,10 +441,12 @@ def test_troubleshooting_quotes_the_cloud_copyable_command_sentences_as_the_cli_
     quoted = (line.replace(m._status_cmd("RUN", cloud=given, report_dir="d"), "gherkai status …")
               .replace("RUN", "…").replace("（CAUSE）", "（…）"))
     assert f"| `{quoted}`（命令里没有 profile 时，「查看」之后另有一句括号里的提醒，见处置一列） |" in page
-    assert f"「{m._PROFILE_FROM_TERMINAL_REMINDER}」" in page
+    # 命令里没有 profile 时的那句提醒：排障篇引用它，命令行在「查看」之后写出它
+    reminder = "（这条命令没有带 profile，请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，提交时给过 --config 的照样带上）"
+    assert f"「{reminder}」" in page
     bare = compose.resolve_cloud_target(prefix="p-", region="r-1", profile=None)  # 没有给 profile：与引文只差「查看」之后的提醒
     bare_line = m._cloud_create_uncertain("RUN", "CAUSE", target=bare, report_dir="d", tunneled=False)
-    assert f"查看{m._PROFILE_FROM_TERMINAL_REMINDER}；" in bare_line
+    assert f"查看{reminder}；" in bare_line
     assert (bare_line.replace(m._PROFILE_FROM_TERMINAL_REMINDER, "")
             .replace(m._status_cmd("RUN", cloud=bare, report_dir="d"), "gherkai status …")
             .replace("RUN", "…").replace("（CAUSE）", "（…）")) == quoted

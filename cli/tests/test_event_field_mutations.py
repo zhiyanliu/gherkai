@@ -90,12 +90,15 @@ def _pipeline_failures(runner: Runner, label: str, lines, jobs=JOBS) -> list[str
 
 def test_enumeration_is_closed():
     """model 的 Event 联合类型里每种事件在字段表里都有一张表、都有作为落点的基准事件；字段表的每一条路径在某个落点上都给出了值
-    （变异由此落到每个字段上，新增字段而基准没有给出它即失败，提示把它补进基准事件）。"""
+    （变异由此落到每个字段上，新增字段而基准没有给出它即失败，提示把它补进基准事件）。三处的事件种类都与写出的九种相比：新增一种事件
+    时三处与这里一起改。"""
     from typing import get_args
 
     event_types = {t.__dataclass_fields__["type"].default for t in get_args(Event)}
     targets = {(name, target): BASES[name].events[s][i] for name, target in TARGETS for s, i in [BASES[name].targets[target]]}
-    assert {ev["type"] for ev in targets.values()} == set(wire.EVENT_SPECS) == event_types
+    kinds = {"scope_started", "scope_done", "session_opened", "session_closed", "scenario_started", "scenario_done",
+             "step_started", "step_done", "step_skipped"}
+    assert ({ev["type"] for ev in targets.values()}, set(wire.EVENT_SPECS), event_types) == (kinds, kinds, kinds)
     missing = []
     for etype in wire.EVENT_SPECS:
         for path in field_paths(etype):

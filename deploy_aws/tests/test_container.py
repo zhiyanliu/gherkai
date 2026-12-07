@@ -14,7 +14,9 @@ import io
 import json
 import shutil
 import subprocess
+import sys
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -32,12 +34,16 @@ from gherkai_deploy_aws.container import (
     resolve_container_engine,
 )
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import CallExit, Raised, call_exit, json_lines, outcome, typed  # noqa: E402
+
 ECR_REPO = "000000000000.dkr.ecr.us-east-1.amazonaws.com/gherkai-novaact-worker"
 
 # 假 docker：把每次调用（argv + login 的 stdin）追加到 FAKE_DOCKER_LOG，按 FAKE_DOCKER_SPEC 决定 rc/输出。
 # **只有 login 读 stdin**：无条件 read 会在继承 pytest 的 fd 0 时挂住。
 _SHIM = '''#!/usr/bin/env python3
-import json, os, sys
+import json, os, stat, sys
 entry = {"argv": sys.argv[1:], "stdin": None}
 if sys.argv[1:2] == ["login"]:
     entry["stdin"] = sys.stdin.read()
@@ -49,14 +55,17 @@ k2 = " ".join(sys.argv[1:3])
 r = (spec.get(k2 + " --platform") if "--platform" in sys.argv else None) or spec.get(k2) or spec.get(sys.argv[1]) or {}
 # 标准输出是终端时（被测的一方把它接在伪终端上）可用 "stdout_on_terminal" 另给一份输出，照容器引擎在终端里的写法带控制序列
 on_terminal = os.isatty(1) and "stdout_on_terminal" in r
-sys.stdout.write(r["stdout_on_terminal"] if on_terminal else r.get("stdout", ""))
+# 标准输出是管道时（被测的一方自己读它，不让它直通使用者的标准输出）可用 "stdout_on_pipe" 另给一份输出
+on_pipe = stat.S_ISFIFO(os.fstat(1).st_mode) and "stdout_on_pipe" in r
+sys.stdout.write(r["stdout_on_terminal"] if on_terminal else r["stdout_on_pipe"] if on_pipe else r.get("stdout", ""))
 sys.stderr.write(r.get("stderr", ""))
 sys.exit(int(r.get("rc", 0)))
 '''
 
 
 class _Fake:
-    """假 docker 的把手：`engine` 是指着 shim 的 ContainerEngine，`calls` 读回它收到了什么。"""
+    """假 docker 的把手：`engine` 是指着 shim 的 ContainerEngine，`binary` 是 shim 的路径（说明里引擎的名字），`calls` 读回它收到了
+    什么：每次调用一项 `{"argv": [...], "stdin": login 读到的标准输入或 None}`，按先后。"""
 
     def __init__(self, tmp_path, monkeypatch, spec: dict | None = None) -> None:
         script = tmp_path / "fake-docker"
@@ -65,13 +74,14 @@ class _Fake:
         self.log = tmp_path / "calls.jsonl"
         monkeypatch.setenv("FAKE_DOCKER_LOG", str(self.log))
         monkeypatch.setenv("FAKE_DOCKER_SPEC", json.dumps(spec or {}))
-        self.engine = ContainerEngine("docker", binary=str(script))
+        self.binary = str(script)
+        self.engine = ContainerEngine("docker", binary=self.binary)
 
     @property
     def calls(self) -> list[dict]:
         if not self.log.exists():
             return []
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        return json_lines(self.log.read_bytes().decode("utf-8"))
 
 
 def _inspect_spec(**fields) -> dict:
@@ -80,25 +90,32 @@ def _inspect_spec(**fields) -> dict:
 
 # ---------------------------------------------------------------- 引擎选择
 
+def _engine_state(engine) -> tuple:
+    """选出的引擎对象的全部状态：类型与各属性（引擎的名字与可执行文件）。"""
+    return type(engine), vars(engine)
+
+
+DOCKER_ENGINE = (ContainerEngine, {"name": "docker", "binary": "docker"})
+# 要求 podman 时的整句：点名了引擎、说它未实装与现在支持什么（文案是产品面，不带内部机制名）
+PODMAN_UNSUPPORTED = Raised(UnsupportedContainerEngine,
+                            "容器引擎 `podman` 未实装，当前支持：docker。podman 等 docker 兼容引擎尚未支持；需要的话请提 issue。")
+
+
 def test_default_is_docker():
-    assert resolve_container_engine().name == "docker"
+    assert _engine_state(outcome(resolve_container_engine)) == DOCKER_ENGINE
 
 
 def test_env_selects_engine_and_flag_wins(monkeypatch):
     monkeypatch.setenv(CONTAINER_ENGINE_ENV, "docker")
-    assert resolve_container_engine().name == "docker"
+    assert _engine_state(outcome(resolve_container_engine)) == DOCKER_ENGINE
     monkeypatch.setenv(CONTAINER_ENGINE_ENV, "podman")
-    with pytest.raises(UnsupportedContainerEngine):
-        resolve_container_engine()          # env 也照拦
-    assert resolve_container_engine("docker").name == "docker"  # flag 优先于 env
+    assert outcome(resolve_container_engine) == PODMAN_UNSUPPORTED          # env 也照拦
+    assert _engine_state(outcome(resolve_container_engine, "docker")) == DOCKER_ENGINE  # flag 优先于 env
 
 
 def test_unsupported_engine_is_rejected_not_silently_downgraded():
     """`--container-engine podman` **不静默回落 docker**：回落会让人以为自己验过 podman 路径（ADR 0038）。"""
-    with pytest.raises(UnsupportedContainerEngine) as exc:
-        resolve_container_engine("podman")
-    # 文案是产品面（不带内部机制名，判据见 CLAUDE.md「产品面文案不带内部指代」）——断言点名了引擎与「未实装」。
-    assert "podman" in str(exc.value) and "未实装" in str(exc.value)
+    assert outcome(resolve_container_engine, "podman") == PODMAN_UNSUPPORTED
 
 
 # ---------------------------------------------------------------- 推送结果那一行（正确性支点）
@@ -130,10 +147,10 @@ def test_pushed_digest_is_none_without_exactly_one_result_line(lines):
 
 
 def test_target_platform_judgement():
-    assert ImageInfo(exists=True, os="linux", architecture="amd64").matches_target_platform()
-    assert not ImageInfo(exists=True, os="linux", architecture="arm64").matches_target_platform()
-    assert not ImageInfo(exists=True, os="windows", architecture="amd64").matches_target_platform()
-    assert ImageInfo(exists=False).platform == "?/?"
+    assert typed([ImageInfo(exists=True, os="linux", architecture="amd64").matches_target_platform(),
+                  ImageInfo(exists=True, os="linux", architecture="arm64").matches_target_platform(),
+                  ImageInfo(exists=True, os="windows", architecture="amd64").matches_target_platform(),
+                  ImageInfo(exists=False).platform]) == [True, False, False, "?/?"]
 
 
 # ---------------------------------------------------------------- 五动词的命令面（假 docker）
@@ -144,16 +161,17 @@ LABELS = {"gherkai.worker-protocol-version": "2", "gherkai.worker-capabilities":
 def test_inspect_parses_os_arch_and_labels(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, _inspect_spec(
         Os="linux", Architecture="amd64", RepoDigests=[f"{ECR_REPO}@sha256:{'d' * 64}"], Config={"Labels": LABELS}))
-    info = fake.engine.inspect("acme:login")
-    assert info == ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS, multi_platform=False)
-    assert fake.calls[0]["argv"] == ["image", "inspect", "acme:login", "--format", "{{json .}}"]
-    assert len(fake.calls) == 1  # 单平台镜像：顶层字段有值，不再问平台视图
+    assert outcome(fake.engine.inspect, "acme:login") == ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS,
+                                                                    multi_platform=False)
+    # 单平台镜像：顶层字段有值，不再问平台视图
+    assert fake.calls == [{"argv": ["image", "inspect", "acme:login", "--format", "{{json .}}"], "stdin": None}]
 
 
 @pytest.mark.parametrize("config", [{}, {"Config": None}, {"Config": {"Labels": None}}])
 def test_inspect_without_labels_gives_empty_labels(tmp_path, monkeypatch, config):
     fake = _Fake(tmp_path, monkeypatch, _inspect_spec(Os="linux", Architecture="amd64", **config))
-    assert fake.engine.inspect("acme:login").labels == {}
+    assert outcome(fake.engine.inspect, "acme:login") == ImageInfo(exists=True, os="linux", architecture="amd64", labels={},
+                                                                    multi_platform=False)
 
 
 _INDEX_TOP = dict(Os="", Architecture="", RepoDigests=["alpine@sha256:" + "e" * 64], Config={"Labels": {"top": "1"}},
@@ -168,10 +186,11 @@ def test_inspect_multi_platform_index_with_amd64_content_matches(tmp_path, monke
     spec["image inspect --platform"] = {"rc": 0, "stdout": json.dumps(dict(Os="linux", Architecture="amd64",
                                                                           Config={"Labels": LABELS}))}
     fake = _Fake(tmp_path, monkeypatch, spec)
-    info = fake.engine.inspect("alpine:3.20")
-    assert info == ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS, multi_platform=True)
-    assert info.matches_target_platform()
-    assert [c["argv"] for c in fake.calls] == [["image", "inspect", "alpine:3.20", "--format", "{{json .}}"], _PLATFORM_ARGV]
+    info = outcome(fake.engine.inspect, "alpine:3.20")
+    assert typed((info, info.matches_target_platform())) == (
+        ImageInfo(exists=True, os="linux", architecture="amd64", labels=LABELS, multi_platform=True), True)
+    assert fake.calls == [{"argv": ["image", "inspect", "alpine:3.20", "--format", "{{json .}}"], "stdin": None},
+                          {"argv": _PLATFORM_ARGV, "stdin": None}]
 
 
 @pytest.mark.parametrize("view", [
@@ -182,9 +201,9 @@ def test_inspect_multi_platform_index_without_amd64_content_is_rejected_not_an_e
     spec = _inspect_spec(**_INDEX_TOP)
     spec["image inspect --platform"] = view
     fake = _Fake(tmp_path, monkeypatch, spec)
-    info = fake.engine.inspect("alpine:3.20")
-    assert info.exists and info.multi_platform and (info.os, info.architecture) == (None, None)
-    assert not info.matches_target_platform() and info.platform == "?/?" and info.labels == {}
+    info = outcome(fake.engine.inspect, "alpine:3.20")
+    assert typed((info, info.matches_target_platform(), info.platform)) == (
+        ImageInfo(exists=True, os=None, architecture=None, labels={}, multi_platform=True), False, "?/?")
 
 
 def test_inspect_platform_view_other_failure_raises(tmp_path, monkeypatch):
@@ -192,30 +211,27 @@ def test_inspect_platform_view_other_failure_raises(tmp_path, monkeypatch):
     spec = _inspect_spec(**_INDEX_TOP)
     spec["image inspect --platform"] = {"rc": 125, "stderr": "unknown flag: --platform"}
     fake = _Fake(tmp_path, monkeypatch, spec)
-    with pytest.raises(ContainerError, match="unknown flag"):
-        fake.engine.inspect("alpine:3.20")
+    assert outcome(fake.engine.inspect, "alpine:3.20") == Raised(
+        ContainerError, f"`{fake.binary} image inspect alpine:3.20 --platform linux/amd64` 失败（退出码 125）：unknown flag: --platform")
 
 
 def test_inspect_missing_image_is_not_an_error(tmp_path, monkeypatch):
     """「本地没这个镜像」是正常分叉（调用方给专属提示），不是异常。"""
     fake = _Fake(tmp_path, monkeypatch, {"image inspect": {"rc": 1, "stderr": "Error: No such image: x:y"}})
-    assert fake.engine.inspect("x:y") == ImageInfo(exists=False)
+    assert outcome(fake.engine.inspect, "x:y") == ImageInfo(exists=False, os=None, architecture=None, labels={}, multi_platform=False)
 
 
 def test_inspect_other_failure_raises(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"image inspect": {"rc": 1, "stderr": "Cannot connect to the Docker daemon"}})
-    with pytest.raises(ContainerError, match="daemon"):
-        fake.engine.inspect("x:y")
+    assert outcome(fake.engine.inspect, "x:y") == Raised(
+        ContainerError, f"`{fake.binary} image inspect x:y` 失败（退出码 1）：Cannot connect to the Docker daemon")
 
 
 def test_login_password_goes_through_stdin_never_argv(tmp_path, monkeypatch):
     """**密码绝不进 argv**（同机任何进程 `ps` 可见，ECR 令牌 12 小时有效）——`--password-stdin`。"""
     fake = _Fake(tmp_path, monkeypatch)
-    fake.engine.login("reg.example.com", "AWS", "s3cr3t-token")
-    call = fake.calls[0]
-    assert call["argv"] == ["login", "--username", "AWS", "--password-stdin", "reg.example.com"]
-    assert "s3cr3t-token" not in " ".join(call["argv"])
-    assert call["stdin"] == "s3cr3t-token"
+    assert outcome(fake.engine.login, "reg.example.com", "AWS", "s3cr3t-token") is None
+    assert fake.calls == [{"argv": ["login", "--username", "AWS", "--password-stdin", "reg.example.com"], "stdin": "s3cr3t-token"}]
 
 
 def _push_stdout(tag: str = "login", digest: str = D1) -> str:
@@ -225,13 +241,13 @@ def _push_stdout(tag: str = "login", digest: str = D1) -> str:
 
 def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout()}})
-    fake.engine.tag("acme:login", f"{ECR_REPO}:login")
-    fake.engine.push(f"{ECR_REPO}:login")
-    fake.engine.pull("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", platform="linux/amd64")
-    assert [c["argv"] for c in fake.calls] == [
-        ["tag", "acme:login", f"{ECR_REPO}:login"],
-        ["push", f"{ECR_REPO}:login"],
-        ["pull", "--platform", "linux/amd64", "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"],
+    assert outcome(fake.engine.tag, "acme:login", f"{ECR_REPO}:login") is None
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, _push_stdout(), "")
+    assert call_exit(fake.engine.pull, "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", platform="linux/amd64") == CallExit(None, "", "")
+    assert fake.calls == [
+        {"argv": ["tag", "acme:login", f"{ECR_REPO}:login"], "stdin": None},
+        {"argv": ["push", f"{ECR_REPO}:login"], "stdin": None},
+        {"argv": ["pull", "--platform", "linux/amd64", "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"], "stdin": None},
     ]
 
 
@@ -239,24 +255,21 @@ def test_tag_of_a_missing_local_image_raises_its_own_error(tmp_path, monkeypatch
     """本机没有源引用：真 docker 以退出码 1 结束、标准错误是「Error response from daemon: No such image: <引用>」（overlay2 与 containerd
     两种镜像存储下相同）→ `LocalImageNotFound`，调用方据此给「本地找不到镜像」的说明。"""
     fake = _Fake(tmp_path, monkeypatch, {"tag": {"rc": 1, "stderr": "Error response from daemon: No such image: acme:nope\n"}})
-    with pytest.raises(LocalImageNotFound) as exc:
-        fake.engine.tag("acme:nope", f"{ECR_REPO}:login")
-    assert "acme:nope" in str(exc.value)
+    assert outcome(fake.engine.tag, "acme:nope", f"{ECR_REPO}:login") == Raised(
+        LocalImageNotFound, f"本机没有镜像 acme:nope（`{fake.binary} tag` 报：Error response from daemon: No such image: acme:nope）")
 
 
 def test_tag_other_failure_is_a_plain_container_error(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"tag": {"rc": 1, "stderr": "Cannot connect to the Docker daemon"}})
-    with pytest.raises(ContainerError, match="daemon") as exc:
-        fake.engine.tag("acme:login", f"{ECR_REPO}:login")
-    assert not isinstance(exc.value, LocalImageNotFound)
+    # 确切的类型是 ContainerError 本身，不是 LocalImageNotFound
+    assert outcome(fake.engine.tag, "acme:login", f"{ECR_REPO}:login") == Raised(
+        ContainerError, f"`{fake.binary} tag acme:login {ECR_REPO}:login` 失败（退出码 1）：Cannot connect to the Docker daemon")
 
 
-def test_push_returns_the_digest_of_the_result_line_and_still_shows_the_output(tmp_path, monkeypatch, capsys):
+def test_push_returns_the_digest_of_the_result_line_and_still_shows_the_output(tmp_path, monkeypatch):
     """push 捕获推送输出取摘要，同时照样逐行显示给使用者（标准输出与标准错误都转出去）。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D2), "stderr": "a warning\n"}})
-    assert fake.engine.push(f"{ECR_REPO}:login") == D2
-    shown = capsys.readouterr()
-    assert shown.out == _push_stdout(digest=D2) and shown.err == "a warning\n"
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D2, _push_stdout(digest=D2), "a warning\n")
 
 
 @pytest.mark.parametrize("stdout", [
@@ -268,15 +281,16 @@ def test_push_without_exactly_one_result_line_raises(tmp_path, monkeypatch, stdo
     """以 0 退出、输出里没有恰好一行这次推送的推送结果 → `PushDigestNotFound`，说明写明执行了哪条命令、要找的是哪种形态的一行、没有
     从推送输出里取到摘要，以这一句结束（push-worker 在它之后接上没有注册、没有写记录）。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": stdout}})
-    with pytest.raises(PushDigestNotFound) as exc:
-        fake.engine.push(f"{ECR_REPO}:login")
-    assert str(exc.value) == _digest_not_found(fake, f"{ECR_REPO}:login", "login")
+    # 推送输出照样转给使用者，之后才判定取不到摘要
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
+        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), stdout, "")
 
 
-def _digest_not_found(fake: "_Fake", ref: str, tag: str) -> str:
-    """推送输出里取不到摘要时 `PushDigestNotFound` 的整句（写出样例，不取自被测的代码）。"""
-    return (f"`{fake.engine.binary} push {ref}` 以 0 结束，但输出里没有恰好一行「{tag}: digest: sha256:<64 位十六进制> size: <字节数>」"
-            f"形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。")
+def _digest_not_found(fake: "_Fake", ref: str, tag: str) -> Raised:
+    """推送输出里取不到摘要时抛出的 `PushDigestNotFound` 与它的整句（写出样例，不取自被测的代码）。"""
+    return Raised(PushDigestNotFound,
+                  f"`{fake.binary} push {ref}` 以 0 结束，但输出里没有恰好一行「{tag}: digest: sha256:<64 位十六进制> size: <字节数>」"
+                  f"形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。")
 
 
 def _terminal_push_output(*, tag: str = "login", digest: str, result_lead: str = "") -> str:
@@ -298,26 +312,21 @@ def _terminal_push_output(*, tag: str = "login", digest: str, result_lead: str =
     # 结果行与前面的进度文字在同一个换行段里、以回车隔开（原地改写）：按回车与换行切开之后才是结果行
     pytest.param("进度文字\r", id="carriage_return_inside_the_line"),
 ])
-def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, capsys,
-                                                                                           result_lead):
+def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, result_lead):
     """使用者的标准输出是终端时，容器引擎的标准输出接在伪终端上（它照在终端里那样输出进度）：转给使用者的是它输出的原样，连同控制
     序列；摘要取自同一份输出：去掉控制序列、按回车与换行切开之后的结果行。标准错误照旧转出去。"""
     shown_on_terminal = _terminal_push_output(digest=D2, result_lead=result_lead)
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": "容器引擎没有看到终端\n", "stderr": "a warning\n",
                                                   "stdout_on_terminal": shown_on_terminal}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    assert fake.engine.push(f"{ECR_REPO}:login") == D2
-    shown = capsys.readouterr()
-    assert shown.out == shown_on_terminal.replace("\n", "\r\n") and shown.err == "a warning\n"
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D2, shown_on_terminal.replace("\n", "\r\n"), "a warning\n")
 
 
-def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch, capsys):
-    """使用者的标准输出不是终端时（测试进程即如此），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份。"""
+def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch):
+    """使用者的标准输出不是终端时（`call_exit` 把它接在一个文件上），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
                                                   "stdout_on_terminal": _terminal_push_output(digest=D2)}})
-    assert container._output_goes_to_a_terminal() is False
-    assert fake.engine.push(f"{ECR_REPO}:login") == D1
-    assert capsys.readouterr().out == _push_stdout(digest=D1)
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, _push_stdout(digest=D1), "")
 
 
 @pytest.mark.parametrize("output", [
@@ -329,9 +338,8 @@ def test_push_on_a_terminal_without_exactly_one_result_line_raises(tmp_path, mon
     """伪终端下同一条规则：以 0 退出而去掉控制序列之后没有恰好一行这次推送的结果 → `PushDigestNotFound`，与接管道时同一句。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout_on_terminal": output}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    with pytest.raises(PushDigestNotFound) as exc:
-        fake.engine.push(f"{ECR_REPO}:login")
-    assert str(exc.value) == _digest_not_found(fake, f"{ECR_REPO}:login", "login")
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
+        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), output.replace("\n", "\r\n"), "")
 
 
 class _TerminalStdout(io.StringIO):
@@ -366,50 +374,57 @@ def test_push_failure_on_a_terminal_raises_container_error_with_the_engines_word
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1, "stdout_on_terminal": "5f70bf18a086: Preparing \n",
                                                   "stderr": "denied: not authorized to perform ecr:InitiateLayerUpload\n"}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    with pytest.raises(ContainerError, match="退出码 1.*denied: not authorized") as exc:
-        fake.engine.push(f"{ECR_REPO}:login")
-    assert not isinstance(exc.value, PushDigestNotFound)
+    # 确切的类型是 ContainerError 本身，不是 PushDigestNotFound
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
+        Raised(ContainerError, f"`{fake.binary} push {ECR_REPO}:login` 失败（退出码 1）："
+                               "denied: not authorized to perform ecr:InitiateLayerUpload"),
+        "5f70bf18a086: Preparing \r\n", "denied: not authorized to perform ecr:InitiateLayerUpload\n")
 
 
 def test_push_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1, "stderr": "denied: not authorized to perform ecr:InitiateLayerUpload\n"}})
-    with pytest.raises(ContainerError, match="退出码 1.*denied: not authorized") as exc:
-        fake.engine.push(f"{ECR_REPO}:login")
-    assert not isinstance(exc.value, PushDigestNotFound)
+    # 确切的类型是 ContainerError 本身，不是 PushDigestNotFound
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
+        Raised(ContainerError, f"`{fake.binary} push {ECR_REPO}:login` 失败（退出码 1）："
+                               "denied: not authorized to perform ecr:InitiateLayerUpload"),
+        "", "denied: not authorized to perform ecr:InitiateLayerUpload\n")
 
 
 def test_pull_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
     """拉取失败的说明带容器引擎的原话（部署同步基础镜像时，说明给出拉的是哪一份与这句原话、不断定原因）。"""
     fake = _Fake(tmp_path, monkeypatch, {"pull": {"rc": 1, "stderr": "Error response from daemon: manifest unknown\n"}})
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0"
-    with pytest.raises(ContainerError) as exc:
-        fake.engine.pull(ref, platform="linux/amd64")
-    assert str(exc.value) == (f"`{fake.engine.binary} pull --platform linux/amd64 {ref}` 失败（退出码 1）："
-                              f"Error response from daemon: manifest unknown")
+    assert call_exit(fake.engine.pull, ref, platform="linux/amd64") == CallExit(
+        Raised(ContainerError, f"`{fake.binary} pull --platform linux/amd64 {ref}` 失败（退出码 1）："
+                               f"Error response from daemon: manifest unknown"),
+        "", "Error response from daemon: manifest unknown\n")
 
 
-def test_pull_shows_both_output_streams_to_the_user(tmp_path, monkeypatch, capfd):
-    """拉取成功时容器引擎的两条输出都显示给使用者：标准输出直通终端，标准错误逐行转出（同时留下，失败时作说明里的原话）。"""
+def test_pull_shows_both_output_streams_to_the_user(tmp_path, monkeypatch):
+    """拉取成功时容器引擎的两条输出都显示给使用者：标准输出直通终端，标准错误逐行转出（同时留下，失败时作说明里的原话）。直通时容器
+    引擎的标准输出就是使用者的那一个（`call_exit` 接在一个文件上）；假 docker 的标准输出是管道时给出另一份输出，接成管道即照得出。"""
     fake = _Fake(tmp_path, monkeypatch, {"pull": {"rc": 0, "stdout": "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n",
+                                                  "stdout_on_pipe": "容器引擎的标准输出是管道\n",
                                                   "stderr": "a warning from the engine\n"}})
-    fake.engine.pull("ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0", platform="linux/amd64")
-    shown = capfd.readouterr()
-    assert shown.out == "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n"
-    assert shown.err == "a warning from the engine\n"
+    assert call_exit(fake.engine.pull, "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0", platform="linux/amd64") == CallExit(
+        None, "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n", "a warning from the engine\n")
 
 
 def test_probe_reports_missing_binary_without_raising():
-    msg = ContainerEngine("docker", binary="definitely-not-a-container-engine").probe()
-    assert msg and "找不到容器引擎" in msg
+    assert outcome(ContainerEngine("docker", binary="definitely-not-a-container-engine").probe) == (
+        "找不到容器引擎 `definitely-not-a-container-engine`：push-worker 与 deploy 同步基础镜像都要用它推/拉。装好后重试。")
 
 
 # ---------------------------------------------------------------- 真 docker（mock 不出来的引擎形态）
+
+# 下面几处执行 docker 只为查看真引擎是否可用、准备与删除测试镜像，只看退出码，输出接空设备（拉取的进度每次不同）；docker build 例外：
+# 构建失败时要用它的输出写失败说明
 
 def _docker_ok() -> bool:
     if shutil.which("docker") is None:
         return False
     return subprocess.run(["docker", "version", "--format", "{{.Server.Version}}"],
-                          capture_output=True).returncode == 0
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 real_docker = pytest.mark.skipif(not _docker_ok(), reason="需要可用的 docker daemon（真引擎事实，非纯逻辑）")
@@ -425,7 +440,8 @@ _TEST_LABELS = {"gherkai.worker-protocol-version": "7",
 
 def _has_local_content(ref: str, platform: str) -> bool:
     """本机的镜像存储里有没有这个引用在指定平台上的内容（`docker image inspect --platform`；引擎不认这个选项时按没有处理）。"""
-    return subprocess.run(["docker", "image", "inspect", "--platform", platform, ref], capture_output=True).returncode == 0
+    return subprocess.run(["docker", "image", "inspect", "--platform", platform, ref],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 @pytest.fixture(scope="module")
@@ -440,7 +456,8 @@ def labelled_image():
     repo = f"gherkai-test-labelled-{nonce}"
     ref = f"{repo}:dev"
     assert subprocess.run(["docker", "pull", "--platform", TARGET_PLATFORM, _LABELLED_BASE],
-                          capture_output=True).returncode == 0, f"拉 {TARGET_PLATFORM} 的 {_LABELLED_BASE} 失败（需要网络）"
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, \
+        f"拉 {TARGET_PLATFORM} 的 {_LABELLED_BASE} 失败（需要网络）"
     labels = "".join(f"LABEL {k}={json.dumps(v)}\n" for k, v in _TEST_LABELS.items())
     dockerfile = f"FROM {_LABELLED_BASE}\n{labels}LABEL gherkai.test.nonce={nonce}\n"
     built = subprocess.run(["docker", "build", "--platform", TARGET_PLATFORM, "-t", ref, "-"],
@@ -449,7 +466,7 @@ def labelled_image():
     try:
         yield repo, ref
     finally:
-        subprocess.run(["docker", "image", "rm", "-f", ref], capture_output=True)
+        subprocess.run(["docker", "image", "rm", "-f", ref], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 @real_docker
@@ -466,16 +483,17 @@ def test_real_labels_are_read_from_the_tagged_target_ref(labelled_image):
         assert info.exists and info.matches_target_platform(), info
         assert {k: info.labels.get(k) for k in _TEST_LABELS} == _TEST_LABELS, info.labels
     finally:
-        subprocess.run(["docker", "image", "rm", target], capture_output=True)
+        subprocess.run(["docker", "image", "rm", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 @real_docker
 def test_real_tag_of_a_missing_local_image_raises_local_image_not_found():
     """本机没有源引用时 `docker tag` 以退出码 1 结束、报 `No such image`：`tag` 抛 `LocalImageNotFound`（push-worker 据此说本地找不到
-    镜像）。overlay2 与 containerd 两种镜像存储下相同（Docker 29 上实测）。"""
+    镜像）。overlay2 与 containerd 两种镜像存储下相同（Docker 29 上实测）：标准错误是 `Error response from daemon: No such image:
+    <引用>`，说明里带的就是这一句。"""
     missing = f"gherkai-test-missing-{uuid.uuid4().hex[:12]}:dev"
-    with pytest.raises(LocalImageNotFound):
-        resolve_container_engine().tag(missing, f"{ECR_REPO}:test-only-missing")
+    assert outcome(resolve_container_engine().tag, missing, f"{ECR_REPO}:test-only-missing") == Raised(
+        LocalImageNotFound, f"本机没有镜像 {missing}（`docker tag` 报：Error response from daemon: No such image: {missing}）")
 
 
 @real_docker
@@ -488,7 +506,7 @@ def test_real_arm64_image_is_rejected_by_the_platform_gate():
     """
     engine = resolve_container_engine()
     assert subprocess.run(["docker", "pull", "--platform", "linux/arm64", "alpine:3.20"],
-                          capture_output=True).returncode == 0, "拉 arm64 alpine 失败（需要网络）"
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0, "拉 arm64 alpine 失败（需要网络）"
     if _has_local_content("alpine:3.20", TARGET_PLATFORM):
         # containerd 镜像存储按内容寻址：本机别的镜像引用着 alpine:3.20 的 linux/amd64 内容时，它一直在本机，这条用例的
         # 「本机没有 linux/amd64 的内容」前提就不成立（不强行删除：那会连带删掉别的镜像的内容）

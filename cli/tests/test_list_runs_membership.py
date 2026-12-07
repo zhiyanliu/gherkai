@@ -50,8 +50,8 @@ def _local_store(root: Path) -> LocalRunStore:
 
 
 def _rewrite_json(path: Path, change) -> None:
-    """读出 path 里的 JSON 对象，交 change 就地改动，再写回。"""
-    doc = json.loads(path.read_text(encoding="utf-8"))
+    """读出 path 里的 JSON 对象（运行存储写下的记录，末尾没有换行），交 change 就地改动，再写回。"""
+    doc = json_doc(path.read_bytes().decode("utf-8"), end="").value
     change(doc)
     path.write_text(json.dumps(doc), encoding="utf-8")
 

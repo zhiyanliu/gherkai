@@ -10,9 +10,10 @@
 """
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -33,19 +34,58 @@ from gherkai_core.model import (
     Votes,
 )
 from gherkai_core.persist import FinalizedRun, RunPersistence, initial_run_state, result_without_record
-from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
+from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome, RunEnding
 from gherkai_core.schedule import Execution
-from gherkai_core.serialize import CommonPartUnreadable, instant_to_iso
+from gherkai_core.serialize import CommonPartUnreadable
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.fake_engine import FAR_DEADLINE
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome, typed  # noqa: E402
+from _exits import Raised, json_doc, matching, outcome, tree, typed  # noqa: E402
 
 _CLAIMED = datetime(2030, 1, 1, 8, 0, 0, tzinfo=timezone.utc)
+_CLAIMED_ISO = "2030-01-01T08:00:00+00:00"  # _CLAIMED 按记录的写法（UTC 的 ISO 串）写出
 _NOW = datetime(2030, 1, 1, 9, 0, 0, tzinfo=timezone.utc)  # 注入落库服务的墙钟：终态写与结束写的结束时刻、报告的生成时刻
-_NOW_ISO = instant_to_iso(_NOW)
+_NOW_ISO = "2030-01-01T09:00:00+00:00"  # _NOW 按记录的写法（UTC 的 ISO 串）写出
+# 结束写带的两行说明（说明表里的原文）：执行方自己到期，与 fail-fast
+_DEADLINE_ENDING = RunEnding(run_message="已超过允许运行的时间", skipped_message="这个 run 已超过允许运行的时间，job 没有启动",
+                             aborted_message=None, ends_running_jobs=False)
+_FAIL_FAST_ENDING = RunEnding(run_message="有 job 出错，余下的 job 不再启动（fail-fast）",
+                              skipped_message="fail-fast：其他 job 出错，本 job 没有启动", aborted_message=None, ends_running_jobs=False)
+# run r 被别处记为已结束时 RunAlreadyEnded 的整句：读到 run 级状态时带上它，读不到时不带
+_ENDED_ELSEWHERE_ABORTED = "run r 在本次执行结束之前已被记为已结束（aborted），本次的结果没有覆盖它"
+_ENDED_ELSEWHERE_NO_STATUS = "run r 在本次执行结束之前已被记为已结束，本次的结果没有覆盖它"
+
+
+class _ResultIds:
+    """期望里各份判定明细的标识，按名字各给一个按要素比的期望。标识每次保存随机生成、用例给不进去，所以比它的形态（16 个小写十六进制
+    字符）与各处的同异：同一个名字的各处是同一个值，不同名字的值互不相同。每条用例新建一个。"""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, str] = {}
+
+    def __getitem__(self, name: str):
+        def same(value) -> bool:
+            if type(value) is not str or re.fullmatch("[0-9a-f]{16}", value) is None:
+                return False
+            known = self._seen.setdefault(name, value)
+            return known == value and all(other != value for n, other in self._seen.items() if n != name)
+
+        return matching(f"<明细标识 {name}>", same)
+
+
+def _job_state(scope_id: str, status: Status, *, session_id: str | None = None, claimed_at: str | None = None,
+               result_id=None, message: str | None = None) -> JobState:
+    """期望里的一份 JobState：全部字段按关键字给出，不随生产代码的缺省值变。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=claimed_at, result_id=result_id,
+                    message=message)
+
+
+def _ticking(start: datetime):
+    """每读一次前进一秒的墙钟（第一次读到 start）：期望里分得出各处的结束时刻是不是同一次读数。"""
+    reads = iter(range(10_000))
+    return lambda: start + timedelta(seconds=next(reads))
 
 
 def _job(scope_id: str) -> Job:
@@ -135,15 +175,6 @@ def _recording(*, commit: CommitOutcome = CommitOutcome.ENDED_RUN, end_run_lands
     return calls, FakeRunStore(), FakeResultStore(), FakeReportStore()
 
 
-def _methods(calls) -> list[str]:
-    return [m for (_, m, _) in calls]
-
-
-def _saved_ids(calls) -> dict[str, str]:
-    """calls 里各次保存明细用的标识：scope_id → result_id。"""
-    return {scope_id: result_id for (_, m, arg) in calls if m == "save_job_result" for (result_id, scope_id) in [arg]}
-
-
 def _job_files(root) -> list[str]:
     """run r 的判定明细目录里的文件名（排序后）。"""
     jobs_dir = root / "r" / "jobs"
@@ -166,33 +197,33 @@ def test_on_job_complete_saves_result_before_commit():
     calls, run, result, report = _recording(commit=CommitOutcome.OPEN)
     p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a", Status.PASSED))
-    # 数据面 save_job_result 严格早于控制面的终态写（逐 job 提交点的核心保证，ADR 0030 决定三）
-    assert [(s, m) for (s, m, _) in calls] == [("result", "save_job_result"), ("run", "commit_job_states")]
-    result_id, scope_id = calls[0][2]
-    (final,), ended_at = calls[1][2]
-    assert (final.scope_id, final.status, ended_at) == ("a", Status.PASSED, _NOW_ISO)  # 结束时刻经注入的墙钟取
-    assert (scope_id, final.result_id) == ("a", result_id)  # 终态写点名的正是这次保存用的标识（ADR 0030 决定三「点名」条）
+    # 数据面 save_job_result 严格早于控制面的终态写（逐 job 提交点的核心保证，ADR 0030 决定三）；结束时刻经注入的墙钟取；终态写点名的
+    # 正是这次保存用的标识（ADR 0030 决定三「点名」条）
+    ids = _ResultIds()
+    assert typed(calls) == [("result", "save_job_result", (ids["a"], "a")),
+                            ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO))]
 
 
 def test_each_save_takes_its_own_id_and_the_terminal_write_names_it():
     """每次保存各生成一个标识（ADR 0030 决定三「点名」条）：两个 job 的标识不同，每个 job 的终态写点名的是它自己那次保存的标识。"""
     calls, run, result, report = _recording(commit=CommitOutcome.OPEN)
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a"))
     p.on_job_complete(_jr("b", Status.ERROR))
-    saved = _saved_ids(calls)
-    committed = {js.scope_id: js.result_id for (_, m, arg) in calls if m == "commit_job_states" for js in arg[0]}
-    assert committed == saved and set(saved) == {"a", "b"}
-    assert saved["a"] != saved["b"]
+    ids = _ResultIds()
+    assert typed(calls) == [
+        ("result", "save_job_result", (ids["a"], "a")),
+        ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)),
+        ("result", "save_job_result", (ids["b"], "b")),
+        ("run", "commit_job_states", ((_job_state("b", Status.ERROR, result_id=ids["b"]),), _NOW_ISO))]
 
 
 def test_on_job_complete_rejects_a_non_terminal_result_and_writes_nothing():
     """判定只有终态（ADR 0031 决定一·补）：交来的 JobResult 不是终态即抛 ValueError，明细与终态都不写。"""
     calls, run, result, report = _recording()
     p = RunPersistence("r", run, result, report)
-    with pytest.raises(ValueError):
-        p.on_job_complete(_jr("a", Status.RUNNING))
-    assert calls == []
+    assert (outcome(p.on_job_complete, _jr("a", Status.RUNNING)), calls) == (
+        Raised(ValueError, "job a 的结果不是终态（running），不能记下"), [])
 
 
 # ---- on_event 旁路观察者只对 ScopeStarted 或 origin 不是 attempted 的 SessionOpened 刷 RUNNING、其余事件不落库
@@ -207,9 +238,8 @@ def test_on_event_runs_only_on_scope_started():
     p.on_event(_job("a"), StepDone(scenario_id="a:0", step_index=0, status=Status.PASSED, votes=Votes(1, 1)))  # → 不刷
     p.on_event(_job("a"), ScenarioDone(scenario_id="a:0", status=Status.PASSED))  # → 不刷
 
-    updates = [js for (s, m, js) in calls if m == "update_job_state"]
-    assert len(updates) == 1  # 只有 ScopeStarted 触发了一次
-    assert updates[0].scope_id == "a" and updates[0].status == Status.RUNNING and updates[0].session_id == "s1"
+    # 只有 ScopeStarted 触发了一次
+    assert typed(calls) == [("run", "update_job_state", _job_state("a", Status.RUNNING, session_id="s1"))]
 
 
 # ---- 收尾：本进程的终态写已使 run 成为终态时不再写，读一次运行态组装结果；无报告路径 report_index 为 None
@@ -217,12 +247,15 @@ def test_on_event_runs_only_on_scope_started():
 def test_finalize_without_report_store_gives_no_report_index():
     meta = _meta("r", ["a"])
     calls, run, result, _ = _recording(commit=CommitOutcome.ENDED_RUN, recorded=_state(meta, {"a": Status.PASSED}, status=Status.PASSED))
-    p = RunPersistence("r", run, result, report_store=None)  # WebUI/cron 前端可能不注入 report
+    p = RunPersistence("r", run, result, report_store=None, clock=lambda: _NOW)  # WebUI/cron 前端可能不注入 report
     p.on_job_complete(_jr("a"))
     finalized = p.finalize(_execution(meta, [_jr("a")]))
     assert isinstance(finalized, FinalizedRun) and finalized.report_index is None
     # 终态写已结束 run：不做结束写；读运行态之后按其中点名的标识读回明细
-    assert _methods(calls) == ["save_job_result", "commit_job_states", "load_run_state", "load_job_result"]
+    ids = _ResultIds()
+    assert typed(calls) == [("result", "save_job_result", (ids["a"], "a")),
+                            ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)),
+                            ("run", "load_run_state", None), ("result", "load_job_result", ids["a"])]
     assert (finalized.result.status, [o.status for o in finalized.result.jobs]) == (Status.PASSED, [Status.PASSED])
 
 
@@ -234,11 +267,14 @@ def test_finalize_with_report_store_returns_the_index_and_writes_the_report_last
     p.on_job_complete(_jr("a"))
     finalized = p.finalize(_execution(meta, [_jr("a")], duration_ms=4200.0))
     assert finalized.report_index == "file:///fake/r/index.html"
-    # 读运行态、读回被点名的明细在先，ReportStore.write 在后（派生视图永远最后）；报告的生成时刻经注入的墙钟取
-    assert _methods(calls)[-3:] == ["load_run_state", "load_job_result", "write"]
-    written, created_at = calls[-1][2]
-    assert written is finalized.result and created_at == _NOW_ISO
-    assert written.duration_ms == 4200.0 and [jr.scope_id for jr in written.details] == ["a"]
+    # 读运行态、读回被点名的明细在先，ReportStore.write 在后（派生视图永远最后），写的就是收尾返回的那一份结果；报告的生成时刻经注入的
+    # 墙钟取
+    ids = _ResultIds()
+    assert typed(calls) == [("result", "save_job_result", (ids["a"], "a")),
+                            ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)),
+                            ("run", "load_run_state", None), ("result", "load_job_result", ids["a"]),
+                            ("report", "write", (matching("收尾返回的那一份结果", lambda r: r is finalized.result), _NOW_ISO))]
+    assert finalized.result.duration_ms == 4200.0 and [jr.scope_id for jr in finalized.result.details] == ["a"]
 
 
 def test_finalize_isolates_report_write_failure(tmp_path, lock_holder):
@@ -269,11 +305,15 @@ def test_finalize_read_failure_after_the_run_ended_propagates_without_a_report()
         raise boom
 
     run.load_run_state = failing_read
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a"))
-    with pytest.raises(OSError) as exc:
-        p.finalize(_execution(meta, [_jr("a")]))
-    assert exc.value is boom and "write" not in _methods(calls)
+    got = outcome(p.finalize, _execution(meta, [_jr("a")]))
+    ids = _ResultIds()
+    assert typed((got, got.error is boom, calls)) == (
+        Raised(OSError, "读不回运行态"), True,
+        [("result", "save_job_result", (ids["a"], "a")),
+         ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)),
+         ("run", "load_run_state", None)])
 
 
 def test_finalize_takes_the_detail_named_in_the_run_state_not_the_result_in_memory(tmp_path, lock_holder):
@@ -309,12 +349,19 @@ def test_finalize_with_the_named_detail_gone_raises_and_the_record_stays_termina
     p.on_job_complete(_jr("s"))
     (path,) = (tmp_path / "r" / "jobs").iterdir()
     path.unlink()
+    result_id = path.stem  # 被删去的那一份的标识，即终态写点名的那一个
 
-    with pytest.raises(NamedDetailMissing) as exc:
-        p.finalize(_execution(meta, [_jr("s")]))
-    assert isinstance(exc.value, OSError)
-    assert (exc.value.scope_id, exc.value.result_id) == ("s", run_store.load_run_state("r").jobs["s"].result_id)
-    assert p.ended_run is True and "write" not in _methods(calls)
+    got = outcome(p.finalize, _execution(meta, [_jr("s")]))
+    # 它是 OSError 的子类：调用方按运行期落库失败接住它
+    assert typed((got, isinstance(got.error, OSError), (got.error.scope_id, got.error.result_id), p.ended_run, calls,
+                  run_store.load_run_state("r"))) == typed((
+        Raised(NamedDetailMissing, f"run r 中 job s 的判定明细读不到（标识 {result_id}）：运行记录指向的那一份不在判定明细的存放处，"
+                                   "可能已被删除"),
+        True, ("s", result_id), True, [("report", "preflight", None)],
+        RunState(run_id="r", status=Status.PASSED,
+                 jobs={"s": JobState(scope_id="s", status=Status.PASSED, session_id=None, claimed_at=None, result_id=result_id,
+                                     message=None)},
+                 started_at="t0", ended_at=_NOW_ISO, high_water_mark=None, message=None, claim_count=0)))
 
 
 @pytest.mark.parametrize("by", ["commit", "end-write"])
@@ -324,14 +371,18 @@ def test_ended_run_tells_whether_this_process_made_the_run_terminal(by):
     meta = _meta("r", ["a", "b"] if by == "end-write" else ["a"])
     calls, run, result, report = _recording(commit=CommitOutcome.OPEN if by == "end-write" else CommitOutcome.ENDED_RUN)
     run.load_run_state = lambda run_id: (_ for _ in ()).throw(OSError("读不回运行态"))
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     assert p.ended_run is False
     p.on_job_complete(_jr("a"))
     assert p.ended_run is (by == "commit")
-    with pytest.raises(OSError):
-        p.finalize(_execution(meta, [_jr("a")], stopped_by="deadline" if by == "end-write" else None))
-    assert p.ended_run is True
-    assert ("end_run" in _methods(calls)) is (by == "end-write")
+    got = outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="deadline" if by == "end-write" else None))
+    ids = _ResultIds()
+    # 结束写按执行事实交来的来路（这里是到期）带说明表里那一行
+    end_write = [("run", "end_run", (_DEADLINE_ENDING, _NOW_ISO))] if by == "end-write" else []
+    assert typed((got, p.ended_run, calls)) == (
+        Raised(OSError, "读不回运行态"), True,
+        [("result", "save_job_result", (ids["a"], "a")),
+         ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)), *end_write])
 
 
 def test_ended_run_stays_false_when_the_failure_comes_before_the_run_ends():
@@ -343,9 +394,7 @@ def test_ended_run_stays_false_when_the_failure_comes_before_the_run_ends():
 
     run.commit_job_states = failing_commit
     p = RunPersistence("r", run, result, report)
-    with pytest.raises(OSError):
-        p.on_job_complete(_jr("a"))
-    assert p.ended_run is False
+    assert (outcome(p.on_job_complete, _jr("a")), p.ended_run) == (Raised(OSError, "写不进运行态"), False)
 
 
 # ---- 收尾的结束写：仍有未结束的 job 时按执行事实交来的来路结束 run ----
@@ -357,14 +406,19 @@ def test_finalize_ends_the_remaining_jobs_by_the_stop_source():
     recorded = _state(meta, {"a": Status.PASSED, "b": Status.SKIPPED}, status=Status.ABORTED,
                       message=RUN_ENDINGS["deadline"].run_message)
     calls, run, result, report = _recording(commit=CommitOutcome.OPEN, recorded=recorded)
-    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
+    p = RunPersistence("r", run, result, report, clock=_ticking(_NOW))
     p.on_job_complete(_jr("a"))
     finalized = p.finalize(_execution(meta, [_jr("a")], stopped_by="deadline"))
-    assert ("run", "end_run", (RUN_ENDINGS["deadline"], _NOW_ISO)) in calls
-    assert _methods(calls)[-4:] == ["end_run", "load_run_state", "load_job_result", "write"]
-    assert [arg for (_, m, arg) in calls if m == "load_job_result"] == [_saved_ids(calls)["a"]]
+    # 墙钟每读一次前进一秒：终态写取第一次读数；收尾只读一次，结束写的结束时刻与报告的生成时刻都是这一次读数
+    ids = _ResultIds()
+    assert typed(calls) == [
+        ("result", "save_job_result", (ids["a"], "a")),
+        ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), "2030-01-01T09:00:00+00:00")),
+        ("run", "end_run", (_DEADLINE_ENDING, "2030-01-01T09:00:01+00:00")),
+        ("run", "load_run_state", None), ("result", "load_job_result", ids["a"]),
+        ("report", "write", (matching("收尾返回的那一份结果", lambda r: r is finalized.result), "2030-01-01T09:00:01+00:00"))]
     out = finalized.result
-    assert (out.status, out.message) == (Status.ABORTED, RUN_ENDINGS["deadline"].run_message)
+    assert (out.status, out.message) == (Status.ABORTED, "已超过允许运行的时间")
     assert [(o.scope_id, o.status, o.detail is not None) for o in out.jobs] == [("a", Status.PASSED, True), ("b", Status.SKIPPED, False)]
 
 
@@ -374,11 +428,13 @@ def test_finalize_without_a_usable_stop_source_is_an_internal_error(stopped_by):
     抛 ValueError（与没有记录时同一处检查），不写任何东西、不生成报告。"""
     meta = _meta("r", ["a", "b"])
     calls, run, result, report = _recording(commit=CommitOutcome.OPEN)
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a"))
-    with pytest.raises(ValueError, match="没有给出可用于结束它们的来路"):
-        p.finalize(_execution(meta, [_jr("a")], stopped_by=stopped_by))
-    assert _methods(calls) == ["save_job_result", "commit_job_states"]
+    ids = _ResultIds()
+    assert typed((outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by=stopped_by)), calls)) == (
+        Raised(ValueError, f"仍有没有结束的 job，而这次执行没有给出可用于结束它们的来路（{stopped_by!r}）"),
+        [("result", "save_job_result", (ids["a"], "a")),
+         ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO))])
 
 
 def test_finalize_end_write_refused_on_a_run_ended_elsewhere_keeps_the_record_and_writes_no_report(tmp_path, lock_holder):
@@ -389,42 +445,44 @@ def test_finalize_end_write_refused_on_a_run_ended_elsewhere_keeps_the_record_an
     calls, _, _, report = _recording()
     p, run_store, result_store, meta = _local(tmp_path, ("a", "b"), report_store=report, lock_holder=lock_holder)
     p.on_job_complete(_jr("a", Status.PASSED))
+    (path,) = (tmp_path / "r" / "jobs").iterdir()
+    a_id = path.stem  # 本次为 a 存下、终态写点名的那一份的标识
     settled = RUN_ENDINGS["settle-advancer-exited"]
     assert run_store.end_run("r", settled, ended_at="t5") is True
 
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(meta, [_jr("a")], stopped_by="interrupt"))
-    assert exc.value.run_id == "r"
-    assert exc.value.status == Status.ABORTED and exc.value.recorded.message == settled.run_message
-    assert p.ended_elsewhere() is True
-    state = run_store.load_run_state("r")
-    assert exc.value.recorded == state
-    assert (state.status, state.ended_at, state.message) == (Status.ABORTED, "t5", settled.run_message)
-    assert (state.jobs["a"].status, state.jobs["b"].status) == (Status.PASSED, Status.SKIPPED)
-    assert not any(m == "write" for m in _methods(calls))  # 报告不生成
-    assert state.jobs["b"].result_id is None
-    assert result_store.load_job_result("r", state.jobs["a"].result_id).scope_id == "a"
-    assert _job_files(tmp_path) == [f"{state.jobs['a'].result_id}.json"]
+    got = outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="interrupt"))
+    ended = RunState(run_id="r", status=Status.ABORTED,
+                     jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id=None, claimed_at=None, result_id=a_id,
+                                         message=None),
+                           "b": JobState(scope_id="b", status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None,
+                                         message="执行这个 run 的 gherkai 进程已退出，job 没有启动（已记为已结束）")},
+                     started_at="t0", ended_at="t5", high_water_mark=None, message="执行这个 run 的 gherkai 进程已退出（已记为已结束）",
+                     claim_count=0)
+    # 异常带回的运行态与记录逐项相等；报告不生成：落库服务碰过的报告存放处只有建 run 时的探活
+    assert typed((got, got.error.run_id, got.error.status, got.error.recorded, p.ended_elsewhere(), run_store.load_run_state("r"),
+                  calls)) == typed((
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_ABORTED), "r", Status.ABORTED, ended, True, ended, [("report", "preflight", None)]))
+    assert (typed(result_store.load_job_result("r", a_id)), _job_files(tmp_path)) == (typed(_jr("a", Status.PASSED)), [f"{a_id}.json"])
 
 
 def test_finalize_end_write_refused_without_a_run_state_is_not_reported_as_ended():
     """结束写没有写成而读回发现运行态不存在：不说成「已被记为已结束」，抛 FileNotFoundError；报告同样不生成。"""
     meta = _meta("r", ["a"])
     calls, run, result, report = _recording(end_run_lands=False, recorded=None)
-    p = RunPersistence("r", run, result, report)
-    with pytest.raises(FileNotFoundError):
-        p.finalize(_execution(meta, [], stopped_by="fail-fast"))
-    assert _methods(calls) == ["end_run", "load_run_state_unless_finished"]
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
+    assert typed((outcome(p.finalize, _execution(meta, [], stopped_by="fail-fast")), calls)) == (
+        Raised(FileNotFoundError, "run r 的运行状态不存在，无法记下结果"),
+        [("run", "end_run", (_FAIL_FAST_ENDING, _NOW_ISO)), ("run", "load_run_state_unless_finished", None)])
 
 
 def test_finalize_end_write_refused_while_a_job_is_still_running_is_an_internal_error():
     """结束写没有写成、读回的 run 仍未结束：说明运行态里有 running 的 job，而本进程的 job 都已结束，是内部不一致，抛 RuntimeError。"""
     meta = _meta("r", ["a"])
     calls, run, result, report = _recording(end_run_lands=False, recorded=_state(meta, {"a": Status.RUNNING}, status=Status.RUNNING))
-    p = RunPersistence("r", run, result, report)
-    with pytest.raises(RuntimeError):
-        p.finalize(_execution(meta, [], stopped_by="fail-fast"))
-    assert p.ended_elsewhere() is False and "write" not in _methods(calls)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
+    assert typed((outcome(p.finalize, _execution(meta, [], stopped_by="fail-fast")), p.ended_elsewhere(), calls)) == (
+        Raised(RuntimeError, "run r 仍有执行中的 job，无法结束它"), False,
+        [("run", "end_run", (_FAIL_FAST_ENDING, _NOW_ISO)), ("run", "load_run_state_unless_finished", None)])
 
 
 def test_finalize_end_write_refused_and_the_read_back_failing_raises_the_read_failure():
@@ -439,12 +497,12 @@ def test_finalize_end_write_refused_and_the_read_back_failing_raises_the_read_fa
         raise boom
 
     run.load_run_state_unless_finished = failing_read
-    p = RunPersistence("r", run, result, report)
-    with pytest.raises(OSError) as exc:
-        p.finalize(_execution(meta, [], stopped_by="fail-fast"))
-    assert exc.value is boom and not isinstance(exc.value, RunAlreadyEnded)
-    assert _methods(calls) == ["end_run", "load_run_state_unless_finished"]  # 没有写报告
-    assert p.ended_elsewhere() is False and p.ended_run is False
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
+    got = outcome(p.finalize, _execution(meta, [], stopped_by="fail-fast"))
+    # 没有写报告
+    assert typed((got, got.error is boom, calls, p.ended_elsewhere(), p.ended_run)) == (
+        Raised(OSError, "读不回运行态"), True,
+        [("run", "end_run", (_FAIL_FAST_ENDING, _NOW_ISO)), ("run", "load_run_state_unless_finished", None)], False, False)
 
 
 def _finish_with_a_damaged_rest(tmp_path) -> bytes:
@@ -452,7 +510,7 @@ def _finish_with_a_damaged_rest(tmp_path) -> bytes:
     import json
 
     path = tmp_path / "r" / "run_state.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = json_doc(path.read_bytes().decode("utf-8"), end="").value
     d["status"] = "aborted"
     d.pop("jobs")
     path.write_text(json.dumps(d), encoding="utf-8")
@@ -468,12 +526,10 @@ def test_finalize_on_a_finished_run_whose_rest_cannot_be_parsed_reports_it_as_en
     p.on_job_complete(_jr("a", Status.PASSED))
     before = _finish_with_a_damaged_rest(tmp_path)
 
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(meta, [_jr("a")], stopped_by="interrupt"))
-    assert (exc.value.recorded, exc.value.status) == (None, Status.ABORTED)
-    assert p.ended_elsewhere() is True and p.ended_run is False
-    assert not any(m == "write" for m in _methods(calls))
-    assert (tmp_path / "r" / "run_state.json").read_bytes() == before
+    got = outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="interrupt"))
+    assert typed((got, got.error.recorded, got.error.status, p.ended_elsewhere(), p.ended_run, calls,
+                  (tmp_path / "r" / "run_state.json").read_bytes())) == typed((
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_ABORTED), None, Status.ABORTED, True, False, [("report", "preflight", None)], before))
 
 
 @pytest.mark.parametrize("found_by", ["claim", "still_open"])
@@ -482,8 +538,6 @@ def test_finalize_after_the_stop_signal_on_a_finished_run_whose_rest_cannot_be_p
     """停手信号成立之后（认领被拒，或重试之前的读读到已结束）收尾，记录是 run 级状态已是终态、其余部分解析不了：为说明的完整读回失败，
     再按 run 级状态读一次，抛 RunAlreadyEnded（recorded 为 None，status 是记录里的终态，完整读回的异常仍是起因），说明里给得出记录的
     状态；不做结束写、不生成报告，记录字节不变。"""
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
-
     calls, _, _, report = _recording()
     p, _run_store, _rs, meta = _local(tmp_path, ("a",), report_store=report, lock_holder=lock_holder)
     before = _finish_with_a_damaged_rest(tmp_path)
@@ -493,21 +547,16 @@ def test_finalize_after_the_stop_signal_on_a_finished_run_whose_rest_cannot_be_p
         assert p.still_open() is False
     assert p.ended_elsewhere() is True
 
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(meta, [], stopped_by="ended-elsewhere"))
-    assert (exc.value.recorded, exc.value.status) == (None, Status.ABORTED)
-    assert isinstance(exc.value.__cause__, UNREADABLE_RECORD_ERRORS)
-    assert "（aborted）" in str(exc.value)
-    assert p.ended_run is False
-    assert not any(m == "write" for m in _methods(calls))
-    assert (tmp_path / "r" / "run_state.json").read_bytes() == before
+    got = outcome(p.finalize, _execution(meta, [], stopped_by="ended-elsewhere"))
+    assert typed((got, got.error.recorded, got.error.status, Raised.of(got.error.__cause__), p.ended_run, calls,
+                  (tmp_path / "r" / "run_state.json").read_bytes())) == typed((
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_ABORTED), None, Status.ABORTED, Raised(ValueError, "job 清单缺失或形态不对"), False,
+        [("report", "preflight", None)], before))
 
 
 def test_finalize_after_the_stop_signal_gives_no_status_when_the_run_status_cannot_be_read_either(tmp_path, lock_holder):
     """停手信号成立之后收尾，完整读回失败（其余部分解析不了），再读 run 级状态时读取本身也失败：仍抛 RunAlreadyEnded，不带状态，起因是
     完整读回的那个异常，不被这次读的异常盖掉。"""
-    from gherkai_core.serialize import UNREADABLE_RECORD_ERRORS
-
     p, run_store, _rs, meta = _local(tmp_path, ("a",), lock_holder=lock_holder)
     _finish_with_a_damaged_rest(tmp_path)
     assert p.claim("a", _CLAIMED) is False
@@ -516,11 +565,9 @@ def test_finalize_after_the_stop_signal_gives_no_status_when_the_run_status_cann
         raise OSError("读不回运行态")
 
     run_store.load_run_state_unless_finished = failing_read
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(meta, [], stopped_by="ended-elsewhere"))
-    assert (exc.value.recorded, exc.value.status) == (None, None)
-    assert isinstance(exc.value.__cause__, UNREADABLE_RECORD_ERRORS) and not isinstance(exc.value.__cause__, OSError)
-    assert "（" not in str(exc.value)
+    got = outcome(p.finalize, _execution(meta, [], stopped_by="ended-elsewhere"))
+    assert typed((got, got.error.recorded, got.error.status, Raised.of(got.error.__cause__))) == typed((
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_NO_STATUS), None, None, Raised(ValueError, "job 清单缺失或形态不对")))
 
 
 def test_still_open_reads_a_finished_run_whose_rest_cannot_be_parsed_as_ended(tmp_path, lock_holder):
@@ -556,7 +603,7 @@ def test_still_open_on_an_unfinished_run_whose_state_cannot_be_read_raises_the_p
 
     p, _run_store, _rs, _meta_ = _local(tmp_path, lock_holder=lock_holder)
     path = tmp_path / "r" / "run_state.json"
-    d = json.loads(path.read_text(encoding="utf-8"))
+    d = json_doc(path.read_bytes().decode("utf-8"), end="").value
     change, raised = _UNREADABLE_WHILE_UNFINISHED[damage]
     change(d)
     path.write_text(json.dumps(d), encoding="utf-8")
@@ -580,7 +627,7 @@ def test_finalize_end_write_refused_then_an_unfinished_run_that_cannot_be_read_r
 
     def end_run(run_id, ending, *, ended_at):
         written = real_end_run(run_id, ending, ended_at=ended_at)
-        d = json.loads(path.read_text(encoding="utf-8"))
+        d = json_doc(path.read_bytes().decode("utf-8"), end="").value
         change(d)
         path.write_text(json.dumps(d), encoding="utf-8")
         return written
@@ -599,8 +646,12 @@ def test_finalize_after_the_last_terminal_write_ended_the_run_does_not_use_the_s
     p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a", Status.ERROR))
     finalized = p.finalize(_execution(meta, [_jr("a", Status.ERROR)], stopped_by="fail-fast"))
-    assert "end_run" not in _methods(calls)
-    assert _methods(calls) == ["save_job_result", "commit_job_states", "load_run_state", "load_job_result", "write"]
+    # 没有结束写
+    ids = _ResultIds()
+    assert typed(calls) == [("result", "save_job_result", (ids["a"], "a")),
+                            ("run", "commit_job_states", ((_job_state("a", Status.ERROR, result_id=ids["a"]),), _NOW_ISO)),
+                            ("run", "load_run_state", None), ("result", "load_job_result", ids["a"]),
+                            ("report", "write", (matching("收尾返回的那一份结果", lambda r: r is finalized.result), _NOW_ISO))]
     assert finalized.result.message is None
     assert finalized.result.status == recorded.status == Status.ERROR
 
@@ -612,7 +663,7 @@ def test_stop_signal_stops_saving_details_and_writing_terminal_states():
     p = RunPersistence("r", run, result, report)
     assert p.claim("a", _CLAIMED) is False and p.ended_elsewhere() is True
     p.on_job_complete(_jr("b", Status.ABORTED))
-    assert _methods(calls) == ["try_claim_job"]
+    assert calls == [("run", "try_claim_job", ("a", _CLAIMED_ISO))]
 
 
 def test_terminal_write_that_finds_the_run_ended_raises_the_stop_signal_and_finalize_raises():
@@ -621,14 +672,17 @@ def test_terminal_write_that_finds_the_run_ended_raises_the_stop_signal_and_fina
     meta = _meta("r", ["a", "b"])
     recorded = _state(meta, {"a": Status.ABORTED, "b": Status.SKIPPED}, status=Status.ABORTED)
     calls, run, result, report = _recording(commit=CommitOutcome.ALREADY_ENDED, recorded=recorded)
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_job_complete(_jr("a"))
     assert p.ended_elsewhere() is True
     p.on_job_complete(_jr("b"))
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(meta, [_jr("a")], stopped_by="fail-fast"))
-    assert exc.value.recorded is recorded
-    assert _methods(calls) == ["save_job_result", "commit_job_states", "load_run_state"]
+    got = outcome(p.finalize, _execution(meta, [_jr("a")], stopped_by="fail-fast"))
+    ids = _ResultIds()
+    assert typed((got, got.error.recorded is recorded, calls)) == (
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_ABORTED), True,
+        [("result", "save_job_result", (ids["a"], "a")),
+         ("run", "commit_job_states", ((_job_state("a", Status.PASSED, result_id=ids["a"]),), _NOW_ISO)),
+         ("run", "load_run_state", None)])
 
 
 @pytest.mark.parametrize("how", ["claim", "still_open", "running_write", "terminal_write"])
@@ -679,7 +733,7 @@ def test_a_result_handed_over_while_the_claim_is_being_refused_is_not_saved():
     assert p.claim("b", _CLAIMED) is False
     handed[0].join(5.0)
     assert not handed[0].is_alive()
-    assert _methods(calls) == ["try_claim_job"]  # 没有 save_job_result，也没有 commit_job_states
+    assert calls == [("run", "try_claim_job", ("b", _CLAIMED_ISO))]  # 没有 save_job_result，也没有 commit_job_states
 
 
 def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_run_state_is_gone():
@@ -688,10 +742,10 @@ def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_r
     calls, run, result, report = _recording(claim_lands=False, recorded=None)
     p = RunPersistence("r", run, result, report)
     assert p.claim("a", _CLAIMED) is False
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(_meta("r", ["a"]), [], stopped_by="ended-elsewhere"))
-    assert exc.value.recorded is None and exc.value.__cause__ is None
-    assert _methods(calls) == ["try_claim_job", "load_run_state"]
+    got = outcome(p.finalize, _execution(_meta("r", ["a"]), [], stopped_by="ended-elsewhere"))
+    assert (got, got.error.recorded, got.error.__cause__, calls) == (
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_NO_STATUS), None, None,
+        [("run", "try_claim_job", ("a", _CLAIMED_ISO)), ("run", "load_run_state", None)])
 
 
 def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_read_back_fails():
@@ -708,13 +762,12 @@ def test_finalize_after_the_stop_signal_still_reports_ended_elsewhere_when_the_r
     run.load_run_state = failing_read
     p = RunPersistence("r", run, result, report)
     assert p.claim("a", _CLAIMED) is False
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(_execution(_meta("r", ["a"]), [], stopped_by="ended-elsewhere"))
-    assert exc.value.recorded is None and exc.value.run_id == "r"
-    assert exc.value.__cause__ is boom
-    assert "（" not in str(exc.value)  # 没有读到状态：消息里不留一对空括号
-    # 没有结束写、报告没有写
-    assert _methods(calls) == ["try_claim_job", "load_run_state", "load_run_state_unless_finished"]
+    got = outcome(p.finalize, _execution(_meta("r", ["a"]), [], stopped_by="ended-elsewhere"))
+    # 没有读到状态：整句里不留一对空括号；没有结束写、报告没有写
+    assert (got, got.error.recorded, got.error.run_id, got.error.__cause__ is boom, calls) == (
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_NO_STATUS), None, "r", True,
+        [("run", "try_claim_job", ("a", _CLAIMED_ISO)), ("run", "load_run_state", None),
+         ("run", "load_run_state_unless_finished", None)])
 
 
 # ---- 决定二：begin 写初始全 pending 态，jobs Map 与 run_meta 对齐 ----
@@ -722,11 +775,11 @@ def test_initial_run_state_is_all_pending_with_the_given_start():
     """新 run 的初始运行态（建 run 的各处共用）：run 与各 job 都是 pending、job 的键集与运行定义一致，started_at 照填；结束时刻、
     run 级说明、high_water_mark 与各 job 的会话、认领时刻、点名的标识都缺席，认领计数为 0。"""
     state = initial_run_state(_meta("r", ["a", "b"]), started_at="2030-01-01T08:00:00+00:00")
-    assert state == RunState(run_id="r", status=Status.PENDING, started_at="2030-01-01T08:00:00+00:00",
-                             jobs={"a": JobState("a", Status.PENDING), "b": JobState("b", Status.PENDING)})
-    assert (state.ended_at, state.message, state.high_water_mark, state.claim_count) == (None, None, None, 0)
-    assert all((js.session_id, js.claimed_at, js.result_id, js.message) == (None, None, None, None)
-               for js in state.jobs.values())
+    assert typed(state) == typed(RunState(
+        run_id="r", status=Status.PENDING,
+        jobs={"a": JobState(scope_id="a", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None),
+              "b": JobState(scope_id="b", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at="2030-01-01T08:00:00+00:00", ended_at=None, high_water_mark=None, message=None, claim_count=0))
 
 
 def test_begin_writes_all_pending_initial_state():
@@ -734,13 +787,13 @@ def test_begin_writes_all_pending_initial_state():
     p = RunPersistence("r", run, result, report)
     meta = _meta("r", ["a", "b"])
     p.begin(meta, started_at="t0")
-    # create_run 收到的 initial_state 就是 initial_run_state 给出的那一份：总 pending、各 job pending、key 集与 run_meta 一致
-    initial = next(arg for (s, m, arg) in calls if m == "create_run")
-    assert initial == initial_run_state(meta, started_at="t0")
-    assert initial.status == Status.PENDING
-    assert set(initial.jobs.keys()) == {"a", "b"}
-    assert all(js.status == Status.PENDING for js in initial.jobs.values())
-    assert initial.started_at == "t0" and initial.ended_at is None
+    # 先探活，再建 run；create_run 收到的初始运行态：总 pending、各 job pending、key 集与 run_meta 一致，started_at 照填
+    initial = RunState(
+        run_id="r", status=Status.PENDING,
+        jobs={"a": _job_state("a", Status.PENDING), "b": _job_state("b", Status.PENDING)},
+        started_at="t0", ended_at=None, high_water_mark=None, message=None, claim_count=0)
+    assert typed(calls) == [("run", "preflight", None), ("result", "preflight", None), ("report", "preflight", None),
+                            ("run", "create_run", initial)]
 
 
 @pytest.mark.parametrize("failing", ["run", "result", "report"])
@@ -748,8 +801,10 @@ def test_begin_probes_every_store_before_creating_the_run(failing):
     """begin 先探活三个 store（`ports.Preflight`，ADR 0030 决定七），再建 run；任一个探活失败即原样抛出、不建 run。"""
     calls, run, result, report = _recording()
     RunPersistence("r", run, result, report).begin(_meta("r", ["a"]), started_at="t0")
-    assert [(s, m) for (s, m, _) in calls] == [("run", "preflight"), ("result", "preflight"), ("report", "preflight"),
-                                               ("run", "create_run")]
+    assert typed(calls) == [
+        ("run", "preflight", None), ("result", "preflight", None), ("report", "preflight", None),
+        ("run", "create_run", RunState(run_id="r", status=Status.PENDING, jobs={"a": _job_state("a", Status.PENDING)}, started_at="t0",
+                                       ended_at=None, high_water_mark=None, message=None, claim_count=0))]
 
     calls, run, result, report = _recording()
 
@@ -758,9 +813,11 @@ def test_begin_probes_every_store_before_creating_the_run(failing):
         raise OSError("探活失败")
 
     {"run": run, "result": result, "report": report}[failing].preflight = down
-    with pytest.raises(OSError, match="探活失败"):
-        RunPersistence("r", run, result, report).begin(_meta("r", ["a"]), started_at="t0")
-    assert "create_run" not in _methods(calls) and calls[-1] == (failing, "preflight", None)
+    probed = {"run": [("run", "preflight", None)],
+              "result": [("run", "preflight", None), ("result", "preflight", None)],
+              "report": [("run", "preflight", None), ("result", "preflight", None), ("report", "preflight", None)]}
+    assert (outcome(RunPersistence("r", run, result, report).begin, _meta("r", ["a"]), started_at="t0"), calls) == (
+        Raised(OSError, "探活失败"), probed[failing])
 
 
 def test_begin_on_an_existing_run_raises_run_already_exists_and_changes_nothing(tmp_path, lock_holder):
@@ -773,11 +830,11 @@ def test_begin_on_an_existing_run_raises_run_already_exists_and_changes_nothing(
     meta = _meta("r", ["a"])
     store = LocalRunStore(tmp_path, lock_holder=lock_holder)
     RunPersistence("r", store, LocalResultStore(tmp_path)).begin(meta, started_at="t0")
-    before = (store.load_run_meta("r"), store.load_run_state("r"))
-    with pytest.raises(RunAlreadyExists) as exc:
-        RunPersistence("r", store, LocalResultStore(tmp_path)).begin(_meta("r", ["x"]), started_at="t1")
-    assert exc.value.run_id == "r"
-    assert (store.load_run_meta("r"), store.load_run_state("r")) == before
+    # 建 run 先在存放处根目录下写暂存目录、再改名：根目录的修改时刻随之变，所以根目录只比内容，run 目录连修改时刻一起比
+    before = (tree(tmp_path), tree(tmp_path / "r", stat=True))
+    got = outcome(RunPersistence("r", store, LocalResultStore(tmp_path)).begin, _meta("r", ["x"]), started_at="t1")
+    assert (got, got.error.run_id, (tree(tmp_path), tree(tmp_path / "r", stat=True))) == (
+        Raised(RunAlreadyExists, "run r 已存在，不重新建立"), "r", before)
 
 
 # ---- 决定五 + 0031 决定一：aborted 的 session_id 经实时写路径保留（卖点：有现场可查）----
@@ -851,20 +908,19 @@ def test_on_event_session_opened_sets_running_and_never_writes_none_session_id()
     from gherkai_core.model import SessionOpened
 
     calls, run, result, report = _recording()
-    p = RunPersistence("r", run, result, report)
+    p = RunPersistence("r", run, result, report, clock=lambda: _NOW)
     p.on_event(_job("a"), SessionOpened(scope_id="a", name="A", origin="created", session_id="arn:A"))
     p.on_event(_job("a"), SessionOpened(scope_id="a", name="T", origin="attempted"))            # 结果未知的尝试：不写 None
     p.on_event(_job("a"), SessionOpened(scope_id="a", name="B", origin="created", session_id="arn:B"))  # 换台：后到覆盖
     p.on_event(_job("a"), ScopeStarted(scope_id="a", session_id="arn:B"))                        # 锁定
     p.on_event(_job("a"), SessionOpened(scope_id="a", name="C", origin="discovered", session_id="arn:C"))  # 锁定后不改写
     p.on_job_complete(_jr("a", Status.ERROR, session_id=None))                        # 终态写退回已记的代表会话
-    updates = [js for (s, m, js) in calls if m == "update_job_state"]
-    assert [(js.status, js.session_id) for js in updates] == [
-        (Status.RUNNING, "arn:A"), (Status.RUNNING, "arn:A"), (Status.RUNNING, "arn:B"), (Status.RUNNING, "arn:B"),
-        (Status.RUNNING, "arn:B")]
-    ((final,), _ended_at) = next(arg for (s, m, arg) in calls if m == "commit_job_states")
-    assert (final.status, final.session_id) == (Status.ERROR, "arn:B")
-    assert all(js.session_id is not None for js in updates)
+    ids = _ResultIds()
+    running = [("run", "update_job_state", _job_state("a", Status.RUNNING, session_id=sid))
+               for sid in ("arn:A", "arn:A", "arn:B", "arn:B", "arn:B")]
+    assert typed(calls) == [
+        *running, ("result", "save_job_result", (ids["a"], "a")),
+        ("run", "commit_job_states", ((_job_state("a", Status.ERROR, session_id="arn:B", result_id=ids["a"]),), _NOW_ISO))]
 
 
 def test_on_event_only_attempted_sessions_write_nothing():
@@ -873,7 +929,7 @@ def test_on_event_only_attempted_sessions_write_nothing():
     calls, run, result, report = _recording()
     p = RunPersistence("r", run, result, report)
     p.on_event(_job("a"), SessionOpened(scope_id="a", name="T", origin="attempted"))
-    assert [m for (_, m, _) in calls if m == "update_job_state"] == []
+    assert calls == []
 
 
 # ---- 事件归属由通道决定（ADR 0030 决定一「回调的形态」小节）：on_event 按调度交来的 job 定位，不读事件体里的 scopeId ----
@@ -887,10 +943,11 @@ def test_on_event_locates_by_the_given_job_not_by_the_event_scope_id():
     p.on_event(_job("a"), SessionOpened(scope_id="b", name="A", origin="created", session_id="sess-A"))
     p.on_event(_job("a"), ScopeStarted(scope_id="b", session_id="sess-A"))
     p.on_job_complete(_jr("b", Status.ERROR))
-    updates = [js for (_, m, js) in calls if m == "update_job_state"]
-    assert [(js.scope_id, js.status, js.session_id) for js in updates] == [("a", Status.RUNNING, "sess-A")] * 2
-    ((final,), _ended_at) = next(arg for (_, m, arg) in calls if m == "commit_job_states")
-    assert (final.scope_id, final.status, final.session_id) == ("b", Status.ERROR, None)
+    ids = _ResultIds()
+    assert typed(calls) == [
+        *[("run", "update_job_state", _job_state("a", Status.RUNNING, session_id="sess-A"))] * 2,
+        ("result", "save_job_result", (ids["b"], "b")),
+        ("run", "commit_job_states", ((_job_state("b", Status.ERROR, result_id=ids["b"]),), _NOW_ISO))]
 
 
 # ---- ADR 0054 决策五：落库服务向调度循环提供认领、重试之前的读与停手信号；认领时刻在此后的写里保留 ----
@@ -902,13 +959,13 @@ def test_claim_writes_the_claim_time_and_later_job_writes_keep_it(tmp_path, lock
     assert p.claim("s", _CLAIMED) is True
     state = run_store.load_run_state("r")
     assert (state.status, state.claim_count) == (Status.RUNNING, 1)
-    assert (state.jobs["s"].status, state.jobs["s"].claimed_at) == (Status.RUNNING, instant_to_iso(_CLAIMED))
+    assert (state.jobs["s"].status, state.jobs["s"].claimed_at) == (Status.RUNNING, _CLAIMED_ISO)
     p.on_event(_job("s"), ScopeStarted(scope_id="s", session_id="sess-1"))
     js = run_store.load_run_state("r").jobs["s"]
-    assert (js.status, js.session_id, js.claimed_at) == (Status.RUNNING, "sess-1", instant_to_iso(_CLAIMED))
+    assert (js.status, js.session_id, js.claimed_at) == (Status.RUNNING, "sess-1", _CLAIMED_ISO)
     p.on_job_complete(_jr("s", Status.PASSED))
     js = run_store.load_run_state("r").jobs["s"]
-    assert (js.status, js.session_id, js.claimed_at) == (Status.PASSED, "sess-1", instant_to_iso(_CLAIMED))
+    assert (js.status, js.session_id, js.claimed_at) == (Status.PASSED, "sess-1", _CLAIMED_ISO)
     assert p.ended_elsewhere() is False
 
 
@@ -954,9 +1011,8 @@ def test_still_open_without_a_run_state_is_an_error_not_a_verdict():
     """读回发现运行态不存在（begin 之后不该发生）：抛 FileNotFoundError，按运行期落库失败处理，不当作「run 已结束」。"""
     calls, run, result, report = _recording(recorded=None)
     p = RunPersistence("r", run, result, report)
-    with pytest.raises(FileNotFoundError):
-        p.still_open()
-    assert p.ended_elsewhere() is False
+    assert (outcome(p.still_open), p.ended_elsewhere()) == (
+        Raised(FileNotFoundError, "run r 的运行状态不存在，无法确认它是否已结束"), False)
 
 
 # ---- 没有记录的执行（run --no-report）：在内存里按同一套规则给出 run 的结果 ----
@@ -1010,7 +1066,7 @@ def test_deadline_finalize_ends_unstarted_jobs_by_the_end_write(tmp_path, lock_h
     ending = RUN_ENDINGS["deadline"]
     state = run_store.load_run_state("r")
     assert (state.status, state.message, state.ended_at, state.claim_count) == (Status.ABORTED, ending.run_message, _NOW_ISO, 1)
-    assert (state.jobs["a"].status, state.jobs["a"].claimed_at) == (Status.PASSED, instant_to_iso(base))
+    assert (state.jobs["a"].status, state.jobs["a"].claimed_at) == (Status.PASSED, "2030-01-01T00:00:00+00:00")
     assert (state.jobs["b"].status, state.jobs["b"].message, state.jobs["b"].claimed_at, state.jobs["b"].result_id) == (
         Status.SKIPPED, ending.skipped_message, None, None)
     assert _job_files(tmp_path) == [f"{state.jobs['a'].result_id}.json"]
@@ -1032,20 +1088,24 @@ def test_found_ended_during_execution_stores_nothing_more_and_finalize_raises():
     p = RunPersistence("r", run, result, report)
     engine = FakeEngine({"a": [ScopeStarted(scope_id="a"), ScenarioStarted(scenario_id="a:0"),
                                ScenarioDone(scenario_id="a:0", status=Status.PASSED), ScopeDone(scope_id="a")]})
-    ex = schedule(meta, FakeResolver(engine), CollectSink(), opts=ScheduleOpts(max_concurrency=1, record=p),
+    ex = schedule(meta, FakeResolver(engine), CollectSink(),
+                  opts=ScheduleOpts(max_concurrency=1, wall_clock=lambda: _CLAIMED, record=p),
                   on_job_complete=p.on_job_complete, on_event=p.on_event)
     assert [jr.status for jr in ex.results] == [Status.PASSED] and p.ended_elsewhere() is True
-    with pytest.raises(RunAlreadyEnded) as exc:
-        p.finalize(ex)
-    assert exc.value.recorded is recorded
-    assert not any(m in ("save_job_result", "commit_job_states", "end_run", "write") for m in _methods(calls))
+    got = outcome(p.finalize, ex)
+    # 执行中的写是整项替换：带上认领时刻，不然会把它抹掉
+    assert typed((got, got.error.recorded is recorded, calls)) == (
+        Raised(RunAlreadyEnded, _ENDED_ELSEWHERE_ABORTED), True,
+        [("run", "try_claim_job", ("a", _CLAIMED_ISO)),
+         ("run", "update_job_state", _job_state("a", Status.RUNNING, claimed_at=_CLAIMED_ISO)), ("run", "load_run_state", None)])
 
 
 # ---- 前台实时落库的事件归属（ADR 0030 决定一「回调的形态」小节；ADR 0024「字段语义」节 scopeId 条）----
 
 def _foreground_two_jobs(tmp_path, lock_holder, behaviors, *, max_concurrency, after_event=None):
     """经 schedule 走前台路径（真 LocalRunStore 与 LocalResultStore，报告用记录调用的替身）执行 a、b 两个 job，另记下每一次执行中的写。
-    after_event(job, event) 在落库服务处理完一条事件之后调用，供用例安排两个 worker 的先后。"""
+    调度循环的墙钟固定为 _CLAIMED（各 job 的认领时刻）。after_event(job, event) 在落库服务处理完一条事件之后调用，供用例安排两个 worker
+    的先后。"""
     from gherkai_core.schedule import ScheduleOpts, schedule
     from tests.fake_engine import CollectSink, FakeEngine, FakeResolver
 
@@ -1066,7 +1126,8 @@ def _foreground_two_jobs(tmp_path, lock_holder, behaviors, *, max_concurrency, a
             after_event(job, event)
 
     ex = schedule(meta, FakeResolver(FakeEngine(behaviors)), CollectSink(),
-                  opts=ScheduleOpts(max_concurrency=max_concurrency, record=p), on_job_complete=p.on_job_complete, on_event=on_event)
+                  opts=ScheduleOpts(max_concurrency=max_concurrency, wall_clock=lambda: _CLAIMED, record=p),
+                  on_job_complete=p.on_job_complete, on_event=on_event)
     return p, run_store, result_store, ex, writes
 
 
@@ -1093,11 +1154,9 @@ def test_foreground_event_naming_an_unclaimed_job_does_not_touch_it(tmp_path, lo
                                                                  max_concurrency=1)
     finalized = p.finalize(ex)
     state = run_store.load_run_state("r")
-    claimed = {sid: state.jobs[sid].claimed_at for sid in ("a", "b")}
-    assert None not in claimed.values() and state.claim_count == 2
-    assert [(js.scope_id, js.status, js.session_id, js.claimed_at) for js in writes] == [
-        ("a", Status.RUNNING, "sess-A", claimed["a"]), ("a", Status.RUNNING, "sess-A", claimed["a"]),
-        ("b", Status.RUNNING, None, claimed["b"])]
+    assert (state.jobs["a"].claimed_at, state.jobs["b"].claimed_at, state.claim_count) == (_CLAIMED_ISO, _CLAIMED_ISO, 2)
+    assert typed(writes) == [_job_state("a", Status.RUNNING, session_id="sess-A", claimed_at=_CLAIMED_ISO)] * 2 + [
+        _job_state("b", Status.RUNNING, claimed_at=_CLAIMED_ISO)]
     assert _terminal_and_detail(run_store, result_store, "a") == ((Status.PASSED, "sess-A"), ("a", Status.PASSED, None, "sess-A"))
     assert _terminal_and_detail(run_store, result_store, "b") == ((Status.PASSED, None), ("b", Status.PASSED, None, None))
     assert (state.status, finalized.result.status, finalized.report_index) == (Status.PASSED, Status.PASSED, "file:///fake/r/index.html")
@@ -1128,8 +1187,7 @@ def test_foreground_event_naming_a_job_rejected_before_execution_leaves_its_sess
                                                                  max_concurrency=2, after_event=after_event)
     finalized = p.finalize(ex)
     state = run_store.load_run_state("r")
-    assert [(js.scope_id, js.status, js.session_id, js.claimed_at) for js in writes] == [
-        ("a", Status.RUNNING, "sess-A", state.jobs["a"].claimed_at)]
+    assert typed(writes) == [_job_state("a", Status.RUNNING, session_id="sess-A", claimed_at=_CLAIMED_ISO)]
     assert _terminal_and_detail(run_store, result_store, "a") == ((Status.PASSED, "sess-A"), ("a", Status.PASSED, None, "sess-A"))
     assert _terminal_and_detail(run_store, result_store, "b") == ((Status.ERROR, None), ("b", Status.ERROR, "precheck_failed", None))
     assert (state.status, finalized.result.status, finalized.report_index) == (Status.ERROR, Status.ERROR, "file:///fake/r/index.html")

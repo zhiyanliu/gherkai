@@ -18,14 +18,22 @@ from __future__ import annotations
 import itertools
 import json
 import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
-from gherkai_core.model import JobState, RunMeta, RunState, Status
+from gherkai_core.errors import RunAlreadyExists
+from gherkai_core.model import DefinitionHeader, JobState, RunMeta, RunState, Status
 from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 from tests.test_stores import _sample_run
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, json_doc, matching_text, outcome, typed  # noqa: E402
 
 pytestmark = pytest.mark.integration  # 本文件全部用例都是集成测试（默认 deselect）
 
@@ -48,6 +56,20 @@ def _s3_result_store(real_aws):
     return S3ResultStore(real_aws["s3"], real_aws["bucket"])
 
 
+def _job(scope_id: str, status: Status, *, session_id: str | None = None, claimed_at: str | None = None,
+         message: str | None = None) -> JobState:
+    """期望读回的一个 job，每个字段都写出（这里的写入口都不点名明细）。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session_id, claimed_at=claimed_at, result_id=None, message=message)
+
+
+def _state(rid: str, status: Status, jobs: dict[str, JobState], *, started_at: str | None = "2026-07-01T00:00:00Z",
+           ended_at: str | None = None, high_water_mark: int | None = None, message: str | None = None,
+           claim_count: int = 0) -> RunState:
+    """期望读回的运行态，每个字段都写出。"""
+    return RunState(run_id=rid, status=status, jobs=jobs, started_at=started_at, ended_at=ended_at, high_water_mark=high_water_mark,
+                    message=message, claim_count=claim_count)
+
+
 # ---- DynamoDBRunStore：真 DDB 的生命周期 + 真语义边界 ----
 def test_ddb_run_store_lifecycle_real(real_aws):
     """真 DDB 上执行完整实时写生命周期：create_run → update_job_state（RUNNING）→ commit_job_states（两个 job 的终态，后一次使
@@ -66,32 +88,28 @@ def test_ddb_run_store_lifecycle_real(real_aws):
         jobs={sid: JobState(scope_id=sid, status=Status.PENDING) for sid in scope_ids},
         started_at="2026-07-01T00:00:00Z",
     ))
-    s0 = store.load_run_state(rid)
-    assert s0 is not None and s0.status == Status.PENDING
-    assert all(js.status == Status.PENDING for js in s0.jobs.values())
+    assert store.load_run_state(rid) == _state(rid, Status.PENDING, {sid: _job(sid, Status.PENDING) for sid in scope_ids})
 
-    # update：单元素刷 RUNNING（含血缘）→ 另一个不受影响（真 SET jobs.#sid 的隔离性）
+    # update：单元素刷 RUNNING（含血缘）→ 另一个不受影响（真 SET jobs.#sid 的隔离性）；job 离开 pending 的同一次写把 run 级推进为
+    # running（ADR 0034 机制三）
     store.update_job_state(rid, JobState(scope_ids[0], Status.RUNNING, session_id="sess-real"))
-    mid = store.load_run_state(rid)
-    assert mid.jobs[scope_ids[0]].status == Status.RUNNING
-    assert mid.jobs[scope_ids[0]].session_id == "sess-real"
-    assert mid.jobs[scope_ids[1]].status == Status.PENDING  # 没被污染
-    assert mid.status == Status.RUNNING  # job 离开 pending 的同一次写把 run 级推进为 running（ADR 0034 机制三）
+    assert store.load_run_state(rid) == _state(rid, Status.RUNNING, {
+        scope_ids[0]: _job(scope_ids[0], Status.RUNNING, session_id="sess-real"), scope_ids[1]: _job(scope_ids[1], Status.PENDING)})
 
     # 各自完成：终态写，最后一个使 run 成为终态（真 DDB 保留字 status/ended_at 的 SET）
     assert store.commit_job_states(rid, [JobState(scope_ids[0], Status.PASSED, session_id="sess-real")],
                                    ended_at="2026-07-01T00:04:00Z") is CommitOutcome.OPEN
     assert store.commit_job_states(rid, [JobState(scope_ids[1], Status.FAILED)],
                                    ended_at="2026-07-01T00:05:00Z") is CommitOutcome.ENDED_RUN
-    with pytest.raises(FileExistsError):
-        store.create_run(meta, RunState(run_id=rid, status=Status.PENDING, jobs={}))
+    assert outcome(store.create_run, meta, RunState(run_id=rid, status=Status.PENDING, jobs={})) == Raised(
+        RunAlreadyExists, f"run {rid} 已存在，不重新建立")
 
-    final = store.load_run_state(rid)
-    assert final.status == Status.FAILED and final.ended_at == "2026-07-01T00:05:00Z"
-    assert final.started_at == "2026-07-01T00:00:00Z"  # create 填的起点保留
-    assert final.jobs[scope_ids[0]] == JobState(scope_ids[0], Status.PASSED, session_id="sess-real")
+    # create 填的起点保留
+    assert store.load_run_state(rid) == _state(rid, Status.FAILED, {
+        scope_ids[0]: _job(scope_ids[0], Status.PASSED, session_id="sess-real"), scope_ids[1]: _job(scope_ids[1], Status.FAILED)},
+        ended_at="2026-07-01T00:05:00Z")
     # definition 也读回（META item JSON blob 真往返）
-    assert store.load_run_meta(rid).jobs[0].scope_id == scope_ids[0]
+    assert store.load_run_meta(rid) == meta
 
 
 def test_ddb_update_before_create_raises_real(real_aws):
@@ -99,10 +117,10 @@ def test_ddb_update_before_create_raises_real(real_aws):
     带回的条目）；结束写写不成；都不臆造 STATE。"""
     store = _ddb_store(real_aws)
     rid = _uniq("ddb-nocreate")  # 从不 create，无需登记清理（没写入）
-    with pytest.raises(FileNotFoundError):
-        store.update_job_state(rid, JobState("s", Status.RUNNING))
-    with pytest.raises(FileNotFoundError):
-        store.commit_job_states(rid, [JobState("s", Status.PASSED)], ended_at="t")
+    assert outcome(store.update_job_state, rid, JobState("s", Status.RUNNING)) == Raised(
+        FileNotFoundError, f"update_job_state：STATE 不存在（须先 create_run）：{rid}")
+    assert outcome(store.commit_job_states, rid, [JobState("s", Status.PASSED)], ended_at="t") == Raised(
+        FileNotFoundError, f"commit_job_states：STATE 不存在（须先 create_run）：{rid}")
     assert store.end_run(rid, RUN_ENDINGS["deadline"], ended_at="t") is False
     assert store.load_run_state(rid) is None
 
@@ -127,17 +145,18 @@ def test_ddb_claim_advances_run_and_is_rejected_after_the_run_ends_real(real_aws
     store = _ddb_store(real_aws)
     rid, _meta, scope_ids, _initial = _real_run(store, real_aws, "ddb-claim")
     assert store.try_claim_job(rid, scope_ids[0], claimed_at="2026-07-01T00:00:01Z") is True
-    mid = store.load_run_state(rid)
-    assert mid.status == Status.RUNNING and mid.high_water_mark == 0
-    assert mid.jobs[scope_ids[0]] == JobState(scope_ids[0], Status.RUNNING, claimed_at="2026-07-01T00:00:01Z")
-    assert mid.jobs[scope_ids[1]].status == Status.PENDING
+    claimed = _job(scope_ids[0], Status.RUNNING, claimed_at="2026-07-01T00:00:01Z")
+    assert store.load_run_state(rid) == _state(rid, Status.RUNNING, {
+        scope_ids[0]: claimed, scope_ids[1]: _job(scope_ids[1], Status.PENDING)}, high_water_mark=0, claim_count=1)
 
     assert store.end_run_as_error(rid, "原因", ended_at="2026-07-01T00:01:00Z") is True
-    before = store.load_run_state(rid)
-    assert (before.status, before.message, before.jobs[scope_ids[1]]) == (
-        Status.ERROR, "原因", JobState(scope_ids[1], Status.ERROR, message="原因"))
+    ended = _state(rid, Status.ERROR, {
+        scope_ids[0]: _job(scope_ids[0], Status.ERROR, claimed_at="2026-07-01T00:00:01Z", message="原因"),
+        scope_ids[1]: _job(scope_ids[1], Status.ERROR, message="原因")},
+        ended_at="2026-07-01T00:01:00Z", high_water_mark=0, message="原因", claim_count=1)
+    assert store.load_run_state(rid) == ended
     assert store.try_claim_job(rid, scope_ids[1], claimed_at="2026-07-01T00:02:00Z") is False
-    assert store.load_run_state(rid) == before
+    assert store.load_run_state(rid) == ended
 
 
 @pytest.mark.parametrize("hwm", [0, 3], ids=["same_hwm", "higher_hwm"])
@@ -238,8 +257,9 @@ def test_ddb_projection_writes_a_job_only_when_its_content_differs_real(real_aws
     assert store.project_state(rid, projected) is True
     raw = _raw_state(real_aws, rid)
     assert (raw["write_seq"], raw["high_water_mark"]) == (seq + 1, 1)
-    assert store.load_run_state(rid).jobs[sid] == JobState(sid, Status.RUNNING, session_id="sess-1",
-                                                           claimed_at="2026-07-01T00:00:01Z")
+    assert store.load_run_state(rid) == _state(rid, Status.RUNNING, {
+        sid: _job(sid, Status.RUNNING, session_id="sess-1", claimed_at="2026-07-01T00:00:01Z"),
+        scope_ids[1]: _job(scope_ids[1], Status.PENDING)}, high_water_mark=1, claim_count=1)
 
 
 def test_ddb_whole_jobs_writes_merge_unknown_attributes_real(real_aws):
@@ -486,7 +506,7 @@ def test_wide_definition_round_trips_through_head_and_jobs_object_real(real_aws)
     head = real_aws["ddb"].Table(real_aws["table_name"]).get_item(
         Key={"run_id": rid, "item_type": "META"}, ConsistentRead=True)["Item"]
     assert len(head["meta_json"].encode("utf-8")) < 1024
-    assert json.loads(real_aws["s3"].get_object(Bucket=real_aws["bucket"], Key=key)["Body"].read()) == \
+    assert json_doc(real_aws["s3"].get_object(Bucket=real_aws["bucket"], Key=key)["Body"].read().decode("utf-8"), end="") == \
         run_meta_to_dict(meta)["jobs"]
 
 
@@ -504,7 +524,6 @@ def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
     from botocore.exceptions import ClientError
 
     from gherkai_core.adapters.run_store import jobs_object
-    from gherkai_core.errors import RunAlreadyExists
 
     store = _ddb_store(real_aws)
     for same_key in (False, True):
@@ -516,18 +535,19 @@ def test_recreating_a_run_changes_no_record_real(real_aws, monkeypatch):
         store.create_run(meta, RunState(run_id=rid, status=Status.PENDING,
                                         jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs}))
         before = _snapshot_real(real_aws, rid)
-        with pytest.raises(RunAlreadyExists) as exc:
-            store.create_run(_wide_meta(rid, 2, 1), RunState(run_id=rid, status=Status.PENDING, jobs={}))
+        got = outcome(store.create_run, _wide_meta(rid, 2, 1), RunState(run_id=rid, status=Status.PENDING, jobs={}))
         after = _snapshot_real(real_aws, rid)
+        assert got == Raised(RunAlreadyExists, f"run {rid} 已存在，不重新建立")
         assert after[:2] == before[:2]
         if same_key:
-            assert isinstance(exc.value.__cause__, ClientError)
-            assert exc.value.__cause__.response["Error"]["Code"] == "PreconditionFailed"
+            # 说明的后半句出自 S3、用例固定不了：按错误码与操作比
+            assert typed(Raised.of(got.error.__cause__)) == typed(Raised(ClientError, matching_text(
+                r"An error occurred \(PreconditionFailed\) when calling the PutObject operation: .*")))
             assert after[2] == before[2]
         else:
             assert {k: after[2][k] for k in before[2]} == before[2] and len(after[2]) == len(before[2]) + 1
             # 头的条件写被挡下时错误里带回已有的头（ReturnValuesOnConditionCheckFailure），它指向先建的 jobs 对象
-            assert exc.value.__cause__.response["Item"]["jobs_ref"] == {"S": before[0]["jobs_ref"]}
+            assert got.error.__cause__.response["Item"]["jobs_ref"] == {"S": before[0]["jobs_ref"]}
         assert store.load_run_meta(rid) == meta
         monkeypatch.undo()
 
@@ -621,8 +641,9 @@ def test_create_run_takes_its_own_lost_write_as_written_real(real_aws, mode, ste
     rid = _uniq(f"lost-{step.lower()}-{mode}")
     real_aws["cleanup_run_id"](rid)
     meta = _sample_run(rid).run_meta
-    state = RunState(run_id=rid, status=Status.PENDING, started_at="t",
-                     jobs={j.scope_id: JobState(j.scope_id, Status.PENDING) for j in meta.jobs})
+    state = RunState(run_id=rid, status=Status.PENDING, started_at="t", ended_at=None, high_water_mark=None, message=None,
+                     claim_count=0, jobs={j.scope_id: JobState(scope_id=j.scope_id, status=Status.PENDING, session_id=None,
+                                                               claimed_at=None, result_id=None, message=None) for j in meta.jobs})
 
     store.create_run(meta, state)
 
@@ -728,7 +749,9 @@ def test_a_claim_takes_its_own_lost_write_as_claimed_real(real_aws, mode):
     assert dropped == [200], f"第一次请求没有写成（状态码 {dropped}），没有测到要测的情形"
     assert [(attempt, outcome, responded) for _, attempt, outcome, responded in log] == [
         (1, "ReadTimeoutError", False), (2, "ConditionalCheckFailedException", True)]
-    assert store.load_run_state(rid).jobs[sid] == JobState(sid, Status.RUNNING, claimed_at=claimed_at)
+    assert store.load_run_state(rid) == _state(rid, Status.RUNNING, {
+        sid: _job(sid, Status.RUNNING, claimed_at=claimed_at), meta.jobs[1].scope_id: _job(meta.jobs[1].scope_id, Status.PENDING)},
+        started_at="t", claim_count=1)
     _, raw_state, _ = _snapshot_real(real_aws, rid)
     assert (raw_state["claim_count"], raw_state["write_seq"]) == (1, 1)
     [token] = sent
@@ -784,9 +807,10 @@ def test_missing_jobs_object_reads_as_missing_key_with_list_permission_real(real
     store.create_run(meta, RunState(run_id=rid, status=Status.PENDING, jobs={}))
     [key] = _jobs_keys_real(real_aws, rid)
     real_aws["s3"].delete_object(Bucket=real_aws["bucket"], Key=key)
-    with pytest.raises(JobsObjectUnreadable) as exc:
-        store.load_run_meta(rid)
-    assert (exc.value.failure, exc.value.error_code) == (JobsObjectFailure.MISSING, "NoSuchKey")
+    got = outcome(store.load_run_meta, rid)
+    assert (got, got.error.failure, got.error.error_code) == (Raised(
+        JobsObjectUnreadable, f"读取 run {rid} 的提交记录里的 job 列表（s3://{real_aws['bucket']}/{key}）失败：对象不存在"),
+        JobsObjectFailure.MISSING, "NoSuchKey")
 
 
 def test_store_without_jobs_objects_reports_missing_wiring_real(real_aws):
@@ -801,12 +825,13 @@ def test_store_without_jobs_objects_reports_missing_wiring_real(real_aws):
     bare = DynamoDBRunStore(real_aws["ddb"].Table(real_aws["table_name"]))
     other = _uniq("no-wiring-create")
     real_aws["cleanup_run_id"](other)
-    with pytest.raises(RuntimeError, match="jobs_objects"):
-        bare.create_run(_sample_run(other).run_meta, RunState(run_id=other, status=Status.PENDING, jobs={}))
-    with pytest.raises(RuntimeError, match="jobs_objects"):
-        bare.load_run_meta(rid)
-    assert bare.peek_definition_header(rid)[:2] == (2, None)
-    assert bare.load_run_state(rid) is not None
+    unwired = Raised(RuntimeError, "本进程的 RunStore 没有配置提交记录里 job 列表的存取，建不了 run、也读不了整份提交记录"
+                                   "（配置缺失：起 RunStore 的地方须注入 jobs_objects）")
+    assert outcome(bare.create_run, _sample_run(other).run_meta, RunState(run_id=other, status=Status.PENDING, jobs={})) == unwired
+    assert outcome(bare.load_run_meta, rid) == unwired
+    assert typed(bare.peek_definition_header(rid)) == typed(DefinitionHeader(
+        schema_version=2, cli_version=None, deadline_at=datetime(2026, 6, 29, 2, 15, tzinfo=timezone.utc)))
+    assert bare.load_run_state(rid) == _state(rid, Status.PENDING, {}, started_at=None)
     assert _snapshot_real(real_aws, other) == (None, None, {})
 
 
@@ -814,12 +839,6 @@ def test_store_without_jobs_objects_reports_missing_wiring_real(real_aws):
 # DDB 400KB item 上限：moto 抓不到的真语义（真连独有价值，见 tests/README + ADR 0030 决定六）
 # moto 5.x 只在 put_item 校验 400KB、update_item 增量路径**零校验**；真 DDB 对两条路径都计入 400KB。
 # ============================================================================
-
-
-def _is_ddb_too_large(exc) -> bool:
-    """真 DDB item 超 400KB 的 ValidationException 判定（不硬编字节数/次数，躲阈值/版本漂移的 flaky）。"""
-    err = exc.value.response.get("Error", {})
-    return err.get("Code") == "ValidationException" and "size" in err.get("Message", "").lower()
 
 
 def test_ddb_state_item_grows_past_400kb_on_incremental_update_real(real_aws):
@@ -841,10 +860,16 @@ def test_ddb_state_item_grows_past_400kb_on_incremental_update_real(real_aws):
     del rid_meta
 
     big = "x" * 30000  # 每个 job entry ~30KB（session_id 放大点）；~14 个即越 400KB
-    with pytest.raises(ClientError) as exc:
+
+    def grow() -> None:
         for sid in scope_ids:  # 硬上限防死循环（远早于此就该撞限）
             store.update_job_state(rid, JobState(sid, Status.RUNNING, session_id=big))
-    assert _is_ddb_too_large(exc), f"应因 STATE item 超 400KB 抛 ValidationException，实际 {exc.value}"
+
+    got = outcome(grow)
+    # 错误的说明出自 DynamoDB、用例固定不了：按错误码与说明里提到大小比；不写死字节数与次数，上限或服务的版本变了照样成立
+    assert typed(got) == typed(Raised(ClientError, matching_text(
+        r"An error occurred \(ValidationException\) when calling the UpdateItem operation: (?i:.*size.*)"))), \
+        f"应因 STATE item 超 400KB 抛 ValidationException，实际 {got!r}"
 
 
 def test_ddb_empty_string_scalar_and_map_entry_real(real_aws):

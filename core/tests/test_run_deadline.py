@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +16,10 @@ from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import RunMeta
 from gherkai_core.serialize import instant_from_iso, instant_to_iso, run_meta_from_dict, run_meta_to_dict
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 UTC = timezone.utc
 DEADLINE = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
@@ -68,9 +74,12 @@ def test_past_overdue_is_strictly_after_three_hundred_seconds_past_the_deadline(
     assert rd.past_overdue(now, DEADLINE) is past
 
 
+# 不带时区的时刻与带时区的期限相比时 Python 自己抛出的那一句
+_NAIVE_COMPARED = Raised(TypeError, "can't compare offset-naive and offset-aware datetimes")
+
+
 def test_past_overdue_rejects_a_naive_wall_clock():
-    with pytest.raises(TypeError):
-        rd.past_overdue(datetime(2026, 11, 15, 11, 0, 0), DEADLINE)
+    assert outcome(rd.past_overdue, datetime(2026, 11, 15, 11, 0, 0), DEADLINE) == _NAIVE_COMPARED
 
 
 def test_comparisons_hold_across_time_zones():
@@ -82,8 +91,7 @@ def test_comparisons_hold_across_time_zones():
 
 def test_naive_wall_clock_is_rejected_rather_than_compared():
     """不带时区的时刻不能与期限比较：Python 抛 TypeError，误注入的时钟不会悄悄得出结论。"""
-    with pytest.raises(TypeError):
-        rd.past_stop_start(datetime(2026, 11, 15, 9, 59, 30), DEADLINE)
+    assert outcome(rd.past_stop_start, datetime(2026, 11, 15, 9, 59, 30), DEADLINE) == _NAIVE_COMPARED
 
 
 def test_job_cutoff_is_the_budget_when_it_ends_before_the_deadline():
@@ -124,16 +132,21 @@ _OUT_OF_RANGE_DEADLINES = ["9999-12-31T23:59:00+00:00", "9999-12-31T20:00:00-10:
                            "0001-01-01T00:00:30+00:00", "9999-12-31T23:50:00+00:00", "0001-01-01T06:00:00+00:00"]
 
 
-@pytest.mark.parametrize("bad", ["2026-11-15T10:00:00", "不是时刻", "", *_OUT_OF_RANGE_DEADLINES])
-def test_deadline_of_and_the_definition_reader_reject_the_same_values(bad):
+@pytest.mark.parametrize("bad, rejected", [
+    ("2026-11-15T10:00:00", "时刻须带时区，现为 '2026-11-15T10:00:00'"),
+    # 不是 ISO 时刻的两个：Python 解析 ISO 时刻时自己抛出的那一句
+    ("不是时刻", "Invalid isoformat string: '不是时刻'"),
+    ("", "Invalid isoformat string: ''"),
+    *((bad, f"期限越出可表示的范围，现为 {bad!r}") for bad in _OUT_OF_RANGE_DEADLINES),
+])
+def test_deadline_of_and_the_definition_reader_reject_the_same_values(bad, rejected):
     """执行方取期限与读 definition 时的校验共用一处解析（`deadline_from_iso`）：读端拒绝的值，deadline_of 同样拒绝，含由它推出的时刻
     越出可表示范围的值。"""
-    with pytest.raises(ValueError):
-        rd.deadline_of(_meta(bad))
+    assert outcome(rd.deadline_of, _meta(bad)) == Raised(ValueError, rejected)
     d = run_meta_to_dict(_meta("2026-11-15T10:00:00+00:00"))
     d["deadline_at"] = bad
-    with pytest.raises(DefinitionContractError, match="deadline_at 须为带时区的 ISO 时刻"):
-        run_meta_from_dict(d)
+    assert outcome(run_meta_from_dict, d) == Raised(
+        DefinitionContractError, f"definition 里 run_meta 的 deadline_at 须为带时区的 ISO 时刻，且在可表示的时刻范围之内（现为 {bad!r}）")
 
 
 @pytest.mark.parametrize("bad", _OUT_OF_RANGE_DEADLINES)
@@ -141,8 +154,7 @@ def test_deadline_from_iso_rejects_a_deadline_whose_derived_times_are_out_of_ran
     """期限本身是带时区的合法时刻、`instant_from_iso` 读得出，而换算到 UTC 或本机时区、减去停止启动的提前量或加 300 秒时会抛
     OverflowError：`deadline_from_iso` 以 ValueError 拒绝它，用到期限的各处按「不是合法时刻」处理，不在推算或显示时抛出。"""
     instant_from_iso(bad)  # 单看时刻本身读得出
-    with pytest.raises(ValueError, match="越出可表示的范围"):
-        rd.deadline_from_iso(bad)
+    assert outcome(rd.deadline_from_iso, bad) == Raised(ValueError, f"期限越出可表示的范围，现为 {bad!r}")
 
 
 def test_deadline_from_iso_keeps_two_days_from_both_ends_of_the_representable_range():
@@ -157,8 +169,7 @@ def test_deadline_from_iso_keeps_two_days_from_both_ends_of_the_representable_ra
             rd.overdue_at(deadline).astimezone(timezone(timedelta(hours=hours)))
             rd.stop_start_at(deadline).astimezone(timezone(timedelta(hours=hours)))
     for beyond in ("9999-12-30T00:00:00+00:00", "0001-01-02T23:59:59.999999+00:00"):
-        with pytest.raises(ValueError, match="越出可表示的范围"):
-            rd.deadline_from_iso(beyond)
+        assert outcome(rd.deadline_from_iso, beyond) == Raised(ValueError, f"期限越出可表示的范围，现为 {beyond!r}")
 
 
 def test_instant_parse_and_write_round_trip_in_utc():
@@ -170,15 +181,19 @@ def test_instant_parse_and_write_round_trip_in_utc():
     assert instant_to_iso(instant_from_iso(written)) == written
 
 
-@pytest.mark.parametrize("bad", [None, 1731664800, "2026-11-15T10:00:00", "x"])
-def test_instant_from_iso_rejects_values_that_are_not_aware_iso_strings(bad):
-    with pytest.raises(ValueError):
-        instant_from_iso(bad)
+@pytest.mark.parametrize("bad, rejected", [
+    (None, "时刻须为 ISO 字符串，现为 None"),
+    (1731664800, "时刻须为 ISO 字符串，现为 1731664800"),
+    ("2026-11-15T10:00:00", "时刻须带时区，现为 '2026-11-15T10:00:00'"),
+    ("x", "Invalid isoformat string: 'x'"),  # Python 解析 ISO 时刻时自己抛出的那一句
+])
+def test_instant_from_iso_rejects_values_that_are_not_aware_iso_strings(bad, rejected):
+    assert outcome(instant_from_iso, bad) == Raised(ValueError, rejected)
 
 
 def test_instant_to_iso_rejects_naive_datetimes():
-    with pytest.raises(ValueError, match="须带时区"):
-        instant_to_iso(datetime(2026, 11, 15, 10, 0, 0))
+    assert outcome(instant_to_iso, datetime(2026, 11, 15, 10, 0, 0)) == Raised(
+        ValueError, "时刻须带时区，现为 datetime.datetime(2026, 11, 15, 10, 0)")
 
 
 def test_system_wall_clock_is_aware_utc():

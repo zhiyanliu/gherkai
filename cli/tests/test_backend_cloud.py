@@ -212,41 +212,37 @@ def _forbid_run_steps(monkeypatch) -> None:
     monkeypatch.setattr(m, "_setup_tunnel", forbidden)
 
 
+# 命令行给出云端后端时 run 的那一句（逐字）：后端由命令行给出，不提「用 --backend local 覆盖配置文件」
+_RUN_CLOUD_BACKEND_FROM_COMMAND_LINE = (
+    "gherkai run 只在本机执行，不支持云端后端（--backend 给出的是 cloud）：要在云端后端执行，请用 gherkai submit --backend cloud 提交"
+    "（按要提交到的后端给出 --prefix、--region 与 --profile），再用提交成功时给出的 status 命令查看进度。\n")
+
+
 @pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
-def test_run_with_cloud_backend_exits_2_pointing_to_submit_before_any_check(tmp_path, monkeypatch, capsys, mode):
+def test_run_with_cloud_backend_exits_2_pointing_to_submit_before_any_check(tmp_path, monkeypatch, mode):
     """命令行给出 `run --backend cloud`：以退出码 2 结束，说明 run 只在本机执行、云端后端经 `gherkai submit --backend cloud` 提交。
-    拒绝排在一切检查之前：不读 feature、不问本机 worker、不解析 AWS 身份、不起隧道、不落库，一次云端调用都不发。
-    带 --json 时标准输出为空（机读契约：先看退出码，标准输出非空才解析），那句说明只在标准错误。"""
+    拒绝排在一切检查之前：不读 feature、不问本机 worker、不解析 AWS 身份、不起隧道、不落库（临时目录里只有用例写的 feature），一次
+    云端调用都不发。带 --json 时标准输出为空（机读契约：先看退出码，标准输出非空才解析），那句说明只在标准错误。"""
     record: list = []
     _fake_s3, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     _forbid_run_steps(monkeypatch)
     reports = tmp_path / "reports"
-    rc = m.main(["run", str(_write_feature(tmp_path)), "--backend", "cloud", "--report-dir", str(reports),
-                 "--grace", "300", "--expose-local", "http://localhost:3000", *mode])
-    assert rc == 2
-    cap = capsys.readouterr()
-    assert cap.out == ""
-    err = cap.err
-    assert "gherkai run 只在本机执行" in err and "--backend" in err and "gherkai submit --backend cloud" in err
-    assert "--backend local" not in err   # 后端由命令行给出：不提「用 --backend local 覆盖配置文件」
-    assert "Traceback" not in err
+    got = cli_exit(["run", str(_write_feature(tmp_path)), "--backend", "cloud", "--report-dir", str(reports),
+                    "--grace", "300", "--expose-local", "http://localhost:3000", *mode])
+    assert got == Exit(2, "", _RUN_CLOUD_BACKEND_FROM_COMMAND_LINE)
     assert record == [] and preflight_calls == [] and made["variant"] == []
-    assert not reports.exists()
+    assert tree(tmp_path) == {".": Dir(), "demo.feature": File('Feature: demo\n  Scenario: s\n    When "做点啥"\n'.encode("utf-8"))}
 
 
-def test_run_with_cloud_backend_and_submit_only_flags_still_points_to_submit(tmp_path, monkeypatch, capsys):
+def test_run_with_cloud_backend_and_submit_only_flags_still_points_to_submit(tmp_path, monkeypatch):
     """按 submit 的写法在 run 上同给 `--backend cloud` 与 run 没有的云端参数（--prefix、--worker-variant）：仍是那句指向
     submit 的说明、退出码 2，不被「不认识的参数」的报错盖过，也不做任何检查。"""
     record: list = []
     _fake_s3, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     _forbid_run_steps(monkeypatch)
-    rc = m.main(["run", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
-                 "--worker-variant", "login", "--json"])
-    assert rc == 2
-    cap = capsys.readouterr()
-    assert cap.out == ""
-    assert "gherkai submit --backend cloud" in cap.err
-    assert "unrecognized arguments" not in cap.err
+    got = cli_exit(["run", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
+                    "--worker-variant", "login", "--json"])
+    assert got == Exit(2, "", _RUN_CLOUD_BACKEND_FROM_COMMAND_LINE)
     assert record == [] and preflight_calls == [] and made["variant"] == []
 
 
@@ -260,71 +256,119 @@ def test_run_with_cloud_backend_and_submit_only_flags_still_points_to_submit(tmp
     ["run", "--backend", "local", "--back=cloud"],
 ], ids=["no-feature", "no-feature-json", "equals-form", "submit-only-flag-equals-form", "last-backend-wins",
         "abbreviated-option", "abbreviated-option-overrides-earlier-local"])
-def test_run_with_cloud_backend_points_to_submit_even_when_other_arguments_are_wrong(monkeypatch, capsys, argv):
+def test_run_with_cloud_backend_points_to_submit_even_when_other_arguments_are_wrong(monkeypatch, argv):
     """云端后端下 run 一律先给那句指向 submit 的说明：没有给 feature、选项写成等号形式、带着 submit 才有的参数时都一样，
     不被「缺少 features」「不认识的参数」这类解析报错盖过；退出码 2，标准输出为空，不做任何检查。"""
     record: list = []
     _fake_s3, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     _forbid_run_steps(monkeypatch)
-    rc = m.main(argv)
-    assert rc == 2
-    cap = capsys.readouterr()
-    assert cap.out == ""
-    assert "gherkai run 只在本机执行" in cap.err and "gherkai submit --backend cloud" in cap.err
-    assert "required" not in cap.err and "unrecognized arguments" not in cap.err
+    assert cli_exit(argv) == Exit(2, "", _RUN_CLOUD_BACKEND_FROM_COMMAND_LINE)
     assert record == [] and preflight_calls == [] and made["variant"] == []
 
 
 @pytest.mark.parametrize("override", [["--back", "local"], ["--back=local"], ["--backend", "local"]],
                          ids=["abbreviated", "abbreviated-equals-form", "full-name"])
-def test_run_whose_last_backend_is_local_is_not_turned_away(tmp_path, monkeypatch, capsys, override):
+def test_run_whose_last_backend_is_local_is_not_turned_away(tmp_path, monkeypatch, override):
     """对偶：命令行先给 cloud、后面又给 local（含参数解析接受的缩写写法）时，生效的后端是 local，run 照常进入本机路径，
-    不给那句指向 submit 的说明。这里用一个不存在的 feature 让本机路径在入口校验处停下。"""
+    不给那句指向 submit 的说明。这里用一个不存在的 feature 让本机路径在入口校验处停下；系统给的错误原文按平台的 errno 拼出。"""
+    import errno
+    import os
+
     monkeypatch.chdir(tmp_path)
-    rc = m.main(["run", "missing.feature", "--backend", "cloud", *override, "--json"])
-    cap = capsys.readouterr()
-    assert "gherkai submit --backend cloud" not in cap.err
-    assert rc == 2 and "missing.feature" in cap.err
+    assert cli_exit(["run", "missing.feature", "--backend", "cloud", *override, "--json"]) == Exit(
+        2, "", f"读 feature 失败：[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: 'missing.feature'\n")
 
 
-def test_run_help_is_available_with_cloud_backend_on_the_command_line(capsys):
-    """对偶：同给 --help 时照常打印帮助、退出码 0，不被那句拒绝拦下。"""
-    with pytest.raises(SystemExit) as ei:
-        m.main(["run", "--backend", "cloud", "--help"])
-    assert ei.value.code == 0
-    assert "usage:" in capsys.readouterr().out
+# `gherkai run --help` 的整份输出（终端宽度 400 列，各项的说明各占一行）；`_RUN_USAGE_400_COLUMNS` 是其中的用法一段，参数解析报错时同样写出它
+_RUN_USAGE_400_COLUMNS = (
+    "usage: gherkai run [-h] [--config FILE] [--default-engine {midscene,novaact}] [--assertion-votes N] [--max-concurrency "
+    "MAX_CONCURRENCY] [--default-job-timeout S] [--grace GRACE] [--expose-local ORIGIN] [--tunnel {ngrok}] [--scope ID] [--tags "
+    "TAG[,TAG...]] [--scenario SEL] [--fail-fast] [--json] [--quiet] [--report-dir DIR] [--no-report] [--steps-dir DIR] "
+    "[--android-device-arn ARN]\n"
+    "                   [--ios-device-arn ARN] [--device-farm-project-arn ARN] [--app-bucket NAME] [--backend {local,cloud}] [--region R] "
+    "[--profile P]\n"
+    "                   [features ...]\n")
+_RUN_HELP_400_COLUMNS = _RUN_USAGE_400_COLUMNS + (
+    "\n"
+    "positional arguments:\n"
+    "  features              一个或多个 .feature 路径（至少一个）\n"
+    "\n"
+    "options:\n"
+    "  -h, --help            show this help message and exit\n"
+    "  --config FILE         项目配置文件 gherkai.toml 的路径（不给时依次找环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml；都没有就不用配置文件）。取值顺序：命令行选项 > 环境变量 > 配置文件 > "
+    "内建默认\n"
+    "  --default-engine {midscene,novaact}\n"
+    "                        未标 @engine 的 scope 用的默认引擎（默认 novaact）；标了 @engine: 的 scope 按 tag 走、不受此影响\n"
+    "  --assertion-votes N   AI 断言（Then）投票次数，取 1 到 5 之间的整数（默认 1 即单次判定）；调高（如 3 或 5）启用抖动检测：执行 N 次取多数票\n"
+    "  --max-concurrency MAX_CONCURRENCY\n"
+    "                        同时运行的 worker 上限（默认 4；并发只改同时开几个会话（桌面目标是浏览器会话，设备目标是远程访问会话）、不改 job 数与总费用，配额紧可调低）\n"
+    "  --default-job-timeout S\n"
+    "                        未标 @timeout 的 scope 用的 job 墙钟预算秒（不给时按测试目标取缺省：桌面 300 秒，设备为获取预算加 900 秒；给 <=0 对任何目标都取上限 7200 秒；给正值时不得超过 7200 秒，"
+    "设备 scope 还不得低于获取预算加 180 秒）；标了 @timeout:N 的按 tag 走\n"
+    "  --grace GRACE         停止后等 worker 优雅退出的宽限秒（默认按本 run 用到的引擎自己报的最短收尾宽限推导，通常是分钟量级）；更短的宽限可能让 worker 在释放会话（浏览器会话或远程访问会话）或保存产物之前被强制终止，"
+    "给出小于该宽限的值直接以退出码 2 结束\n"
+    "  --expose-local ORIGIN\n"
+    "                        把「本机可达」的被测应用经隧道暴露给云端浏览器与真机上的浏览器：值为 feature 中书写的原始 origin（如 http://localhost:3000，也可是局域网地址），gherkai 会起隧道并把 job "
+    "文本中作为地址出现的该值替换成隧道的公网地址；访问受本次运行专用的会话保护（引擎的浏览器在第一个场景之前凭令牌换到会话 cookie）；隧道由执行这条命令的 gherkai 进程持有，随它退出而关闭。需要安装 gherkai 的 tunnel "
+    "组件（gherkai[tunnel]）并设置环境变量 NGROK_AUTHTOKEN\n"
+    "  --tunnel {ngrok}      --expose-local 用的隧道 provider（默认 ngrok，当前唯一实现）\n"
+    "  --scope ID            只运行这些 scope（可重复，任一命中）：值为报告/JSON 里的 scope_id——@scope 的名字，或未标 scope 时的 <文件>:<行号>。重新运行某个失败的 job 用它最直接；与 "
+    "--tags/--scenario 同给时都要满足\n"
+    "  --tags TAG[,TAG...]   只运行带这些 tag 的 scenario：一个值内逗号分隔为「任一命中」，重复给本 flag 为「都要命中」；@ 可省。feature 行的 tag 已传给其下每个 scenario\n"
+    "  --scenario SEL        只运行这些 scenario（可重复，任一命中）：SEL 形如 <文件>:<行号>，或 行号 / :行号，或标题的一段文字（区分大小写）。与 --tags 同给时两者都要满足\n"
+    "  --fail-fast           任一 job 出错即中止这个 run 的其余 job\n"
+    "  --json                标准输出只打机器可读 JSON（不打文本汇总；进度与诊断照常走标准错误，逐事件进度可用 --quiet 静音）\n"
+    "  --quiet               少进屏幕/上下文：不打逐事件进度；worker 日志改落 <report-dir>/<run_id>/worker.log（--no-report 时落系统临时目录），只打一行位置；仍打文本汇总\n"
+    "  --report-dir DIR      归集报告落点（默认 reports/；每次 run 落 DIR/<run_id>/）\n"
+    "  --no-report           跳过报告归集（CI 只看退出码/JSON、或调试时不想落盘）\n"
+    "  --steps-dir DIR       你自己的确定性 step 目录（不给时依次取环境变量 GHERKAI_STEPS_DIR、配置文件的 steps-dir，都没有则 ./steps 存在即用）：worker 启动时按路径排序递归加载其中的 step "
+    "定义文件，注册进它的确定性 step 注册表。值随提交记录走\n"
+    "  --android-device-arn ARN\n"
+    "                        Android 的设备 scope 用哪台设备（Device Farm 设备 ARN）；优先于环境变量 GHERKAI_ANDROID_DEVICE_ARN 与配置文件 [devices.android]。"
+    "按系统版本挑选只能在配置文件里给\n"
+    "  --ios-device-arn ARN  iOS 的设备 scope 用哪台设备（Device Farm 设备 ARN）；优先于环境变量 GHERKAI_IOS_DEVICE_ARN 与配置文件 [devices.ios]。按系统版本挑选只能在配置文件里给\n"
+    "  --device-farm-project-arn ARN\n"
+    "                        [本机后端] 远程访问会话所属的 Device Farm 项目 ARN；优先于环境变量 GHERKAI_DEVICE_FARM_PROJECT_ARN 与配置文件 [devices] project-arn。"
+    "云端后端用部署时建立的项目，本项不生效\n"
+    "  --app-bucket NAME     [本机后端] 放安装包的 S3 桶；优先于环境变量 GHERKAI_APP_BUCKET 与配置文件 [devices] app-bucket。云端后端用产物桶，本项不生效\n"
+    "  --backend {local,cloud}\n"
+    "                        执行后端：run 只在本机执行（local，默认：在本机起 worker、文件落 --report-dir）；给出 cloud 时以退出码 2 结束，云端后端的执行用 gherkai submit --backend "
+    "cloud 提交\n"
+    "  --region R            AWS region（依次取本参数、环境变量 AWS_REGION、AWS_DEFAULT_REGION、配置文件 [common] region、所选 profile 配置的 region）；本机发起的 AWS "
+    "调用与 worker 都用它\n"
+    "  --profile P           AWS profile（依次取本参数、环境变量 AWS_PROFILE、配置文件 [common] profile）；用于本机发起的 AWS 调用与 worker；该 profile 配置的 region 也作为 "
+    "--region 的最后一级回落\n")
 
 
-def test_run_without_a_feature_on_the_local_backend_is_reported_by_argument_parsing(capsys):
-    """对偶：本机后端下没有给 feature，仍由命令行解析报出缺少参数、退出码 2，不改说成「改用 submit」。"""
-    with pytest.raises(SystemExit) as ei:
-        m.main(["run", "--backend", "local"])
-    assert ei.value.code == 2
-    err = capsys.readouterr().err
-    assert "features" in err and "gherkai submit --backend cloud" not in err
+def test_run_help_is_available_with_cloud_backend_on_the_command_line(monkeypatch):
+    """对偶：同给 --help 时照常打印帮助、退出码 0，不被那句拒绝拦下。终端宽度固定，帮助按固定的宽度折行。"""
+    monkeypatch.setenv("COLUMNS", "400")
+    assert cli_exit(["run", "--backend", "cloud", "--help"]) == Exit(0, _RUN_HELP_400_COLUMNS, "")
 
 
-def test_run_without_cloud_backend_reports_submit_only_flags_as_unrecognized(tmp_path, capsys):
-    """对偶：没有给出云端后端时，run 不认识的参数照常由命令行解析报出、退出码 2，不改说成「改用 submit」。"""
-    with pytest.raises(SystemExit) as ei:
-        m.main(["run", str(_write_feature(tmp_path)), "--prefix", "stage-"])
-    assert ei.value.code == 2
-    err = capsys.readouterr().err
-    assert "unrecognized arguments: --prefix stage-" in err
-    assert "gherkai submit --backend cloud" not in err
+def test_run_without_a_feature_on_the_local_backend_is_reported_by_argument_parsing(monkeypatch):
+    """对偶：本机后端下没有给 feature，仍由命令行解析报出缺少参数、退出码 2，不改说成「改用 submit」。终端宽度固定，用法一段按固定的
+    宽度折行。"""
+    monkeypatch.setenv("COLUMNS", "400")
+    assert cli_exit(["run", "--backend", "local"]) == Exit(
+        2, "", _RUN_USAGE_400_COLUMNS + "gherkai run: error: the following arguments are required: features\n")
 
 
-def test_run_help_describes_only_the_local_backend(capsys):
-    """run 的 --help 与入口拒绝不许漂移：--backend 一项写明云端后端用 submit；只用于云端的参数不出现在 run 上。"""
-    import re
+def test_run_without_cloud_backend_reports_submit_only_flags_as_unrecognized(tmp_path, monkeypatch):
+    """对偶：没有给出云端后端时，run 不认识的参数照常由命令行解析报出、退出码 2，不改说成「改用 submit」。终端宽度固定，用法一行不
+    折行。"""
+    monkeypatch.setenv("COLUMNS", "400")
+    assert cli_exit(["run", str(_write_feature(tmp_path)), "--prefix", "stage-"]) == Exit(2, "", (
+        "usage: gherkai [-h] [--version] "
+        "{run,plan,submit,status,explain,list-runs,settle-runs,list-engines,doctor,list-deterministic,skill,deploy,destroy} ...\n"
+        "gherkai: error: unrecognized arguments: --prefix stage-\n"))
 
-    with pytest.raises(SystemExit):
-        m.main(["run", "--help"])
-    out = re.sub(r"\s+", " ", capsys.readouterr().out)   # argparse 按终端宽度折行，折行处原本是空格
-    assert "gherkai submit --backend cloud" in out
-    for flag in ("--prefix", "--ddb-table", "--s3-bucket", "--worker-variant",
-                 "--events-table", "--cluster", "--subnet", "--security-group", "CloudWatch"):
-        assert flag not in out, flag
+
+def test_run_help_describes_only_the_local_backend(monkeypatch):
+    """run 的 --help 与入口拒绝不许漂移：--backend 一项写明云端后端用 submit；只用于云端的参数（--prefix、资源名与 variant、事件表、
+    cluster、子网、安全组、CloudWatch）不出现在 run 上。终端宽度固定，帮助按固定的宽度折行。"""
+    monkeypatch.setenv("COLUMNS", "400")
+    assert cli_exit(["run", "--help"]) == Exit(0, _RUN_HELP_400_COLUMNS, "")
 
 
 def test_run_and_submit_do_not_accept_cloud_execution_flags(tmp_path):
@@ -346,87 +390,166 @@ def test_run_and_submit_do_not_accept_cloud_execution_flags(tmp_path):
 
 # ---- 云端 submit 构造正确 store adapter + 参数 + 提交记录的存放 + S3 client 同一性 ----
 
-def test_cloud_submit_wires_stores_with_correct_handles(tmp_path, monkeypatch, capsys):
+def _pin_clock_run_id_tokens_and_release(monkeypatch) -> None:
+    """消掉建 run 时不受控的部分：墙钟的唯一读取点 `compose.now` 恒为 2030-01-02T03:04:05Z；随机串按字节数各自依次给出互不相同的
+    确定值，每种字节数的第一个是 abcdef（3 字节）或全是 a（其余字节数），之后的是 1、2、3……写成同样位数的十六进制；本机 gherkai 的
+    发行版本是 1.5.0。run 标识照常由生产代码按创建时刻与 3 字节的随机尾生成，第一个是 `_FIXED_RUN_ID`；jobs 对象的键里第一个随机段是
+    32 个 a。多生成了一个 run 标识时，输出与记录里会出现第二个标识；重写 jobs 对象时换了键，各次的键各不相同，没有换键则相同。"""
+    import itertools
+    import secrets
+    from collections import defaultdict
+    from datetime import datetime, timezone
+
+    from _exits import installed_as
+
+    issued: defaultdict = defaultdict(itertools.count)
+
+    def token_hex(nbytes: int = 32) -> str:
+        nth = next(issued[nbytes])
+        if nth == 0:
+            return "abcdef" if nbytes == 3 else "a" * (2 * nbytes)
+        return f"{nth:0{2 * nbytes}x}"
+
+    monkeypatch.setattr(m.compose, "now", lambda: datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
+    monkeypatch.setattr(secrets, "token_hex", token_hex)
+    installed_as(monkeypatch, "1.5.0")
+
+
+def test_cloud_submit_wires_stores_with_correct_handles(tmp_path, monkeypatch):
+    """云端 submit 按参数建句柄：runs 表用由前缀推出的表名，S3 client 只建一次（三个件套共享）；提交记录经这两个句柄写下（一次
+    put_object、两次 put_item），可见 store adapter 拿到的是可用的句柄。"""
     record: list = []
     fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
 
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--prefix", "t-", "--region", "us-east-1"])
-    assert rc == 0
-
-    # 钩子按参数被调：ddb 用由前缀推出的表名、s3 只造一次（三件套共享）
-    ddb_makes = [r for r in record if r[:2] == ("make", "ddb_table")]
-    s3_makes = [r for r in record if r[:2] == ("make", "s3_client")]
-    assert ddb_makes == [("make", "ddb_table", "t-runs", "us-east-1", None)]
-    assert len(s3_makes) == 1, "S3 client 只该造一次（三个件套共享）"
-    assert len(made["s3_clients"]) == 1 and made["s3_clients"][0] is fake_s3
-    # 提交记录真写进 DDB——证 store adapter 真拿到可用句柄
-    assert ("ddb", "put_item") in record
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--prefix", "t-", "--region", "us-east-1"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix t- --region us-east-1 --report-dir reports\n"))
+    assert record == [("make", "ddb_table", "t-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"), ("ddb", "put_item"), ("ddb", "put_item")]
+    assert made["s3_clients"] == [fake_s3]
 
 
-def test_cloud_submit_writes_one_jobs_object_under_the_definitions_prefix(tmp_path, monkeypatch, capsys):
+def _record_json_matching(value, *, encoded: bool):
+    """被测代码写进一条提交记录里的 JSON：期望里写成它。S3 对象的正文是 UTF-8 编码的字节（encoded=True），META 条目的 meta_json 是文字；
+    按 UTF-8 严格解码、经 json_doc 读出的值与 value 整份相等即相等（读的一方拿到的是值：空白、键的先后与转义的写法不在比较之内）。"""
+    def holds(written) -> bool:
+        text = written.decode("utf-8") if encoded else written
+        return type(text) is str and json_doc(text, end="") == value
+
+    return matching(f"<{'UTF-8 编码的 JSON' if encoded else 'JSON 文字'}，读出的值是 {value!r}>", holds)
+
+
+# `_patch_cloud_handles` 的替身给出的 Nova Act worker 的 task definition 修订
+_STUB_NOVAACT_REVISION = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
+
+
+def _pinned_cloud_head_item(bucket: str) -> dict:
+    """`_pin_clock_run_id_tokens_and_release` 之下云端 submit 建一个单 job（墙钟预算 300 秒）的 run 时写下的头（META 条目）整份：
+    jobs_ref 指向 bucket 里定义前缀下的那个 jobs 对象，meta_json 里没有 jobs。期限是创建时刻加 900 秒、再加这个 job 的预算 300 秒与
+    云端每个 job 的尾段 210 秒。"""
+    return {"run_id": _FIXED_RUN_ID, "item_type": "META", "schema_version": 2, "cli_version": "1.5.0",
+            "deadline_at": "2030-01-02T03:27:35+00:00", "jobs_ref": f"s3://{bucket}/definitions/{_FIXED_RUN_ID}/{'a' * 32}.json",
+            "meta_json": _record_json_matching({
+                "schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": _FIXED_RUN_ID,
+                "created_at": "2030-01-02T03:04:05+00:00", "deadline_at": "2030-01-02T03:27:35+00:00", "extra_http_headers": None,
+                "max_concurrency": 4, "steps_dir": None, "worker_variant": "base", "worker_task_defs": {"novaact": _STUB_NOVAACT_REVISION},
+                "session_warmup_url": None,
+            }, encoded=False)}
+
+
+def test_cloud_submit_writes_one_jobs_object_under_the_definitions_prefix(tmp_path, monkeypatch):
     """云端 submit 的提交记录（ADR 0030 决定六「云端提交记录」条）：产物桶里唯一的写是定义前缀下这个 run 的一个 jobs 对象，带「键不存在
     才写」的条件、不带 tag，不在报告前缀之下；它先于 runs 表的两次写，头里的 jobs_ref 指向它，meta_json 里没有 jobs。DocString 正文
     原样在 jobs 对象里。"""
-    import json
-    import re
-
     record: list = []
     fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     feat = tmp_path / "d.feature"
     feat.write_text('Feature: F\n  Scenario: s\n    When "做" \n      """\n      多行正文\n      """\n', encoding="utf-8")
 
-    rc = m.main(["submit", str(feat), "--backend", "cloud", "--prefix", "t-",
-                 "--region", "us-east-1", "--report-dir", "team/reports"])
-    assert rc == 0
-    run_id = capsys.readouterr().out.strip()
-    [put] = fake_s3.puts
-    assert put["Bucket"] == "t-artifacts" and put["IfNoneMatch"] == "*" and "Tagging" not in put
-    assert re.fullmatch(rf"definitions/{re.escape(run_id)}/[0-9a-f]{{32}}\.json", put["Key"]), put["Key"]
-    writes = [r for r in record if r[:2] in (("s3", "put_object"), ("ddb", "put_item"))]
-    assert [r[:2] for r in writes] == [("s3", "put_object"), ("ddb", "put_item"), ("ddb", "put_item")]
-    head = made["ddb_tables"][0].puts[0]
-    assert head["item_type"] == "META" and head["jobs_ref"] == f"s3://t-artifacts/{put['Key']}"
-    assert "jobs" not in json.loads(head["meta_json"])
-    jobs = json.loads(put["Body"])
-    assert jobs[0]["scenarios"][0]["steps"][0]["argument"]["content"] == "多行正文"
+    got = cli_exit(["submit", str(feat), "--backend", "cloud", "--prefix", "t-",
+                    "--region", "us-east-1", "--report-dir", "team/reports"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix t- --region us-east-1 --report-dir team/reports\n"))
+    key = f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"
+    assert record == [("make", "ddb_table", "t-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", key), ("ddb", "put_item"), ("ddb", "put_item")]
+    scope = f"{feat}:2"
+    assert typed(fake_s3.puts) == [{
+        "Bucket": "t-artifacts", "Key": key, "ContentType": "application/json", "IfNoneMatch": "*",
+        "Body": _record_json_matching([{
+            "scope_id": scope, "scope_name": "s", "engine": "novaact",
+            "scenarios": [{"id": scope, "name": "s", "steps": [
+                {"index": 0, "keyword": "When", "text": '"做"', "argument": {"kind": "docString", "content": "多行正文"}}]}],
+            "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None,
+        }], encoded=True),
+    }]
+    assert typed([table.puts for table in made["ddb_tables"]]) == [[
+        _pinned_cloud_head_item("t-artifacts"),
+        {"run_id": _FIXED_RUN_ID, "item_type": "STATE", "detached": True, "worker_task_def_arns": [_STUB_NOVAACT_REVISION],
+         "status": "pending", "status_group": "live", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0, "write_seq": 0,
+         "jobs": {scope: {"status": "pending"}}},
+    ]]
 
 
 # ---- 命名（ADR 0033「命名：资源名由一个前缀推出」一节）：各资源名只由 prefix 推出，没有单资源覆盖 ----
 
-def test_cloud_submit_prefix_derives_default_names(tmp_path, monkeypatch, capsys):
-    # 全走 prefix 推导（默认 gherkai-）。提交前检查不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条），不传桶名
+def _cloud_submit_demo_jobs(feature: Path) -> list:
+    """`_write_feature` 写的 feature（一个场景、一步）拆出的 jobs 数组：一个 job，桌面 web 目标、缺省的执行参数。"""
+    scope = f"{feature}:2"
+    return [{"scope_id": scope, "scope_name": "s", "engine": "novaact",
+             "scenarios": [{"id": scope, "name": "s", "steps": [{"index": 0, "keyword": "When", "text": '"做点啥"'}]}],
+             "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]
+
+
+def _preflight_call_with_prefix_names(prefix: str) -> dict:
+    """云端 submit 交给提交前检查的整份参数（`_write_feature` 的 feature、region us-east-1、内建缺省的报告前缀与并发上限）：各资源名都由
+    prefix 推出，没有产物桶（提交前检查不探测它）。告警回调是函数对象，写不成字面量，只核它可调用；替身不发告警，告警写到哪一条流由
+    执行真实提交前检查的 `test_cloud_submit_state_write_error_gives_a_status_command_with_the_custom_report_prefix` 守。"""
+    return {"prefix": prefix, "events_table": f"{prefix}events", "cluster": f"{prefix}cluster", "runs_table": f"{prefix}runs",
+            "task_defs": [f"{prefix}novaact-worker"], "lambda_fns": [f"{prefix}kicker", f"{prefix}reconciler", f"{prefix}exit-observer"],
+            "report_dir": "reports", "declared_max_concurrency": 4, "on_warn": matching("<可调用的告警回调>", callable),
+            "region": "us-east-1", "profile": None}
+
+
+def test_cloud_submit_prefix_derives_default_names(tmp_path, monkeypatch):
+    """不给 --prefix 时各资源名都由缺省前缀 gherkai- 推出：runs 表是 gherkai-runs，提交前检查拿到全套由前缀推出的名字；提交前检查
+    不探测产物桶（ADR 0033 preflight 节「preflight 探哪些资源」条），不传桶名。"""
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    _clear_resource_env(monkeypatch)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
 
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 0
-    # RunStore 表是 gherkai-runs（prefix 默认推导）
-    assert ("make", "ddb_table", "gherkai-runs", "us-east-1", None) in record
-    # preflight 拿到全套 prefix 推导名
-    pf = preflight_calls[0]
-    assert pf["prefix"] == "gherkai-"
-    assert pf["runs_table"] == "gherkai-runs"
-    assert pf["events_table"] == "gherkai-events"
-    assert pf["cluster"] == "gherkai-cluster"
-    assert "bucket" not in pf and "s3" not in pf
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports\n"))
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"), ("ddb", "put_item"), ("ddb", "put_item")]
+    assert typed(preflight_calls) == [_preflight_call_with_prefix_names("gherkai-")]
 
 
-def test_cloud_submit_prefix_custom_switches_whole_set(tmp_path, monkeypatch, capsys):
-    # --prefix prod- 一键切整套默认名（多环境），jobs 对象写进 prod-artifacts
+def test_cloud_submit_prefix_custom_switches_whole_set(tmp_path, monkeypatch):
+    """--prefix prod- 一键切整套名字（多环境）：runs 表、提交前检查所探的各资源都换成 prod- 开头，jobs 对象写进 prod-artifacts。"""
     record: list = []
     fake_s3, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    _clear_resource_env(monkeypatch)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    feature = _write_feature(tmp_path)
 
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "prod-",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    pf = preflight_calls[0]
-    assert pf["prefix"] == "prod-"
-    assert pf["runs_table"] == "prod-runs" and pf["events_table"] == "prod-events" and pf["cluster"] == "prod-cluster"
-    assert ("make", "ddb_table", "prod-runs", "us-east-1", None) in record
-    assert [put["Bucket"] for put in fake_s3.puts] == ["prod-artifacts"]
+    got = cli_exit(["submit", str(feature), "--backend", "cloud", "--prefix", "prod-",
+                    "--region", "us-east-1"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix prod- --region us-east-1 --report-dir reports\n"))
+    key = f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"
+    assert record == [("make", "ddb_table", "prod-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", key), ("ddb", "put_item"), ("ddb", "put_item")]
+    assert typed(preflight_calls) == [_preflight_call_with_prefix_names("prod-")]
+    assert typed(fake_s3.puts) == [{"Bucket": "prod-artifacts", "Key": key, "Body": _record_json_matching(_cloud_submit_demo_jobs(feature), encoded=True),
+                                    "ContentType": "application/json", "IfNoneMatch": "*"}]
 
 
 @pytest.mark.parametrize("argv_head", [["submit", "F"], ["status", "r1"], ["explain", "r1"], ["list-runs"], ["settle-runs"],
@@ -441,68 +564,75 @@ def test_no_command_accepts_a_per_resource_name_flag(tmp_path, argv_head, flag):
     assert ei.value.code == 2
 
 
-def test_cloud_commands_ignore_the_retired_per_resource_env_vars(tmp_path, monkeypatch, capsys):
-    # AWS_DDB_TABLE / AWS_S3_BUCKET 不再是产品的入口：设了也按 prefix 推出表名与桶名
+def test_cloud_commands_ignore_the_retired_per_resource_env_vars(tmp_path, monkeypatch):
+    """AWS_DDB_TABLE / AWS_S3_BUCKET 不再是产品的入口：设了也按前缀推出表名与桶名。"""
     record: list = []
     fake_s3, _, _ = _patch_cloud_handles(monkeypatch, record)
-    _clear_resource_env(monkeypatch)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     monkeypatch.setenv("AWS_DDB_TABLE", "ET")
     monkeypatch.setenv("AWS_S3_BUCKET", "EB")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 0
-    assert [r for r in record if r[:2] == ("make", "ddb_table")] == [("make", "ddb_table", "gherkai-runs", "us-east-1", None)]
-    assert [put["Bucket"] for put in fake_s3.puts] == ["gherkai-artifacts"]
+    feature = _write_feature(tmp_path)
+    got = cli_exit(["submit", str(feature), "--backend", "cloud", "--region", "us-east-1"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports\n"))
+    key = f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", key), ("ddb", "put_item"), ("ddb", "put_item")]
+    assert typed(fake_s3.puts) == [{"Bucket": "gherkai-artifacts", "Key": key, "Body": _record_json_matching(_cloud_submit_demo_jobs(feature), encoded=True),
+                                    "ContentType": "application/json", "IfNoneMatch": "*"}]
 
 
-def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
-    # 缺 boto3：preflight 的 import boto3 抛 ImportError → 退出码 2 + 报错点名 boto3（CLI 只转述 ImportError；
-    # 库消费者装 `gherkai-core[aws]` extra 补，ADR 0037 决策 2c 起 CLI 发行包自带）
+def test_cloud_submit_missing_boto3_exits_2(tmp_path, monkeypatch):
+    """缺 boto3：提交前检查里的 import boto3 抛 ImportError，以退出码 2 结束、一句报错点名 boto3（CLI 只转述 ImportError；库的使用方
+    装 `gherkai-core[aws]` extra 补上，ADR 0037 决策 2c 起 CLI 发行包自带）。"""
     _patch_data_versions(monkeypatch)
 
     def boom_import(**k):
         raise ImportError("No module named 'boto3'")
 
     monkeypatch.setattr(m.compose, "preflight_cloud_resources", boom_import)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 2
-    assert "boto3" in capsys.readouterr().err
+    assert cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == Exit(
+        2, "", "plan: 1 job(s)  (default_engine=novaact)\nsubmit --backend cloud 需要 boto3：No module named 'boto3'\n")
 
 
 # ---- preflight fail-fast：资源不存在 → 退出码 2 + 错误点名 prefix ----
 
-def test_cloud_submit_preflight_missing_resource_exits_2_names_prefix(tmp_path, monkeypatch, capsys):
-    # preflight 返回非 None（某资源不存在）→ 以退出码 2 结束，原样转述它的说明（点名缺的那一项与前缀）。
+def test_cloud_submit_preflight_missing_resource_exits_2_names_prefix(tmp_path, monkeypatch):
+    """提交前检查报出某资源不存在：以退出码 2 结束，原样转述它的说明（点名缺的那一项与前缀），不建句柄、不写记录。"""
     record: list = []
     _patch_cloud_handles(monkeypatch, record,
                          preflight_err="--backend cloud 的后端缺少一项资源：用 --prefix='gherkai-' 拼出的 events 表 gherkai-events 不存在。")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert "缺少一项资源" in err and "--prefix='gherkai-'" in err
+    assert cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == Exit(
+        2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
+               "--backend cloud 的后端缺少一项资源：用 --prefix='gherkai-' 拼出的 events 表 gherkai-events 不存在。\n")
+    assert record == []
 
 
 # ---- 一个 run 的规模上限（ADR 0025「一个 run 的规模上限」）：云端 submit 与 plan 同一句说明、退出码 2，没有连云端 ----
 
-def test_cloud_submit_over_the_job_cap_exits_2_before_any_cloud_call(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_over_the_job_cap_exits_2_before_any_cloud_call(tmp_path, monkeypatch):
     """两个后端同一个数：501 个 job 的 run 在云端 submit 上同样在计划阶段被拒，说明与 plan 逐字相同；数据版本比对、资源检查与
     建 run 一次都没有执行。"""
-    from test_main import _size_cap_line, _write_feature_with_jobs
+    from test_main import _write_feature_with_jobs
 
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     feat = str(_write_feature_with_jobs(tmp_path, 501))
-    assert m.main(["plan", feat]) == 2
-    planned = _size_cap_line(capsys.readouterr().err)
-    assert m.main(["submit", feat, "--backend", "cloud", "--region", "us-east-1"]) == 2
-    assert _size_cap_line(capsys.readouterr().err) == planned
+    rejected = Exit(2, "", (
+        "用例预检未通过，拒绝运行：这个 run 有 501 个 job，超过了一个 run 的上限 500 个（一个 scope 是一个 job，没有标 @scope 的 scenario "
+        "各自是一个 job）。请拆成至少 2 个 run 分别执行：用 --scope 或 --tags 每次选其中一部分，或把 .feature 文件分开给出。\n"))
+    assert cli_exit(["plan", feat]) == rejected
+    assert cli_exit(["submit", feat, "--backend", "cloud", "--region", "us-east-1"]) == rejected
     assert record == [] and preflight_calls == [] and made["ddb_tables"] == [] and made["variant"] == []
+    assert made["data_versions"] == []
 
 
 # ---- 写提交记录撞 AWS 错（表不可达）→ 退出码 2 ----
 
-def test_cloud_submit_create_run_aws_error_exits_2(tmp_path, monkeypatch, capsys):
-    # preflight 放行，但写提交记录时 put_item 抛 botocore（如权限）→ 以退出码 2 结束、一句诊断，不打回溯。
+def test_cloud_submit_create_run_aws_error_exits_2(tmp_path, monkeypatch):
+    """提交前检查放行，但写提交记录时 put_item 抛 botocore 的错误（如权限）：以退出码 2 结束、一句诊断，不打回溯。出错的是头的写（运行态
+    之前）：这个 run 确定没有建成，不说「不确定」；点名出错的那一项（运行状态表）与前缀，不提产物桶。jobs 对象已经写下（头之前的一步）。"""
     from botocore.exceptions import ClientError
 
     record: list = []
@@ -519,27 +649,35 @@ def test_cloud_submit_create_run_aws_error_exits_2(tmp_path, monkeypatch, capsys
         return t
 
     monkeypatch.setattr(m.compose, "_make_ddb_table", make_failing)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    # 出错的是头的写（运行态之前）：这个 run 确定没有建成，不说「不确定」；点名出错的那一项（运行状态表）与前缀
-    assert "写提交记录失败（运行状态表 gherkai-runs，用 --prefix='gherkai-' 拼出）" in err
-    assert "没有建立 run，处理好原因之后请重新提交。" in err and "产物桶" not in err
-    assert "不确定" not in err and "Traceback" not in err
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert got == Exit(2, "", _SUBMIT_PLAN_LINES + (
+        "submit --backend cloud 写提交记录失败（运行状态表 gherkai-runs，用 --prefix='gherkai-' 拼出）："
+        "An error occurred (AccessDeniedException) when calling the PutItem operation: denied。没有建立 run，处理好原因之后请重新提交。\n"))
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      ("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json")]
+    assert [table.puts for table in made["ddb_tables"]] == [[]]
 
 
 _NOT_CREATED = "没有建立 run，处理好原因之后请重新提交。"
 
 
-@pytest.mark.parametrize("code, sentence", [
-    ("PreconditionFailed", "已经存在，没有重新建立。请重新执行这条命令。"),
-    ("ConditionalRequestConflict", _NOT_CREATED),
-    ("AccessDenied", _NOT_CREATED),
-])
-def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(tmp_path, monkeypatch, capsys, code, sentence):
+@pytest.mark.parametrize("code, segments, reported", [
+    ("PreconditionFailed", ["a" * 32, "0" * 31 + "1", "0" * 31 + "2"],
+     "run 20300102T030405Z-abcdef 已经存在，没有重新建立。请重新执行这条命令。\n"),
+    ("ConditionalRequestConflict", ["a" * 32],
+     "submit --backend cloud 写提交记录失败（产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）：An error occurred "
+     f"(ConditionalRequestConflict) when calling the PutObject operation: ConditionalRequestConflict。{_NOT_CREATED}\n"),
+    ("AccessDenied", ["a" * 32],
+     "submit --backend cloud 写提交记录失败（产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）：An error occurred "
+     f"(AccessDenied) when calling the PutObject operation: AccessDenied。{_NOT_CREATED}\n"),
+], ids=["PreconditionFailed", "ConditionalRequestConflict", "AccessDenied"])
+def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(tmp_path, monkeypatch, code, segments, reported):
     """写 jobs 对象（建 run 的第一步）失败：换了键仍得到 412（键已存在）按 run 已存在报出，别的 S3 错误按写记录失败报出，都以退出码 2 结束、不打
-    回溯；runs 表一次都没有写（ADR 0030 决定六「建 run 的次序与失败时留下的」）。"""
+    回溯、不说「不确定」；runs 表一次都没有写（ADR 0030 决定六「建 run 的次序与失败时留下的」）。资源检查不探测产物桶，桶这一侧的问题由写
+    jobs 对象这一步报出、点名桶（ADR 0033 preflight 节「preflight 探哪些资源」条）。412 时每次换一个新的随机段重写，共写三次，三次的键
+    各不相同（`segments` 是各次键里的随机段）；别的错误只写一次。"""
     from botocore.exceptions import ClientError
 
     record: list = []
@@ -550,19 +688,17 @@ def test_cloud_submit_jobs_object_write_failure_exits_2_before_any_table_write(t
         raise ClientError({"Error": {"Code": code, "Message": code}}, "PutObject")
 
     fake_s3.put_object = failing_put
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert sentence in cap.err and "不确定" not in cap.err and "Traceback" not in cap.err
-    assert ("ddb", "put_item") not in record and made["ddb_tables"][0].puts == []
-    if sentence == _NOT_CREATED:
-        # 资源检查不探测产物桶，桶这一侧的问题由写 jobs 对象这一步报出、点名桶（ADR 0033 preflight 节「preflight 探哪些资源」条）
-        assert "写提交记录失败（产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）" in cap.err
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert got == Exit(2, "", _SUBMIT_PLAN_LINES + reported)
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+                      *[("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{segment}.json") for segment in segments]]
+    assert [table.puts for table in made["ddb_tables"]] == [[]]
 
 
-def test_cloud_submit_create_run_network_error_names_both_table_and_bucket(tmp_path, monkeypatch, capsys):
-    # 没有收到响应的错误（网络）分不出出在哪一步：两项都点名
+def test_cloud_submit_create_run_network_error_names_both_table_and_bucket(tmp_path, monkeypatch):
+    """没有收到响应的错误（网络）分不出出在哪一步：运行状态表与产物桶两项都点名，没有建立 run。"""
     from botocore.exceptions import EndpointConnectionError
 
     record: list = []
@@ -572,10 +708,12 @@ def test_cloud_submit_create_run_network_error_names_both_table_and_bucket(tmp_p
         raise EndpointConnectionError(endpoint_url="https://s3.us-east-1.amazonaws.com")
 
     fake_s3.put_object = failing_put
-    assert m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"]) == 2
-    err = capsys.readouterr().err
-    assert "写提交记录失败（运行状态表 gherkai-runs 或产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）" in err
-    assert _NOT_CREATED in err
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
+    assert got == Exit(2, "", _SUBMIT_PLAN_LINES + (
+        "submit --backend cloud 写提交记录失败（运行状态表 gherkai-runs 或产物桶 gherkai-artifacts，用 --prefix='gherkai-' 拼出）："
+        f'Could not connect to the endpoint URL: "https://s3.us-east-1.amazonaws.com"。{_NOT_CREATED}\n'))
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None)]
 
 
 def _state_put_failing_with(make, error):
@@ -604,7 +742,7 @@ _SUBMIT_PLAN_LINES = ("plan: 1 job(s)  (default_engine=novaact)\n"
 
 
 @pytest.mark.parametrize("error", ["throttled", "read_timeout"])
-def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(tmp_path, monkeypatch, capsys, error):
+def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(tmp_path, monkeypatch, error):
     """建 run 写运行态那一步出错（限流在 SDK 重试用尽之后、读超时）：run 有没有建成不确定（ADR 0030 决定六「建 run 的次序与失败时
     留下的」一项）。submit 以退出码 2 结束、stdout 为空，那一句说不确定、给出与提交成功时同一条可照抄的 `status` 命令，查不到再重新
     提交；不说「没有建立 run」，也不说「已经存在」。头已写下（运行态之前的各步都成功了）。
@@ -615,19 +753,16 @@ def test_cloud_submit_state_write_error_says_the_run_may_exist_and_how_to_check(
 
     boom = (ClientError({"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem")
             if error == "throttled" else ReadTimeoutError(endpoint_url="https://dynamodb.us-east-1.amazonaws.com/"))
-    _clear_resource_env(monkeypatch)
     _, made, _ = _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
     argv = _cloud_submit_argv(tmp_path)
     assert argv[argv.index("--region") + 1] == "us-east-1"
-    rc = m.main(argv)
-    cap = capsys.readouterr()
-    assert (rc, cap.out, cap.err) == (2, "", _SUBMIT_PLAN_LINES + (
+    assert cli_exit(argv) == Exit(2, "", _SUBMIT_PLAN_LINES + (
         f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
         f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports "
         f"查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。\n"))
-    assert [it["item_type"] for it in made["ddb_tables"][0].puts] == ["META"]
+    assert typed([table.puts for table in made["ddb_tables"]]) == [[_pinned_cloud_head_item("gherkai-artifacts")]]
 
 
 # 照抄的云端命令里的 profile（ADR 0041 决策六「照抄的云端命令」一条）：这条命令解析出了 profile 就带上，不论取自命令行选项、环境变量
@@ -673,23 +808,21 @@ def _profile_case_argv(tmp_path: Path, monkeypatch, case: str) -> "tuple[list[st
 
 
 @pytest.mark.parametrize("case", list(_PROFILE_CASES))
-def test_cloud_submit_progress_command_carries_the_region_and_the_profile_the_command_resolved(tmp_path, monkeypatch, capsys, case):
+def test_cloud_submit_progress_command_carries_the_region_and_the_profile_the_command_resolved(tmp_path, monkeypatch, case):
     """提交成功时给的查进度命令：`--backend cloud --prefix` 之后带这次解析出的 `--region`，解析出了 profile 时再带 `--profile`（不论取自
     命令行选项、环境变量 AWS_PROFILE 还是项目配置文件；值带空格时加引号），最后是这次提交的报告前缀；三层都没有给时不带（只设了
     AWS_DEFAULT_PROFILE 也不带）。配置文件的 profile 排在环境变量之后，两者都有时带环境变量的那一个。"""
     _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     argv, shown = _profile_case_argv(tmp_path, monkeypatch, case)
-    rc = m.main(argv)
-    cap = capsys.readouterr()
-    assert (rc, cap.out, cap.err) == (0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+    assert cli_exit(argv) == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
         "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
         f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1{shown} --report-dir reports\n"))
 
 
 @pytest.mark.parametrize("case", list(_PROFILE_CASES))
 def test_cloud_submit_state_write_error_reminds_to_use_the_same_terminal_when_the_command_has_no_profile(
-        tmp_path, monkeypatch, capsys, case):
+        tmp_path, monkeypatch, case):
     """建 run 结果不确定时那一句：命令与提交成功时给的同一条；命令里没有 profile 时（三层都没有给、交给 SDK 的缺省），命令之后提醒这条
     命令没有带 profile、请在环境变量与这次提交时相同的终端里、同一个项目目录下执行，只说怎样复现、不说取值；命令里带着 profile 时
     （含取自环境变量 AWS_PROFILE）没有这句提醒（ADR 0030 决定六「建 run 的次序与失败时留下的」一项）。"""
@@ -697,13 +830,11 @@ def test_cloud_submit_state_write_error_reminds_to_use_the_same_terminal_when_th
 
     boom = ClientError({"Error": {"Code": "InternalServerError", "Message": "internal"}}, "PutItem")
     _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
     argv, shown = _profile_case_argv(tmp_path, monkeypatch, case)
-    rc = m.main(argv)
-    cap = capsys.readouterr()
     reminder = _TERMINAL_REMINDER if shown == "" else ""
-    assert (rc, cap.out, cap.err) == (2, "", _SUBMIT_PLAN_LINES + (
+    assert cli_exit(argv) == Exit(2, "", _SUBMIT_PLAN_LINES + (
         f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
         f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1{shown} "
         f"--report-dir reports 查看{reminder}；过几秒仍查不到这个 run 再重新提交。\n"))
@@ -726,10 +857,12 @@ _REGION_CASES = {
 
 
 @pytest.mark.parametrize("case", list(_REGION_CASES))
-def test_cloud_submit_progress_command_carries_the_region_the_command_resolved(tmp_path, monkeypatch, capsys, case):
+def test_cloud_submit_progress_command_carries_the_region_the_command_resolved(tmp_path, monkeypatch, case):
     """命令行没有给 --region 时，查进度命令里的 `--region` 是这次解析出来的那一个（环境变量、项目配置文件、profile 的配置），与这次建
-    读写句柄所用的 region 相同；照抄到别的终端或目录里执行，查的仍是这次写入的那个 region。"""
+    读写句柄所用的 region 相同；照抄到别的终端或目录里执行，查的仍是这次写入的那个 region。句柄用的 profile 是命令行给的那一个，只设了
+    AWS_DEFAULT_PROFILE 时交给 SDK 的缺省（不传）。"""
     options, env, common, aws_config, region, shown = _REGION_CASES[case]
+    profile = options[options.index("--profile") + 1] if "--profile" in options else None
     _isolate_project_config(tmp_path, monkeypatch)
     for name in ("AWS_REGION", "AWS_DEFAULT_REGION"):
         monkeypatch.delenv(name, raising=False)
@@ -745,15 +878,13 @@ def test_cloud_submit_progress_command_carries_the_region_the_command_resolved(t
         monkeypatch.setenv("AWS_CONFIG_FILE", str(aws_config_file))
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", *options])
-    cap = capsys.readouterr()
-    assert rc == 0 and cap.out == f"{_FIXED_RUN_ID}\n", cap.err
-    assert cap.err.splitlines()[-1] == ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
-                                        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region {region}{shown}"
-                                        " --report-dir reports")
-    handle_regions = {entry[3] if entry[1] == "ddb_table" else entry[2] for entry in record if entry[0] == "make"}
-    assert handle_regions == {region}
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", *options])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region {region}{shown} --report-dir reports\n"))
+    assert record == [("make", "ddb_table", "gherkai-runs", region, profile), ("make", "s3_client", region, profile),
+                      ("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"), ("ddb", "put_item"), ("ddb", "put_item")]
 
 
 @pytest.mark.parametrize("given, shown", [
@@ -761,7 +892,7 @@ def test_cloud_submit_progress_command_carries_the_region_the_command_resolved(t
     (["--report-dir", "team reports"], "'team reports'"),
     ("config-file", "'cfg reports'"),
 ], ids=["builtin", "option", "config-file"])
-def test_cloud_submit_progress_command_carries_the_report_prefix(tmp_path, monkeypatch, capsys, given, shown):
+def test_cloud_submit_progress_command_carries_the_report_prefix(tmp_path, monkeypatch, given, shown):
     """查进度的 `status` 命令带这次提交解析出的报告前缀，内建缺省也带（ADR 0041 决策六「照抄的云端命令」一条）：照抄到另一个目录里执行，
     那里的项目配置文件另给的报告前缀不会顶替它。值带空格时加引号。"""
     _isolate_project_config(tmp_path, monkeypatch)
@@ -771,13 +902,10 @@ def test_cloud_submit_progress_command_carries_the_report_prefix(tmp_path, monke
         config.write_text('[common]\nreport-dir = "cfg reports"\n', encoding="utf-8")
         options = ["--config", str(config)]
     _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
-    rc = m.main(_cloud_submit_argv(tmp_path, *options))
-    cap = capsys.readouterr()
-    assert rc == 0 and cap.out == f"{_FIXED_RUN_ID}\n", cap.err
-    assert cap.err.splitlines()[-1] == ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
-                                        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1"
-                                        f" --report-dir {shown}")
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    assert cli_exit(_cloud_submit_argv(tmp_path, *options)) == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir {shown}\n"))
 
 
 def test_cloud_copyable_commands_quote_every_value_with_spaces():
@@ -822,20 +950,31 @@ def test_cloud_copyable_commands_parse_back_to_the_same_values(profile, report_d
     assert " --prefix p- --region eu-west-1 " in shown  # 不以连字符开头的值照旧写成两段
 
 
-def test_cloud_submit_progress_command_with_a_leading_dash_profile_from_the_config_file_parses_back(tmp_path, monkeypatch, capsys):
-    """项目配置文件里给的 profile 以连字符开头（`profile = "-qa"`）：提交成功时给的查进度命令交回命令行解析器，还原出的 profile 就是
-    它，照抄即可执行。"""
+def test_cloud_submit_progress_command_with_a_leading_dash_profile_from_the_config_file_parses_back(tmp_path, monkeypatch):
+    """项目配置文件里给的 profile 以连字符开头（`profile = "-qa"`）：提交成功时给的查进度命令把它写成 `--profile=-qa`，照抄即可执行。
+    这条命令照抄到没有这份配置文件的目录里执行，解析得过，读句柄建在同一张 runs 表上、用同一个 region 与 -qa 这个 profile；假的 runs
+    表读不回写下的记录，status 因此报未找到 run。"""
+    import shlex
+
     _isolate_project_config(tmp_path, monkeypatch)
     config = tmp_path / "gherkai.toml"
     config.write_text('[common]\nprofile = "-qa"\n', encoding="utf-8")
-    _patch_cloud_handles(monkeypatch, [])
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
-    rc = m.main(_cloud_submit_argv(tmp_path, "--config", str(config)))
-    cap = capsys.readouterr()
-    assert rc == 0, cap.err
-    command = cap.err.splitlines()[-1].split("查进度：", 1)[1]
-    ns = _parse_copied(command)
-    assert (ns.run_id, ns.prefix, ns.region, ns.profile, ns.report_dir) == (_FIXED_RUN_ID, "gherkai-", "us-east-1", "-qa", "reports")
+    record: list = []
+    _patch_cloud_handles(monkeypatch, record)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
+    command = f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --profile=-qa --report-dir reports"
+    assert cli_exit(_cloud_submit_argv(tmp_path, "--config", str(config))) == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+        f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：{command}\n"))
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", "-qa"), ("make", "s3_client", "us-east-1", "-qa"),
+                      ("s3", "put_object", f"definitions/{_FIXED_RUN_ID}/{'a' * 32}.json"), ("ddb", "put_item"), ("ddb", "put_item")]
+
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    record.clear()
+    assert cli_exit(shlex.split(command)[1:]) == Exit(2, "", (
+        f"未找到 run：{_FIXED_RUN_ID}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）\n"))
+    assert record == [("make", "ddb_table", "gherkai-runs", "us-east-1", "-qa"), ("ddb", "get_item"), ("ddb", "get_item")]
 
 
 def _local_copyable_commands(root) -> "list[str]":
@@ -865,10 +1004,10 @@ def test_copyable_options_are_assembled_only_by_the_shared_helper():
     sources = [*sorted((repo / "cli" / "gherkai_cli").rglob("*.py")), repo / "deploy_aws" / "gherkai_deploy_aws" / "cli.py"]
     found: set = set()
     for source in sources:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
+        syntax = ast.parse(source.read_bytes().decode("utf-8"))
         name = source.relative_to(repo).as_posix()
-        calls = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
-        for node in ast.walk(tree):
+        calls = {id(node.func): node for node in ast.walk(syntax) if isinstance(node, ast.Call)}
+        for node in ast.walk(syntax):
             if isinstance(node, ast.ImportFrom) and node.module == "shlex":
                 found.add((name, "from shlex import"))
             elif isinstance(node, ast.Import) and any(a.name == "shlex" and a.asname for a in node.names):
@@ -909,10 +1048,11 @@ def test_local_copyable_commands_carry_the_local_backend_and_the_report_dir(monk
 
 
 def test_local_copyable_commands_stay_local_where_the_project_config_selects_the_cloud_backend(tmp_path, monkeypatch):
-    """执行照抄命令的目录里有把后端设为 cloud 的项目配置文件：产品给出的每一种本机照抄命令原样交回 `main`，走的都是本机分支，报告目录
-    是命令里的那一个（命令行选项优先于配置文件）。命令里不带 `--backend local` 时，后端取自这份配置文件，`status` 与 `settle-runs`
-    在云端报未找到 run，不带 run 标识的 `settle-runs` 在云端没有未结束的 run 时以 0 结束而本机的 run 仍停在执行中。各命令在选定后端
-    之后的第一步截住：云端一支是解析云端目标，本机一支是报告目录的入口检查。"""
+    """执行照抄命令的目录里有把后端设为 cloud、报告目录设为 cloud-reports 的项目配置文件：产品给出的每一种本机照抄命令原样交回 `main`，
+    走的都是本机分支，报告目录是命令里的那一个（命令行选项优先于配置文件）。命令里不带 `--backend local` 时，后端取自这份配置文件，
+    `status` 与 `settle-runs` 在云端报未找到 run，不带 run 标识的 `settle-runs` 在云端没有未结束的 run 时以 0 结束而本机的 run 仍停在
+    执行中。命令里的报告目录还不存在：各命令按本机后端报未找到 run 或报告目录不存在，读过的只有配置文件、命令里的报告目录与它所在的
+    目录，cloud-reports 一次都没有碰过。云端一支在解析云端目标时即让用例失败。"""
     import shlex
 
     _isolate_project_config(tmp_path, monkeypatch)
@@ -920,17 +1060,21 @@ def test_local_copyable_commands_stay_local_where_the_project_config_selects_the
         '[common]\nbackend = "cloud"\nreport-dir = "cloud-reports"\n[cloud]\nprefix = "stage-"\n', encoding="utf-8")
     reports = (tmp_path / "my reports").resolve()
     monkeypatch.setattr(m, "_cloud_target", lambda args: pytest.fail("照抄的本机命令落到了云端后端"))
-    reached: list = []
-
-    def local_report_root(args):
-        reached.append((args.backend, args.report_dir))
-        return 2
-
-    monkeypatch.setattr(m, "_local_report_root", local_report_root)
-    for command in _local_copyable_commands(reports):
-        reached.clear()
-        assert m.main(shlex.split(command)[1:]) == 2, command
-        assert reached == [("local", str(reports))], command
+    not_found = Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")
+    entry = [FileOp("open", "gherkai.toml", "O_RDONLY"), FileOp("opendir", "my reports", "O_RDONLY"), FileOp("opendir", ".", "O_RDONLY")]
+    run_read = [FileOp("open", "my reports/r1/run_meta.json", "O_RDONLY"), FileOp("open", "my reports/r1/run_state.json", "O_RDONLY")]
+    expected = [
+        (not_found, [*entry, *run_read]),
+        (not_found, [*entry, *run_read]),
+        (Exit(0, f"本机后端的报告目录 {reports} 不存在，这里还没有 run。请核对 --report-dir 是否与执行 run 或 submit 时所用的一致。\n", ""),
+         [*entry, FileOp("scandir", "my reports", ""), FileOp("scandir", "my reports", "")]),
+        (not_found, [*entry, FileOp("opendir", "my reports", "O_RDONLY")]),
+        (Exit(0, f"报告目录 {reports} 不存在，这里还没有 run。\n", ""), [*entry, FileOp("opendir", "my reports", "O_RDONLY")]),
+    ]
+    for command, (exit_expected, ops_expected) in zip(_local_copyable_commands(reports), expected, strict=True):
+        with file_ops(tmp_path) as ops:
+            got = cli_exit(shlex.split(command)[1:])
+        assert (got, ops) == (exit_expected, ops_expected), command
 
 
 def _command_literals_by_function() -> "set[tuple[str, str]]":
@@ -964,11 +1108,11 @@ def _command_literals_by_function() -> "set[tuple[str, str]]":
             visit(child, function)
 
     for source in sources:
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        docstrings = {id(node.body[0].value) for node in ast.walk(tree)
+        syntax = ast.parse(source.read_bytes().decode("utf-8"))
+        docstrings = {id(node.body[0].value) for node in ast.walk(syntax)
                       if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
                       and node.body and isinstance(node.body[0], ast.Expr) and isinstance(node.body[0].value, ast.Constant)}
-        visit(tree, "<module>")
+        visit(syntax, "<module>")
     return found
 
 
@@ -994,7 +1138,7 @@ def test_copyable_commands_are_assembled_only_by_the_shared_helpers():
 
 
 def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_says_the_tunnel_is_gone(
-        tmp_path, monkeypatch, capsys, inline_children):
+        tmp_path, monkeypatch, inline_children):
     """带隧道时运行态那一步出错：守护进程没有收到 run 的标识，submit 先关闭它的标准输入、等它关闭会话退出，再打出「不确定」那一句，
     句末说明隧道已不再可用、run 如果已经建成其中要访问被测应用的 job 会失败。"""
     from botocore.exceptions import ClientError
@@ -1002,7 +1146,7 @@ def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_sa
     boom = ClientError({"Error": {"Code": "InternalServerError", "Message": "internal"}}, "PutItem")
     _patch_cloud_handles(monkeypatch, [])
     service = _install_fake_tunnel(monkeypatch)
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
     daemon_when_reported: list[tuple] = []
     real_progress = m._progress
@@ -1013,12 +1157,13 @@ def test_cloud_submit_state_write_error_with_a_tunnel_releases_the_daemon_and_sa
         real_progress(*a, **k)
 
     monkeypatch.setattr(m, "_progress", progress)
-    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    [line] = [ln for ln in cap.err.splitlines() if "不确定" in ln]
-    assert line.endswith("过几秒仍查不到这个 run 再重新提交。隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。")
+    assert got == Exit(2, "", _SUBMIT_PLAN_LINES + (
+        f"submit --backend cloud 写入 run {_FIXED_RUN_ID} 的运行状态记录时出错（{boom}），不确定这个 run 有没有建成。"
+        f"请先用 gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports "
+        f"查看{_TERMINAL_REMINDER}；过几秒仍查不到这个 run 再重新提交。"
+        "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。\n"))
     assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
     assert daemon_logs() == {}    # 守护进程没有收到 run 的标识
 
@@ -1072,7 +1217,7 @@ def test_backend_with_a_custom_report_prefix_rejects_a_submission_without_it(tmp
 
 @pytest.mark.parametrize("expose", [False, True], ids=["plain", "tunneled"])
 def test_cloud_submit_state_write_error_gives_a_status_command_with_the_custom_report_prefix(
-        expose, tmp_path, monkeypatch, capsys, inline_children):
+        expose, tmp_path, monkeypatch, inline_children):
     """后端的报告前缀是 `custom`、提交时给了 `--report-dir custom`，建 run 写运行态那一步出错（结果不确定）：说明里给出的 status 命令带
     `--report-dir custom`，照抄执行时与后端的报告前缀一致（ADR 0041 决策六「照抄的云端命令」一条）。带不带隧道同一条命令。"""
     from botocore.exceptions import ClientError
@@ -1083,14 +1228,13 @@ def test_cloud_submit_state_write_error_gives_a_status_command_with_the_custom_r
     _backend_with_report_prefix(monkeypatch, "custom")
     if expose:
         _install_fake_tunnel(monkeypatch)
-    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    _pin_clock_run_id_tokens_and_release(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", _state_put_failing_with(m.compose._make_ddb_table, boom))
     extra = ["--expose-local", ORIGIN] if expose else []
-    rc = m.main(_cloud_submit_argv(tmp_path, "--report-dir", "custom", *extra))
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--report-dir", "custom", *extra))
     inline_children.settle()
-    cap = capsys.readouterr()
     tail = "隧道已不再可用，这个 run 如果已经建成，其中要访问被测应用的 job 会失败。" if expose else ""
-    assert (rc, cap.out, cap.err) == (2, "", (
+    assert got == Exit(2, "", (
         "plan: 1 job(s)  (default_engine=novaact)\n"
         "提示：--max-concurrency=4 超过后端为单个 run 设的并发上限 1，本 run 将按 1 并行——要更高并发由部署方调高后端 stack"
         "（gherkai-deploy-aws）的 MAX_CONCURRENCY 后重新部署。\n"
@@ -1131,7 +1275,7 @@ def test_local_does_not_inject_artifact_s3(tmp_path, monkeypatch):
 
 # ---- artifacts cloud 下是 s3://+ddb:// 形态 ----
 
-def test_status_cloud_artifacts_follow_the_prefix_and_report_dir(monkeypatch, capsys):
+def test_status_cloud_artifacts_follow_the_prefix_and_report_dir(monkeypatch):
     """status --json 的 artifacts 按由前缀推出的表名、桶名与 --report-dir 前缀拼：s3:// 报告与判定明细、ddb:// 元信息。"""
     class _PassedTable:
         def get_item(self, **kw):
@@ -1141,15 +1285,16 @@ def test_status_cloud_artifacts_follow_the_prefix_and_report_dir(monkeypatch, ca
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
-    assert m.main(["status", "r1", "--backend", "cloud", "--prefix", "t-", "--report-dir", "runs",
-                   "--region", "us-east-1", "--json"]) == 0
-    art = json.loads(capsys.readouterr().out)["artifacts"]
-    assert art["jobs_dir"] == "s3://t-artifacts/runs/r1/jobs/"
-    assert art["run_meta"] == "ddb://t-runs/r1#META" and art["run_state"] == "ddb://t-runs/r1#STATE"
-    assert art["report_index"] == "s3://t-artifacts/runs/r1/index.html"
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--prefix", "t-", "--report-dir", "runs",
+                    "--region", "us-east-1", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "run_id": "r1", "status": "passed", "claim_count": 0, "jobs": [],
+        "artifacts": {"run_meta": "ddb://t-runs/r1#META", "run_state": "ddb://t-runs/r1#STATE",
+                      "jobs_dir": "s3://t-artifacts/runs/r1/jobs/", "report_index": "s3://t-artifacts/runs/r1/index.html"},
+    }, "")
 
 
-def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypatch, capsys):
+def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypatch):
     """不带 `--wait` 的云端 status 只读提交记录的头与运行态（ADR 0030 决定六「读整份定义」一项末句）：不取 jobs 对象、不起 S3 client，
     读 META 时只投影头部的三个属性（记录格式版本、写出版本与期限）。"""
     gets: list[dict] = []
@@ -1164,61 +1309,93 @@ def test_status_cloud_reads_only_the_head_and_never_builds_an_s3_client(monkeypa
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
-    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
-    capsys.readouterr()
-    [head_read] = [kw for kw in gets if kw["Key"]["item_type"] == "META"]
-    assert set(head_read["ExpressionAttributeNames"].values()) == {"schema_version", "cli_version", "deadline_at"}
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"])
+    assert (got.code, json_doc(got.out), got.err, typed(gets)) == (0, {
+        "run_id": "r1", "status": "passed", "claim_count": 0, "jobs": [],
+        "artifacts": {"run_meta": "ddb://gherkai-runs/r1#META", "run_state": "ddb://gherkai-runs/r1#STATE",
+                      "jobs_dir": "s3://gherkai-artifacts/reports/r1/jobs/",
+                      "report_index": "s3://gherkai-artifacts/reports/r1/index.html"},
+    }, "", [
+        {"Key": {"run_id": "r1", "item_type": "META"}, "ConsistentRead": True, "ProjectionExpression": "#sv, #cv, #dl",
+         "ExpressionAttributeNames": {"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"}},
+        {"Key": {"run_id": "r1", "item_type": "STATE"}, "ConsistentRead": True},
+    ])
 
 
 # ---- submit/status cloud 的 preflight/fail-fast 接线 ----
 
-def test_submit_cloud_preflight_probes_taskdefs_and_lambda_chain(tmp_path, monkeypatch, capsys):
+def _submitted_line_for_fixed_run(*, prefix: str = "gherkai-", report_dir: str = "reports") -> str:
+    """云端 submit 以 `_FIXED_RUN_ID` 提交成功时标准错误的最后一行：照抄的查进度命令带这次的前缀、区域 us-east-1 与报告前缀。"""
+    return ("已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+            f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix {prefix} --region us-east-1 --report-dir {report_dir}\n")
+
+
+def _writes_the_warning_to_stderr(callback) -> bool:
+    """照资源检查发提示时的样子调用一次回调（一句文字作唯一的参数）：返回 None，那一句原样写进标准错误，标准输出什么也不写。"""
+    return typed(call_exit(callback, "提示：一句")) == CallExit(None, "", "提示：一句\n")
+
+
+# 云端 submit 交给资源检查的提示回调：资源检查的替身不发提示，所以按回调自身的去向比。换回真实资源检查、在整个标准错误里比经它
+# 写出的那一句的，是用 `_backend_with_report_prefix` 的几条用例
+_PREFLIGHT_WARN_TO_STDERR = matching("把资源检查的提示原样写进标准错误的回调", _writes_the_warning_to_stderr)
+
+
+def test_submit_cloud_preflight_probes_taskdefs_and_lambda_chain(tmp_path, monkeypatch):
     """submit cloud 的 preflight 除表/桶/cluster 外还探：本 run 用到引擎的 task-def + 事件驱动链三 Lambda
     （任一缺就会提交成功而 run 不按正常的链推进，须挡在提交前）。"""
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    _clear_resource_env(monkeypatch)
-
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 0
-    pf = preflight_calls[0]
-    assert pf["task_defs"] == ["gherkai-novaact-worker"]
-    assert pf["lambda_fns"] == ["gherkai-kicker", "gherkai-reconciler", "gherkai-exit-observer"]
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
     # 产物前缀一致性也在提交前比（--report-dir vs 推进器 REPORT_DIR，ADR 0033）——不传则该探针整体失效
-    assert pf["report_dir"] == "reports"
+    assert (got, typed(preflight_calls)) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run()),
+        [{"prefix": "gherkai-", "events_table": "gherkai-events", "cluster": "gherkai-cluster", "runs_table": "gherkai-runs",
+          "task_defs": ["gherkai-novaact-worker"], "lambda_fns": ["gherkai-kicker", "gherkai-reconciler", "gherkai-exit-observer"],
+          "report_dir": "reports", "declared_max_concurrency": 4, "on_warn": _PREFLIGHT_WARN_TO_STDERR,
+          "region": "us-east-1", "profile": None}])
 
 
-def test_submit_cloud_preflight_probes_prefix_derived_names(tmp_path, monkeypatch, capsys):
+def test_submit_cloud_preflight_probes_prefix_derived_names(tmp_path, monkeypatch):
     """submit 的 events 表/cluster 探针名一律按 --prefix 推（无 flag 可覆盖，见 test_run_and_submit_do_not_accept_cloud_execution_flags）。"""
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--prefix", "stage-"])
-    assert rc == 0
-    pf = preflight_calls[0]
-    assert pf["events_table"] == "stage-events" and pf["cluster"] == "stage-cluster"
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1", "--prefix", "stage-"])
+    assert (got, typed(preflight_calls)) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run(prefix="stage-")),
+        [{"prefix": "stage-", "events_table": "stage-events", "cluster": "stage-cluster", "runs_table": "stage-runs",
+          "task_defs": ["stage-novaact-worker"], "lambda_fns": ["stage-kicker", "stage-reconciler", "stage-exit-observer"],
+          "report_dir": "reports", "declared_max_concurrency": 4, "on_warn": _PREFLIGHT_WARN_TO_STDERR,
+          "region": "us-east-1", "profile": None}])
 
 
-def test_submit_cloud_passes_custom_report_dir_to_preflight(tmp_path, monkeypatch, capsys):
+def test_submit_cloud_passes_custom_report_dir_to_preflight(tmp_path, monkeypatch):
     """非默认 --report-dir 也要交给 preflight 比对（否则提交侧/推进侧前缀静默分裂、结果落别处）。"""
     record: list = []
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--report-dir", "mine"])
-    assert rc == 0
-    assert preflight_calls[0]["report_dir"] == "mine"
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1", "--report-dir", "mine"])
+    assert (got, typed(preflight_calls)) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run(report_dir="mine")),
+        [{"prefix": "gherkai-", "events_table": "gherkai-events", "cluster": "gherkai-cluster", "runs_table": "gherkai-runs",
+          "task_defs": ["gherkai-novaact-worker"], "lambda_fns": ["gherkai-kicker", "gherkai-reconciler", "gherkai-exit-observer"],
+          "report_dir": "mine", "declared_max_concurrency": 4, "on_warn": _PREFLIGHT_WARN_TO_STDERR,
+          "region": "us-east-1", "profile": None}])
 
 
-def test_submit_cloud_preflight_failure_exits_2(tmp_path, monkeypatch, capsys):
+def test_submit_cloud_preflight_failure_exits_2(tmp_path, monkeypatch):
     """preflight 报资源缺（如链上 Lambda 不存在）→ 提交前以退出码 2 结束、不写任何东西。"""
     record: list = []
     _patch_cloud_handles(monkeypatch, record, preflight_err="Lambda 函数 gherkai-kicker 不存在——…")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2
-    assert not [r for r in record if r[0] == "ddb"]  # 没碰 runs 表（挡在 create_run 前）
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"])
+    # 没有建任何句柄，runs 表一次都没有写（拦在建 run 之前）
+    assert (got, record) == (Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\nLambda 函数 gherkai-kicker 不存在——…\n"), [])
 
 
-def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(monkeypatch, capsys):
+def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(monkeypatch):
     """读 definition 头（status 的第一个云端读）遇到 AWS 错误：报云端不可达并以退出码 2 结束，不再读运行态。"""
     from botocore.exceptions import ClientError
 
@@ -1233,11 +1410,13 @@ def test_status_cloud_exits_2_when_the_definition_header_read_hits_an_aws_error(
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2 and reads == ["META"] and "云端不可达" in capsys.readouterr().err
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert (got, reads) == (Exit(2, "", (
+        "status --backend cloud 云端不可达（表/凭证/region）：An error occurred (AccessDeniedException) when calling the GetItem "
+        "operation: denied\n")), ["META"])
 
 
-def test_status_cloud_exits_2_when_the_first_state_read_hits_an_aws_error(monkeypatch, capsys):
+def test_status_cloud_exits_2_when_the_first_state_read_hits_an_aws_error(monkeypatch):
     """不带 --wait 的云端 status 首次读运行态遇到 AWS 错误：报云端不可达并以退出码 2 结束（等待中的 --wait 按读写记录失败的类别说明，
     见 test_settle_cloud）。"""
     from botocore.exceptions import ClientError
@@ -1250,11 +1429,13 @@ def test_status_cloud_exits_2_when_the_first_state_read_hits_an_aws_error(monkey
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 2 and "云端不可达" in capsys.readouterr().err
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert got == Exit(2, "", (
+        "status --backend cloud 云端不可达（表/凭证/region）：An error occurred (ResourceNotFoundException) when calling the GetItem "
+        "operation: no table\n"))
 
 
-def test_status_cloud_pending_run_gives_no_hint(monkeypatch, capsys):
+def test_status_cloud_pending_run_gives_no_hint(monkeypatch):
     """不带 --wait 的云端 status 对全部 job 还是 pending 的 run 不给提示：status --wait 不唤醒推进（ADR 0054 决策八「等待中的 status
     --wait」），提示它能接着推进与实际行为不符。"""
     class _Table:
@@ -1266,9 +1447,9 @@ def test_status_cloud_pending_run_gives_no_hint(monkeypatch, capsys):
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda t, *, region, profile: _Table())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    cap = capsys.readouterr()
-    assert rc == 0 and cap.err == "" and cap.out.startswith("run r1: pending")
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert (got.code, parse_output(got.out), got.err) == (
+        0, ["run r1: pending", Table(["scope_id", "状态", "session"], [["a", "pending", "-"]])], "")
 
 
 # ---- 云端 submit 带 --expose-local：其余以退出码 2 结束的出口（ADR 0035 决策 3「云端 `submit`」）----
@@ -1316,54 +1497,50 @@ def _cloud_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
             *extra]
 
 
-def test_submit_cloud_cannot_start_the_tunnel_daemon(tmp_path, monkeypatch, capsys, inline_children):
+def test_submit_cloud_cannot_start_the_tunnel_daemon(tmp_path, monkeypatch, inline_children):
     """起不来隧道守护进程：一句说明、退出码 2、stdout 为空；没有起隧道，也没有碰 runs 表。"""
     record: list = []
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     service = _install_fake_tunnel(monkeypatch)
     inline_children.popen_error = OSError("Cannot allocate memory")
-    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert "无法启动持有隧道的本机后台进程：Cannot allocate memory。没有提交。" in cap.err
-    assert service.starts == [] and made["ddb_tables"] == []
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    assert (got, service.starts, made["ddb_tables"]) == (
+        Exit(2, "", _SUBMIT_PLAN_LINES + "无法启动持有隧道的本机后台进程：Cannot allocate memory。没有提交。\n"), [], [])
 
 
-def test_submit_cloud_prints_the_daemons_tunnel_failure_as_is_and_builds_no_run(tmp_path, monkeypatch, capsys,
-                                                                               inline_children):
+def test_submit_cloud_prints_the_daemons_tunnel_failure_as_is_and_builds_no_run(tmp_path, monkeypatch, inline_children):
     """守护进程起不来隧道：它回报那一句与退出码 2，submit 原样打出、退出码 2、stdout 为空，不建 run；会话没有建成，所以没有关闭调用。"""
     record: list = []
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     service = _install_fake_tunnel(monkeypatch)
     sentence = "隧道没有建成：authentication failed（ERR_NGROK_105）。"
     service.start_error = gtunnel.TunnelError(sentence)
-    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert sentence in cap.err.splitlines() and "已提交" not in cap.err
-    assert made["ddb_tables"] == [] and inline_children.only().returncode == 2 and not service.closed
+    assert (got, made["ddb_tables"], inline_children.only().returncode, service.closed) == (
+        Exit(2, "", _SUBMIT_PLAN_LINES + f"{sentence}\n"), [], 2, False)
 
 
-def test_submit_cloud_exits_2_when_the_daemon_exits_before_reporting(tmp_path, monkeypatch, capsys, inline_children):
+def test_submit_cloud_exits_2_when_the_daemon_exits_before_reporting(tmp_path, monkeypatch, inline_children):
     """守护进程在回报之前崩溃：submit 读到回报管道的文件结束，说明它退出了、没有提交，退出码 2、stdout 为空，不建 run。"""
     record: list = []
     _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     service = _install_fake_tunnel(monkeypatch)
     service.start_error = RuntimeError("boom")
     inline_children.expect_crash_before_report()
-    rc = m.main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert "持有隧道的本机后台进程退出了，没有提交；它退出之前如果有输出，原因在上面。处理好原因之后请重新执行。" in cap.err
-    assert made["ddb_tables"] == []
-    inline_children.only().expect_error(RuntimeError)
+    child = inline_children.only()
+    error = child.expect_error(RuntimeError)
+    # 守护进程的回溯写进 submit 的标准错误，其中是本机的文件路径与行号，固定不了：取替身记下的那段（与线程里写出的逐字相同）
+    assert (got, Raised.of(error), child.returncode, made["ddb_tables"]) == (
+        Exit(2, "", _SUBMIT_PLAN_LINES + child.traceback_text()
+             + "持有隧道的本机后台进程退出了，没有提交；它退出之前如果有输出，原因在上面。处理好原因之后请重新执行。\n"),
+        Raised(RuntimeError, "boom"), 1, [])
 
 
 @pytest.mark.parametrize("expose", [True, False], ids=["tunneled", "plain"])
-def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expose, tmp_path, monkeypatch, capsys,
-                                                                           inline_children):
+def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expose, tmp_path, monkeypatch, inline_children):
     """云端已有同一个 run 标识的记录：建 run 不改任何东西，submit 打出「已经存在」那一句、退出码 2、stdout 为空。带隧道时 submit 先关闭
     守护进程的标准输入、等它退出再打出这一句：守护进程没有收到 run 的标识，这句打出时它的主体已经关闭会话、返回。替身不另加等待，
     这一点由 submit 自己的等待保证。"""
@@ -1396,17 +1573,15 @@ def test_submit_cloud_run_already_exists_exits_2_after_releasing_the_daemon(expo
         real_progress(*a, **k)
 
     monkeypatch.setattr(m, "_progress", progress)
-    rc = m.main(_cloud_submit_argv(tmp_path, *(["--expose-local", ORIGIN] if expose else [])))
+    got = cli_exit(_cloud_submit_argv(tmp_path, *(["--expose-local", ORIGIN] if expose else [])))
     inline_children.settle()
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert sentence in cap.err.splitlines() and "已提交" not in cap.err
+    assert got == Exit(2, "", _SUBMIT_PLAN_LINES + f"{sentence}\n")
     if expose:
         child = inline_children.only()
-        assert daemon_when_reported == [(True, 0)]   # 会话已关闭，主体已经返回
-        assert child.returncode == 0 and daemon_logs() == {} and service.closed
+        # 写出这一句时会话已关闭、主体已经返回
+        assert (daemon_when_reported, child.returncode, daemon_logs(), service.closed) == ([(True, 0)], 0, {}, True)
     else:
-        assert inline_children.children == [] and service.starts == []
+        assert (inline_children.children, service.starts) == ([], [])
 
 
 # ---- 云端后端与 worker 定位链 / steps 定制面的边界（ADR 0037 决策 3/4）----
@@ -1424,7 +1599,7 @@ def _spy_run_meta(monkeypatch):
     return box
 
 
-def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch):
     """云端 submit **不查本机 worker**：不走定位链（ADR 0037 决策 3 的 miss preflight 只管本机执行），也不向本机 worker 问停止宽限下限。
 
     cloud 的 worker 在 Fargate 容器里运行（镜像/task-def 由 cloud preflight 探），停止宽限是 task-def 的 stopTimeout、
@@ -1440,39 +1615,93 @@ def test_cloud_submit_does_not_consult_local_worker(tmp_path, monkeypatch, capsy
         AssertionError("云端后端不该向本机 worker 问能力自述")))
     monkeypatch.setattr(m.compose, "engine_min_grace", lambda engine, **kw: (_ for _ in ()).throw(
         AssertionError("云端后端不该向本机 worker 问停止宽限下限")))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run())
 
 
-def test_cloud_submit_omits_steps_dir_and_warns_when_given(tmp_path, monkeypatch, capsys):
-    """云端后端：definition **不写** steps_dir（本机路径对云端 worker 无意义——steps 构建在定制镜像里，
+def _fix_cloud_submit_record_inputs(monkeypatch) -> None:
+    """消掉云端 submit 写下的提交记录里不受控的部分：墙钟的唯一读取点 `compose.now` 恒为 `_FIXED_RUN_ID` 的时间前缀那一刻
+    （2030-01-02T03:04:05Z），run 标识恒为 `_FIXED_RUN_ID`，jobs 对象的键里的随机段恒为 32 个 0，本机 gherkai 的发行版本为 1.5.0。"""
+    from datetime import datetime, timezone
+
+    from gherkai_core.adapters.run_store import jobs_object
+
+    from _exits import installed_as
+
+    monkeypatch.setattr(m.compose, "now", lambda: datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc))
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    monkeypatch.setattr(jobs_object, "_new_segment", lambda: "0" * 32)
+    installed_as(monkeypatch, "1.5.0")
+
+
+def _submit_writes(fake_s3, made) -> tuple[list, list]:
+    """云端 submit 写下的全部，各按写的先后：产物桶收到的每次写对象（JSON 正文按 UTF-8 严格解码、读成值），与每张 runs 表收到的每次
+    写条目（META 条目里的 meta_json 读成值，别的属性原样）。"""
+    return ([{**put, "Body": json_doc(put["Body"].decode("utf-8"), end="")} for put in fake_s3.puts],
+            [[{**item, "meta_json": json_doc(item["meta_json"], end="")} if "meta_json" in item else item for item in table.puts]
+             for table in made["ddb_tables"]])
+
+
+def _fixed_cloud_submit_writes(tmp_path: Path, *, variant: str = "base") -> tuple[list, list]:
+    """`_fix_cloud_submit_record_inputs` 之下提交 `_write_feature(tmp_path)` 的那个 feature、worker 镜像变体是 `variant` 时
+    `_submit_writes` 取回的整份（ADR 0030 决定六「云端提交记录」条）：产物桶里一个 jobs 对象，一张 runs 表先后收到 META 与 STATE
+    两个条目。`_patch_cloud_handles` 的替身把 novaact 解析到 revision `…:7`。期限是创建时刻加 900 秒、再加这一个 job 的预算 300 秒与
+    云端的尾段 210 秒。"""
+    scope = f"{tmp_path}/demo.feature:2"
+    revision = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
+    key = "definitions/20300102T030405Z-abcdef/00000000000000000000000000000000.json"
+    jobs = [{"scope_id": scope, "scope_name": "s", "engine": "novaact",
+             "scenarios": [{"id": scope, "name": "s", "steps": [{"index": 0, "keyword": "When", "text": "\"做点啥\""}]}],
+             "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]
+    head = {"schema_version": 2, "cli_version": "1.5.0", "worker_protocol_version": 2, "run_id": "20300102T030405Z-abcdef",
+            "created_at": "2030-01-02T03:04:05+00:00", "deadline_at": "2030-01-02T03:27:35+00:00", "extra_http_headers": None,
+            "max_concurrency": 4, "steps_dir": None, "worker_variant": variant, "worker_task_defs": {"novaact": revision},
+            "session_warmup_url": None}
+    return (
+        [{"Bucket": "gherkai-artifacts", "Key": key, "Body": jobs, "ContentType": "application/json", "IfNoneMatch": "*"}],
+        [[{"run_id": "20300102T030405Z-abcdef", "item_type": "META", "schema_version": 2, "cli_version": "1.5.0",
+           "deadline_at": "2030-01-02T03:27:35+00:00", "jobs_ref": f"s3://gherkai-artifacts/{key}", "meta_json": head},
+          {"run_id": "20300102T030405Z-abcdef", "item_type": "STATE", "detached": True, "worker_task_def_arns": [revision],
+           "status": "pending", "status_group": "live", "started_at": "2030-01-02T03:04:05+00:00", "claim_count": 0,
+           "write_seq": 0, "jobs": {scope: {"status": "pending"}}}]],
+    )
+
+
+def test_cloud_submit_omits_steps_dir_and_warns_when_given(tmp_path, monkeypatch):
+    """云端后端：definition 里的 steps_dir 写 null，不带本机路径（本机路径对云端 worker 无意义——steps 构建在定制镜像里，
     ADR 0037 决策 4 / 0038）；用户显式给了 `--steps-dir` 则**警告不拦**（照常提交，只是这个 flag 无效）。"""
     record: list = []
-    _patch_cloud_handles(monkeypatch, record)
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     steps = tmp_path / "steps"
     steps.mkdir()
-    box = _spy_run_meta(monkeypatch)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--steps-dir", str(steps),
-                 "--region", "us-east-1"])
-    assert rc == 0                     # 警告不拦
-    assert box["steps_dir"] is None    # definition 不带该字段（serialize 侧 omit-when-None）
-    assert "--steps-dir 不生效" in capsys.readouterr().err
+    _fix_cloud_submit_record_inputs(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--steps-dir", str(steps),
+                    "--region", "us-east-1"])
+    # 警告不拦：照常提交
+    assert (got, typed(_submit_writes(fake_s3, made))) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", (
+            "plan: 1 job(s)  (default_engine=novaact)\n"
+            + _STEPS_IGNORED
+            + "novaact: variant base · digest sha256:abababababab · revision "
+              "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+            + _submitted_line_for_fixed_run())),
+        _fixed_cloud_submit_writes(tmp_path))
 
 
-def test_cloud_submit_ignores_default_steps_dir_silently(tmp_path, monkeypatch, capsys):
-    """默认 `./steps` 恰好存在时云端后端也不写、且**不警告**——用户没主动要什么，警告是噪声
+def test_cloud_submit_ignores_default_steps_dir_silently(tmp_path, monkeypatch):
+    """默认 `./steps` 恰好存在时云端后端同样把 steps_dir 写成 null、且**不警告**——用户没主动要什么，警告是噪声
     （警告只针对显式给了 --steps-dir 的「你以为生效了」误解）。"""
     record: list = []
-    _patch_cloud_handles(monkeypatch, record)
-    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
     (tmp_path / "steps").mkdir()
     monkeypatch.chdir(tmp_path)
-    box = _spy_run_meta(monkeypatch)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0 and box["steps_dir"] is None
-    assert "--steps-dir" not in capsys.readouterr().err
+    _fix_cloud_submit_record_inputs(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert (got, typed(_submit_writes(fake_s3, made))) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run()), _fixed_cloud_submit_writes(tmp_path))
 
 
 # 项目配置文件里 steps-dir 的几种取值。名字: (TOML 里的写法, 相对配置文件目录的路径名, 在那里摆什么)：存在的目录、不存在的目录、带空字符
@@ -1595,66 +1824,82 @@ def _forbid_other_cloud_reads(monkeypatch) -> None:
         monkeypatch.setattr(m.compose, name, forbidden)
 
 
+def _interface_1_vs_2_line(local: str = "gherkai 1.6.0 ", backend_release: str = "1.5.0") -> str:
+    """本机的云端后端接口版本是 1、后端记下的是 2 时那一句（带换行）；`local` 是「本机 」与「与这个云端后端」之间的原文（版本号与后接的
+    汉字之间有空格，「未知」与后接的汉字之间没有）。"""
+    return (f"本机 {local}与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：本机 1，后端记下的是 2"
+            f"（后端记下的发行版本：{backend_release}）。没有读写这个后端的任何 run 记录。数据版本相同的两方才能一起使用。\n")
+
+
 @pytest.mark.parametrize("command", list(_ENTRY_ARGV))
-def test_each_cloud_entry_ends_with_exit_2_when_the_interface_version_differs(command, tmp_path, monkeypatch, capsys):
+def test_each_cloud_entry_ends_with_exit_2_when_the_interface_version_differs(command, tmp_path, monkeypatch):
     reads: list = []
     stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1), reads=reads)
     _forbid_other_cloud_reads(monkeypatch)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
-    rc = m.main(_ENTRY_ARGV[command](tmp_path))
-    cap = capsys.readouterr()
-    assert (rc, cap.out) == (2, "")
-    assert _gate_lines(cap.err) == [_interface_differs_line()]
+    got = cli_exit(_ENTRY_ARGV[command](tmp_path))
+    plan = "plan: 1 job(s)  (default_engine=novaact)\n" if command == "submit" else ""   # submit 在比对之前先写出一行 plan 的计数
     # 读一次数据版本参数，比不上之后另读一次版本戳，都用解析之后的前缀、区域与 profile（这里没有给 profile）
-    assert reads == [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)]
+    assert (got, reads) == (
+        Exit(2, "", plan + _interface_1_vs_2_line()),
+        [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)])
 
 
 @pytest.mark.parametrize("command", ["submit", "status", "list-runs"])
-def test_nothing_recorded_and_unreadable_contents_end_the_same_way(command, tmp_path, monkeypatch, capsys):
+def test_nothing_recorded_and_unreadable_contents_end_the_same_way(command, tmp_path, monkeypatch):
     """这个前缀与区域下没有数据版本参数，或参数的内容读不懂：同样以退出码 2 结束、不读其余云端资源，各给自己那一句。"""
     _forbid_other_cloud_reads(monkeypatch)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
     stub_backend_data_versions(monkeypatch, found=False,
                                release=_dv.BackendRelease(_dv.ReleaseRecord.NOT_RECORDED))
-    assert m.main(_ENTRY_ARGV[command](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == [
+    plan = "plan: 1 job(s)  (default_engine=novaact)\n" if command == "submit" else ""   # submit 在比对之前先写出一行 plan 的计数
+    assert cli_exit(_ENTRY_ARGV[command](tmp_path)) == Exit(2, "", plan + (
         "在区域 us-east-1 的 /gherkai-backend/data-versions 读不到这个后端记下的数据版本（这个前缀与区域下也没有记下发行版本）。"
-        f"本机 gherkai 1.5.0 的云端后端接口版本是 {_LOCAL[_names.BACKEND_INTERFACE_FIELD]}。{DATA_VERSIONS_MUST_MATCH}"]
+        "本机 gherkai 1.5.0 的云端后端接口版本是 1。数据版本相同的两方才能一起使用。\n"))
     stub_backend_data_versions(monkeypatch, excerpt="v1")
-    assert m.main(_ENTRY_ARGV[command](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == [
-        f"/gherkai-backend/data-versions 的内容读不懂：v1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）。{DATA_VERSIONS_MUST_MATCH}"]
+    assert cli_exit(_ENTRY_ARGV[command](tmp_path)) == Exit(2, "", plan + (
+        "/gherkai-backend/data-versions 的内容读不懂：v1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）。数据版本相同的两方才能一起使用。\n"))
 
 
-def test_the_comparison_runs_when_the_local_release_cannot_be_told(tmp_path, monkeypatch, capsys):
+def test_the_comparison_runs_when_the_local_release_cannot_be_told(tmp_path, monkeypatch):
     """从源码执行、取不到本机的发行版本时照常比较，不跳过；说明里本机一侧写「未知」，后端记下的是取不到时的字面量也写「未知」。"""
     _forbid_other_cloud_reads(monkeypatch)
     monkeypatch.setattr(m, "_installed_version", lambda: None)
     stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1),
                                release=_dv.BackendRelease(_dv.ReleaseRecord.RECORDED, value=_names.UNKNOWN_RELEASE_VERSION))
-    assert m.main(_ENTRY_ARGV["status"](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line(local="gherkai 未知", backend_release="未知")]
+    got = cli_exit(_ENTRY_ARGV["status"](tmp_path))
+    assert got == Exit(2, "", _interface_1_vs_2_line(local="gherkai 未知", backend_release="未知"))
 
 
-def test_matching_data_versions_pass_silently_without_reading_the_version_stamp(tmp_path, monkeypatch, capsys):
+def test_matching_data_versions_pass_silently_without_reading_the_version_stamp(tmp_path, monkeypatch):
     """三个值都相同：照常往下（资源 preflight 执行一次），不打任何提示，也不读版本戳。开头的版本比对只看数据版本，与 run 带不带
     设备目标、给没给 --expose-local 无关（带隧道的一种见 test_tunnel_cli，带设备目标的一种见 test_project_config）。读用的是解析之后的
     前缀与区域。"""
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-", "--region", "us-east-1"])
-    assert rc == 0 and len(preflight_calls) == 1
-    assert made["data_versions"] == [("data-versions", "stage-", "us-east-1", None)]
-    assert "数据版本" not in capsys.readouterr().err
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-", "--region", "us-east-1"])
+    assert (got, typed(preflight_calls), made["data_versions"]) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run(prefix="stage-")),
+        [{"prefix": "stage-", "events_table": "stage-events", "cluster": "stage-cluster", "runs_table": "stage-runs",
+          "task_defs": ["stage-novaact-worker"], "lambda_fns": ["stage-kicker", "stage-reconciler", "stage-exit-observer"],
+          "report_dir": "reports", "declared_max_concurrency": 4, "on_warn": _PREFLIGHT_WARN_TO_STDERR,
+          "region": "us-east-1", "profile": None}],
+        [("data-versions", "stage-", "us-east-1", None)])
 
 
-def test_both_reads_use_the_profile_the_command_resolved(tmp_path, monkeypatch, capsys):
+def test_both_reads_use_the_profile_the_command_resolved(tmp_path, monkeypatch):
     """开头读数据版本参数与比不上之后另读版本戳，都用这条命令解析出的 profile：与之后读别的云端资源是同一个凭证来源。"""
+    from _exits import installed_as
+
     reads: list = []
     stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1), reads=reads)
     _forbid_other_cloud_reads(monkeypatch)
-    assert m.main([*_ENTRY_ARGV["status"](tmp_path), "--profile", "team dev"]) == 2
-    assert reads == [("data-versions", "gherkai-", "us-east-1", "team dev"), ("version", "gherkai-", "us-east-1", "team dev")]
+    installed_as(monkeypatch, "1.6.0")
+    got = cli_exit([*_ENTRY_ARGV["status"](tmp_path), "--profile", "team dev"])
+    assert (got, reads) == (
+        Exit(2, "", _interface_1_vs_2_line()),
+        [("data-versions", "gherkai-", "us-east-1", "team dev"), ("version", "gherkai-", "us-east-1", "team dev")])
 
 
 class _PastTheOpeningComparison(Exception):
@@ -1662,7 +1907,7 @@ class _PastTheOpeningComparison(Exception):
 
 
 @pytest.mark.parametrize("command", [c for c in _ENTRY_ARGV if c != "submit"])
-def test_viewing_and_settling_entries_compare_only_the_interface_version(command, tmp_path, monkeypatch, capsys):
+def test_viewing_and_settling_entries_compare_only_the_interface_version(command, tmp_path, monkeypatch):
     """查看与处置的入口开头只比云端后端接口版本（ADR 0037 决策 7「各入口比什么」表首行）：后端记下的记录格式版本与协议版本都与本机
     不同、接口版本相同时照常往下，不读版本戳。这些入口按各 run 记下的记录格式版本判断，不看后端现在的值（同表「查看」一行）。"""
     reads: list = []
@@ -1670,48 +1915,51 @@ def test_viewing_and_settling_entries_compare_only_the_interface_version(command
         **_LOCAL, _names.RUN_RECORD_FORMAT_FIELD: _LOCAL[_names.RUN_RECORD_FORMAT_FIELD] + 1,
         _names.WORKER_PROTOCOL_FIELD: _LOCAL[_names.WORKER_PROTOCOL_FIELD] + 1})
 
-    def past(*a, **k):
-        raise _PastTheOpeningComparison
+    def past(*a, **k):   # 开头的比对之后第一次装配云端存储：以退出码 99 结束，用例借它确认命令走过了开头的比对
+        raise SystemExit(99)
 
     for name in ("_make_ddb_table", "build_cloud_stores", "build_cloud_run_list_store"):
         monkeypatch.setattr(m.compose, name, past)
-    with pytest.raises(_PastTheOpeningComparison):
-        m.main(_ENTRY_ARGV[command](tmp_path))
-    assert reads == [("data-versions", "gherkai-", "us-east-1", None)]
-    assert capsys.readouterr().err == ""
+    got = cli_exit(_ENTRY_ARGV[command](tmp_path))
+    assert (got, reads) == (Exit(99, "", ""), [("data-versions", "gherkai-", "us-east-1", None)])
 
 
 @pytest.mark.parametrize(("field", "subject"), [
     (_names.RUN_RECORD_FORMAT_FIELD, "写出的 run 记录格式版本"),
     (_names.WORKER_PROTOCOL_FIELD, "的 worker 协议版本"),
 ], ids=["record-format", "cli-protocol"])
-def test_submit_compares_the_other_two_numbers_before_resource_preflight(field, subject, tmp_path, monkeypatch, capsys):
+def test_submit_compares_the_other_two_numbers_before_resource_preflight(field, subject, tmp_path, monkeypatch):
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     reads: list = []
     stub_backend_data_versions(monkeypatch, values={**_LOCAL, field: _LOCAL[field] + 3}, reads=reads)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
-    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == [
-        f"本机 gherkai 1.6.0 {subject}是 {_LOCAL[field]}，这个后端记下的是 {_LOCAL[field] + 3}（后端记下的发行版本：1.5.0）。"
-        f"没有写下任何记录。{DATA_VERSIONS_MUST_MATCH}"]
-    assert preflight_calls == [] and made["variant"] == [] and not [r for r in record if r[0] in ("ddb", "s3")]
-    # 同一次读数，不再读参数
-    assert reads == [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)]
+    got = cli_exit(_ENTRY_ARGV["submit"](tmp_path))
+    # 本机的这两个版本号都是 2，后端记下的是 5。用同一次读数比，不再读参数；资源检查与变体解析都没有执行，runs 表与产物桶一次都没有读写
+    assert (got, preflight_calls, made["variant"], record, reads) == (
+        Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n"
+             f"本机 gherkai 1.6.0 {subject}是 2，这个后端记下的是 5（后端记下的发行版本：1.5.0）。没有写下任何记录。"
+             "数据版本相同的两方才能一起使用。\n"),
+        [], [], [], [("data-versions", "gherkai-", "us-east-1", None), ("version", "gherkai-", "us-east-1", None)])
 
 
-def test_submit_reports_only_the_first_mismatch_in_the_order_of_the_table(tmp_path, monkeypatch, capsys):
+def test_submit_reports_only_the_first_mismatch_in_the_order_of_the_table(tmp_path, monkeypatch):
     # 记录格式版本与协议版本都不同：只给记录格式那一句；接口版本也不同时只给接口版本那一句
+    from _exits import installed_as
+
     _patch_cloud_handles(monkeypatch, [])
     both = {**_LOCAL, _names.RUN_RECORD_FORMAT_FIELD: 9, _names.WORKER_PROTOCOL_FIELD: 9}
+    installed_as(monkeypatch, "1.6.0")
     stub_backend_data_versions(monkeypatch, values=both)
-    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
-    [line] = _gate_lines(capsys.readouterr().err)
-    assert "run 记录格式版本" in line and "worker 协议版本" not in line
+    assert cli_exit(_ENTRY_ARGV["submit"](tmp_path)) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "本机 gherkai 1.6.0 写出的 run 记录格式版本是 2，这个后端记下的是 9（后端记下的发行版本：1.5.0）。没有写下任何记录。"
+        "数据版本相同的两方才能一起使用。\n"))
     stub_backend_data_versions(monkeypatch, values={**both, _names.BACKEND_INTERFACE_FIELD: 9})
-    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2
-    [line] = _gate_lines(capsys.readouterr().err)
-    assert "云端后端接口版本不同" in line and "记录格式" not in line
+    assert cli_exit(_ENTRY_ARGV["submit"](tmp_path)) == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "本机 gherkai 1.6.0 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：本机 1，后端记下的是 9"
+        "（后端记下的发行版本：1.5.0）。没有读写这个后端的任何 run 记录。数据版本相同的两方才能一起使用。\n"))
 
 
 class _Ssm:
@@ -1745,7 +1993,7 @@ def _real_readers_on(monkeypatch, ssm: _Ssm) -> list:
     return built
 
 
-def test_submit_end_to_end_through_the_production_readers(tmp_path, monkeypatch, capsys):
+def test_submit_end_to_end_through_the_production_readers(tmp_path, monkeypatch):
     """只换 ssm client，读参数、判读、比较、另读版本戳与说明全经生产代码：接口版本不同即以退出码 2 结束；参数改成相同的三个值即放行、
     不读版本戳。两次读都用命令给出的区域与 profile 建 client。"""
     import json as _json
@@ -1755,40 +2003,48 @@ def test_submit_end_to_end_through_the_production_readers(tmp_path, monkeypatch,
     ssm = _Ssm({"/gherkai-backend/data-versions": differs, "/gherkai-backend/version": "1.5.0"})
     built = _real_readers_on(monkeypatch, ssm)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.6.0")
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
     argv = [*_ENTRY_ARGV["submit"](tmp_path), "--profile", "team dev"]
-    assert m.main(argv) == 2 and preflight_calls == []
-    assert _gate_lines(capsys.readouterr().err) == [_interface_differs_line()]
-    assert ssm.reads == ["/gherkai-backend/data-versions", "/gherkai-backend/version"]
-    assert built == [("us-east-1", "team dev")] * 2
+    assert (cli_exit(argv), preflight_calls, ssm.reads, built) == (
+        Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n" + _interface_1_vs_2_line()), [],
+        ["/gherkai-backend/data-versions", "/gherkai-backend/version"], [("us-east-1", "team dev")] * 2)
     ssm.params["/gherkai-backend/data-versions"] = _json.dumps(_LOCAL)
     ssm.reads.clear()
-    assert m.main(argv) == 0 and len(preflight_calls) == 1
-    assert ssm.reads == ["/gherkai-backend/data-versions"]
+    # 参数改成相同的三个值即放行：读参数时第三次建 client，不读版本戳
+    assert (cli_exit(argv), typed(preflight_calls), ssm.reads, built) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + (
+            "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+            f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --profile 'team dev' "
+            "--report-dir reports\n")),
+        [{"prefix": "gherkai-", "events_table": "gherkai-events", "cluster": "gherkai-cluster", "runs_table": "gherkai-runs",
+          "task_defs": ["gherkai-novaact-worker"], "lambda_fns": ["gherkai-kicker", "gherkai-reconciler", "gherkai-exit-observer"],
+          "report_dir": "reports", "declared_max_concurrency": 4, "on_warn": _PREFLIGHT_WARN_TO_STDERR,
+          "region": "us-east-1", "profile": "team dev"}],
+        ["/gherkai-backend/data-versions"], [("us-east-1", "team dev")] * 3)
 
 
-def test_data_versions_read_failure_exits_2_naming_the_parameter_and_region(tmp_path, monkeypatch, capsys):
+def test_data_versions_read_failure_exits_2_naming_the_parameter_and_region(tmp_path, monkeypatch):
     """读参数本身失败（凭证、权限、网络）：以退出码 2 结束、不探资源，说明点名参数与区域；它不是比不上，不带固定话、不读版本戳。"""
     from botocore.exceptions import ClientError
 
     _, _, preflight_calls = _patch_cloud_handles(monkeypatch, [])
     ssm = _Ssm(error=ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter"))
     _real_readers_on(monkeypatch, ssm)
-    assert m.main(_ENTRY_ARGV["submit"](tmp_path)) == 2 and preflight_calls == []
-    [line] = _gate_lines(capsys.readouterr().err)
-    assert line.startswith("在区域 us-east-1 读取 /gherkai-backend/data-versions（这个后端记下的数据版本）失败：")
-    assert "AccessDeniedException" in line and DATA_VERSIONS_MUST_MATCH not in line
-    assert ssm.reads == ["/gherkai-backend/data-versions"]
+    got = cli_exit(_ENTRY_ARGV["submit"](tmp_path))
+    assert (got, preflight_calls, ssm.reads) == (Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "在区域 us-east-1 读取 /gherkai-backend/data-versions（这个后端记下的数据版本）失败：An error occurred (AccessDeniedException) "
+        "when calling the GetParameter operation: no。请核对前缀、凭证、权限与区域后重新执行。\n")), [], ["/gherkai-backend/data-versions"])
 
 
-def test_missing_boto3_exits_2(tmp_path, monkeypatch, capsys):
+def test_missing_boto3_exits_2(tmp_path, monkeypatch):
     def no_boto3(*, region, profile):
         raise ImportError("No module named 'boto3'")
 
     _patch_cloud_handles(monkeypatch, [])
     monkeypatch.setattr(_dv, "read_backend_data_versions", _REAL_READ)
     monkeypatch.setattr(m.compose, "_make_ssm_client", no_boto3)
-    assert m.main(_ENTRY_ARGV["status"](tmp_path)) == 2
-    assert _gate_lines(capsys.readouterr().err) == ["--backend cloud 需要 boto3：No module named 'boto3'"]
+    assert cli_exit(_ENTRY_ARGV["status"](tmp_path)) == Exit(2, "", "--backend cloud 需要 boto3：No module named 'boto3'\n")
 
 
 # ---- worker 镜像 variant 闸接线 ----
@@ -1807,69 +2063,152 @@ def _two_engine_feature(tmp_path: Path) -> Path:
     return feat
 
 
-def test_submit_cloud_resolves_default_variant_into_definition(tmp_path, monkeypatch, capsys):
+def test_submit_cloud_resolves_default_variant_into_definition(tmp_path, monkeypatch):
     """不给 --worker-variant：解析到部署级默认指针，人读的 variant 名与引擎 → revision ARN 一起落 definition
     （云端推进器只用 definition 里的显式 revision 起 task，ADR 0038）。"""
     record: list = []
-    _, made, _ = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    assert made["variant"][0]["variant"] is None   # 没给 flag：交给解析取默认指针
-    meta = _definition(made["ddb_tables"][0])
-    assert meta["worker_variant"] == "base"
-    assert meta["worker_task_defs"] == {"novaact": _stub_revision("novaact")}
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
+    _fix_cloud_submit_record_inputs(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    # 没给 flag：交给解析的 variant 是 None，由解析取默认指针
+    assert (got, typed(made["variant"]), typed(_submit_writes(fake_s3, made))) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", _SUBMIT_PLAN_LINES + _submitted_line_for_fixed_run()),
+        [{"prefix": "gherkai-", "variant": None, "engines": ["novaact"], "region": "us-east-1", "profile": None}],
+        _fixed_cloud_submit_writes(tmp_path))
 
 
-def test_submit_cloud_resolves_variant_into_definition(tmp_path, monkeypatch, capsys):
+def test_submit_cloud_resolves_variant_into_definition(tmp_path, monkeypatch):
     """submit cloud 只写 definition（不起 task）——variant 必须写进去，否则云端推进器无从起 task。"""
     record: list = []
-    _, made, _ = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--worker-variant", "login"])
-    assert rc == 0
-    assert made["variant"][0]["variant"] == "login"
-    meta = _definition(made["ddb_tables"][0])
-    assert meta["worker_variant"] == "login"
-    assert meta["worker_task_defs"] == {"novaact": _stub_revision("novaact")}
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, record)
+    _fix_cloud_submit_record_inputs(monkeypatch)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1", "--worker-variant", "login"])
+    assert (got, typed(made["variant"]), typed(_submit_writes(fake_s3, made))) == (
+        Exit(0, f"{_FIXED_RUN_ID}\n", (
+            "plan: 1 job(s)  (default_engine=novaact)\n"
+            "novaact: variant login · digest sha256:abababababab · revision "
+            "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+            + _submitted_line_for_fixed_run())),
+        [{"prefix": "gherkai-", "variant": "login", "engines": ["novaact"], "region": "us-east-1", "profile": None}],
+        _fixed_cloud_submit_writes(tmp_path, variant="login"))
 
 
-def test_variant_gate_only_probes_engines_the_run_uses(tmp_path, monkeypatch, capsys):
+def _variant_gate_submitted(run_id: str, *, jobs: int, variant: str, engines: "list[str]", prefix: str = "gherkai-") -> Exit:
+    """云端 submit 经 `_patch_cloud_handles` 的替身提交成功时的整份出口：标准输出是 run 标识；标准错误依次是 plan 的计数行、替身给出的
+    每个引擎一行解析结果（按引擎名排序，digest 缩到前 12 位）与查进度的命令。"""
+    resolved = "".join(f"{engine}: variant {variant} · digest sha256:abababababab · revision "
+                       f"arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-{engine}-worker:7\n" for engine in engines)
+    return Exit(0, f"{run_id}\n", (
+        f"plan: {jobs} job(s)  (default_engine=novaact)\n"
+        f"{resolved}"
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {run_id} --backend cloud --prefix {prefix} --region us-east-1 --report-dir reports\n"))
+
+
+def _variant_gate_resolve_call(variant: "str | None", engines: "list[str]", prefix: str = "gherkai-") -> dict:
+    """`_patch_cloud_handles` 记下的一次 variant 解析的整份入参。用到它的命令都只给了 region、没有给 profile，profile 为 None。"""
+    return {"prefix": prefix, "variant": variant, "engines": engines, "region": "us-east-1", "profile": None}
+
+
+# `_fix_variant_gate_clock_and_tokens` 之下 run 标识的值：第一次读钟的 2030-01-01T12:00:00Z 作时间前缀，加全 a 的随机尾
+_VARIANT_GATE_RUN_ID = "20300101T120000Z-aaaaaa"
+
+
+def _fix_variant_gate_clock_and_tokens(monkeypatch) -> None:
+    """墙钟从 2030-01-01T12:00:00Z 起、每读一次往后走 5 秒，随机串定为全 a：run 标识、jobs 对象的键与提交记录里的时刻都由输入定下，
+    提交记录可以整份比。每个时刻取自第几次读钟也在比较之内：创建时刻与期限不出自同一次读钟时，记录就对不上。再调用一次，墙钟回到起点。"""
+    import itertools
+    import secrets
+    from datetime import datetime, timedelta, timezone
+
+    reads = itertools.count()
+    monkeypatch.setattr(m.compose, "now",
+                        lambda: datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc) + timedelta(seconds=5 * next(reads)))
+    monkeypatch.setattr(secrets, "token_hex", lambda nbytes=32: "a" * (2 * nbytes))
+
+
+def _fix_variant_gate_clock_tokens_and_release(monkeypatch) -> None:
+    """同 `_fix_variant_gate_clock_and_tokens`，另把本机发行版本定为 1.5.0：记录里的写出版本同样由输入定下。"""
+    from _exits import installed_as
+
+    _fix_variant_gate_clock_and_tokens(monkeypatch)
+    installed_as(monkeypatch, "1.5.0")
+
+
+def _runs_table_writes(table: _FakeTable) -> list:
+    """假 runs 表收到的每次 put_item 的条目，按先后；META 条目里的 meta_json 按 JSON 严格读成值（空格与键的先后不比）。"""
+    return [{**item, "meta_json": json_doc(item["meta_json"], end="").value} if "meta_json" in item else item
+            for item in table.puts]
+
+
+def _variant_gate_record() -> list:
+    """云端 submit 在 `_fix_variant_gate_clock_and_tokens` 之下提交成功时，`_patch_cloud_handles` 的替身依次记下的整份调用：建 runs 表
+    gherkai-runs 与产物桶的句柄（region us-east-1，没有 profile），把 jobs 对象写进定义前缀，再写头与运行态。"""
+    return [("make", "ddb_table", "gherkai-runs", "us-east-1", None), ("make", "s3_client", "us-east-1", None),
+            ("s3", "put_object", f"definitions/{_VARIANT_GATE_RUN_ID}/{'a' * 32}.json"), ("ddb", "put_item"), ("ddb", "put_item")]
+
+
+def _variant_gate_writes(*, scopes: "list[str]", engines: "list[str]", variant: str, cli_version: "str | None",
+                         deadline_at: str) -> list:
+    """云端 submit 在 `_fix_variant_gate_clock_and_tokens` 之下提交成功时，runs 表依次写下的头与运行态（`_runs_table_writes` 的形态）：
+    scopes 是各 job 的 scope 标识，engines 是用到的引擎（按名排序），variant 是解析到的名字。创建时刻与期限出自第一次读钟（12:00:00），
+    运行态的开始时刻出自第二次（12:00:05）。"""
+    task_defs = {engine: f"arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-{engine}-worker:7" for engine in engines}
+    return [
+        {"run_id": _VARIANT_GATE_RUN_ID, "item_type": "META", "schema_version": 2, "cli_version": cli_version,
+         "deadline_at": deadline_at, "jobs_ref": f"s3://gherkai-artifacts/definitions/{_VARIANT_GATE_RUN_ID}/{'a' * 32}.json",
+         "meta_json": {"schema_version": 2, "cli_version": cli_version, "worker_protocol_version": 2, "run_id": _VARIANT_GATE_RUN_ID,
+                       "created_at": "2030-01-01T12:00:00+00:00", "deadline_at": deadline_at, "extra_http_headers": None,
+                       "max_concurrency": 4, "steps_dir": None, "worker_variant": variant, "worker_task_defs": task_defs,
+                       "session_warmup_url": None}},
+        {"run_id": _VARIANT_GATE_RUN_ID, "item_type": "STATE", "detached": True, "worker_task_def_arns": list(task_defs.values()),
+         "status": "pending", "status_group": "live", "started_at": "2030-01-01T12:00:05+00:00", "claim_count": 0, "write_seq": 0,
+         "jobs": {scope: {"status": "pending"} for scope in scopes}},
+    ]
+
+
+def test_variant_gate_only_probes_engines_the_run_uses(tmp_path, monkeypatch):
     """engines 参数是 **本 run 真用到的引擎**（对齐既有 task-def 判据「不探全注册表」，ADR 0038）：
     单引擎 run 不问另一个引擎（单引擎团队不必为它凭空推镜像）；两引擎 run 两个都问、都进 definition。"""
+    _fix_variant_gate_clock_tokens_and_release(monkeypatch)
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    assert made["variant"][0]["engines"] == ["novaact"]
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert typed((got, made["variant"], record)) == typed((
+        _variant_gate_submitted(_VARIANT_GATE_RUN_ID, jobs=1, variant="base", engines=["novaact"]),
+        [_variant_gate_resolve_call(None, ["novaact"])], _variant_gate_record()))
 
+    _fix_variant_gate_clock_and_tokens(monkeypatch)   # 墙钟回到起点
     record2: list = []
     _, made2, _ = _patch_cloud_handles(monkeypatch, record2)
-    rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    assert made2["variant"][0]["engines"] == ["midscene", "novaact"]
-    meta = _definition(made2["ddb_tables"][0])
-    assert meta["worker_task_defs"] == {"novaact": _stub_revision("novaact"),
-                                        "midscene": _stub_revision("midscene")}
+    got = cli_exit(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    # 期限是创建时刻加 900 秒、再加两个 job 各自的缺省预算 300 秒与云端每 job 的尾段 210 秒（ADR 0054 决策二）
+    assert typed((got, made2["variant"], record2, _runs_table_writes(made2["ddb_tables"][0]))) == typed((
+        _variant_gate_submitted(_VARIANT_GATE_RUN_ID, jobs=2, variant="base", engines=["midscene", "novaact"]),
+        [_variant_gate_resolve_call(None, ["midscene", "novaact"])], _variant_gate_record(),
+        _variant_gate_writes(scopes=["a", "b"], engines=["midscene", "novaact"], variant="base", cli_version="1.5.0",
+                             deadline_at="2030-01-01T12:32:00+00:00")))
 
 
-def test_variant_gate_passes_no_release_version(tmp_path, monkeypatch, capsys):
+def test_variant_gate_passes_no_release_version(tmp_path, monkeypatch):
     """variant 解析不取发行版本（variant 名与记录键都不带它，ADR 0038「概念模型」节）：交给解析的只有前缀、variant、
     用到的引擎与 region/profile，本机与后端的发行版本都不在其中；前缀与 region 传的是已解析值。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(m, "_installed_version", lambda: "1.4.0")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    [kw] = made["variant"]
-    assert set(kw) == {"prefix", "variant", "engines", "region", "profile"}
-    assert kw["prefix"] == "stage-" and kw["region"] == "us-east-1"
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--prefix", "stage-",
+                    "--region", "us-east-1"])
+    assert typed((got, made["variant"])) == typed((
+        _variant_gate_submitted(_FIXED_RUN_ID, jobs=1, variant="base", engines=["novaact"], prefix="stage-"),
+        [_variant_gate_resolve_call(None, ["novaact"], prefix="stage-")]))
 
 
-def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, capsys):
+def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch):
     """显式给的 variant 在某引擎缺映射 → 以退出码 2 结束，那一句说明原样转述成一行、末尾不加数据版本不合的固定话（这不是数据版本
     不合）；**不回落默认**：默认指针所指的 variant 有有效登记也不改用它再解析（静默换一套确定性 step 集是 ADR 0038 明拒的）；
     挡在写提交记录之前。"""
@@ -1895,17 +2234,13 @@ def test_variant_missing_exits_2_with_the_errors_message(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(m.compose, "resolve_worker_variant", resolve_only_the_default)
     feat = _write_feature(tmp_path)
-    rc = m.main(["submit", str(feat), "--backend", "cloud", "--worker-variant", "login", "--region", "us-east-1"])
-    cap = capsys.readouterr()
-    assert rc == 2, cap.err
-    # 整份输出逐字比：plan 计数行之后只有原样转述的那一句，不接固定话、不另点名默认的 base 或给别的出路
-    assert (cap.out, cap.err) == ("", f"{_plan_progress(feat, 'submit')}{said}\n")
-    assert DATA_VERSIONS_MUST_MATCH not in cap.err
-    assert asked == ["login"]
-    assert not [r for r in record if r[0] == "ddb"], "拦下时不该碰 runs 表（挡在 create_run 前）"
+    got = cli_exit(["submit", str(feat), "--backend", "cloud", "--worker-variant", "login", "--region", "us-east-1"])
+    # 整份输出逐字比：plan 计数行之后只有原样转述的那一句，不接数据版本不合的固定话、不另点名默认的 base 或给别的出路；只问过
+    # login 一次；拦下时没有建 runs 表与产物桶的句柄、没有写任何记录（挡在 create_run 前）
+    assert (got, asked, record) == (Exit(2, "", f"plan: 1 job(s)  (default_engine=novaact)\n{said}\n"), ["login"], [])
 
 
-def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
+def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch):
     """解析时撞 AWS 错（凭证/权限/region）→ 以退出码 2 结束并点名读的是哪族参数，不冒 traceback。读失败不是变体缺失：不说没有读到
     有效登记，也不给推送变体的出路（重新推送镜像解决不了权限问题）。"""
     from botocore.exceptions import ClientError
@@ -1914,41 +2249,52 @@ def test_variant_resolution_read_failure_exits_2(tmp_path, monkeypatch, capsys):
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "GetParameter")
     _patch_cloud_handles(monkeypatch, record, variant_err=denied)
     feat = _write_feature(tmp_path)
-    rc = m.main(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
-    assert rc == 2
-    cap = capsys.readouterr()
+    got = cli_exit(["submit", str(feat), "--backend", "cloud", "--region", "us-east-1", "--prefix", "stage-"])
     # 整份输出逐字比：plan 计数行之后恰好一行，是闸的读失败那一句（点名读的是哪族参数），不是变体缺失的说明；句末就是原错误，其后不接
     # 任何写法的出路（推送、重推、改用别的变体都不给），也没有另一行。只比关键词或开头与结尾，照不出插在中间、换了说法的出路
-    assert (cap.out, cap.err) == ("", f"{_plan_progress(feat, 'submit')}--backend cloud 解析 worker 镜像 variant 失败（读 SSM "
-                                      f"/stage-backend/worker-* 或探 ECS/ECR——凭证/region/权限？）：{denied}\n")
+    assert got == Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "--backend cloud 解析 worker 镜像 variant 失败（读 SSM /stage-backend/worker-* 或探 ECS/ECR——凭证/region/权限？）："
+        "An error occurred (AccessDeniedException) when calling the GetParameter operation: no\n"))
 
 
 # ---- 次序：数据版本 → 资源 preflight → variant（ADR 0038）----
 
-def test_data_versions_mismatch_prevents_both_resource_preflight_and_variant(tmp_path, monkeypatch, capsys):
+def test_data_versions_mismatch_prevents_both_resource_preflight_and_variant(tmp_path, monkeypatch):
     """接口版本不同时资源 preflight 与 variant 解析都一次不执行——数据版本比不上时重推镜像解决不了问题，先报「variant 没推」会让
     部署方白推一轮镜像（ADR 0038「运行时与 preflight」节）。"""
+    from _exits import installed_as
+
     record: list = []
     _, made, preflight_calls = _patch_cloud_handles(monkeypatch, record)
     stub_backend_data_versions(monkeypatch, values=with_interface(_LOCAL[_names.BACKEND_INTERFACE_FIELD] + 1))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 2
-    assert preflight_calls == [] and made["variant"] == []
+    installed_as(monkeypatch, "1.6.0")   # 说明里写本机的发行版本：定下它，标准错误才能整份比
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert (got, preflight_calls, made["variant"]) == (Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "本机 gherkai 1.6.0 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：本机 1，后端记下的是 2"
+        "（后端记下的发行版本：1.5.0）。没有读写这个后端的任何 run 记录。数据版本相同的两方才能一起使用。\n")), [], [])
 
 
-def test_resource_preflight_failure_prevents_variant_resolution(tmp_path, monkeypatch, capsys):
+def test_resource_preflight_failure_prevents_variant_resolution(tmp_path, monkeypatch):
     """资源 preflight 不过时不再解析 variant（ADR 0038 的位置：既有 preflight 之后）——
     表/cluster 都不在的环境里报「variant 没推」是把人往错方向引。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record, preflight_err="资源缺失：ECS cluster …")
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 2
-    assert made["variant"] == []
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    assert (got, made["variant"]) == (Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n资源缺失：ECS cluster …\n"), [])
 
 
-def test_status_does_not_resolve_variant(monkeypatch, capsys):
+# 云端 status 看到 run 已结束时标准错误里的产物位置（前缀 gherkai-、报告前缀 reports、run r1）：一个空行之后是报告、运行元信息与判定明细
+_STATUS_CLOUD_LOCATIONS = ("\n"
+                           "报告: s3://gherkai-artifacts/reports/r1/index.html\n"
+                           "运行元信息: ddb://gherkai-runs/r1#META、ddb://gherkai-runs/r1#STATE\n"
+                           "判定明细: s3://gherkai-artifacts/reports/r1/jobs/\n")
+
+
+def test_status_does_not_resolve_variant(monkeypatch):
     """status 不解析 variant（ADR 0038）：它只读运行态、不起 task，definition 里的 revision 提交时已定死。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
@@ -1960,29 +2306,33 @@ def test_status_does_not_resolve_variant(monkeypatch, capsys):
             return {"Item": {"run_id": "r1", "item_type": "STATE", "status": "passed", "jobs": {}}}
 
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _DoneTable())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 0
-    assert made["variant"] == []
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert (got, made["variant"]) == (Exit(0, "run r1: passed\n", _STATUS_CLOUD_LOCATIONS), [])
 
 
 # ---- 打印（可见性）----
 
-def test_variant_resolution_prints_one_line_per_engine(tmp_path, monkeypatch, capsys):
+def test_variant_resolution_prints_one_line_per_engine(tmp_path, monkeypatch):
     """通过则每引擎一行「variant · digest · revision」（ADR 0038「通过则打印各引擎解析到的 variant / digest」）：
     digest 缩到前 12 位（整串 71 字符会把 revision 挤出屏幕）。"""
     record: list = []
     _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--worker-variant", "login"])
-    assert rc == 0
-    err = capsys.readouterr().err
-    for engine in ("novaact", "midscene"):
-        assert f"{engine}: variant login · digest sha256:{'ab' * 6} · revision {_stub_revision(engine)}" in err
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
+    got = cli_exit(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1", "--worker-variant", "login"])
+    assert got == Exit(0, f"{_FIXED_RUN_ID}\n", (
+        "plan: 2 job(s)  (default_engine=novaact)\n"
+        "midscene: variant login · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-midscene-worker:7\n"
+        "novaact: variant login · digest sha256:abababababab · revision "
+        "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7\n"
+        "已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度："
+        f"gherkai status {_FIXED_RUN_ID} --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports\n"))
 
 
 # ---- 入口校验 + 本机后端忽略（ADR 0038）----
 
-def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, monkeypatch, capsys):
+def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, monkeypatch):
     """名字不合 tag 的字符集与长度、或是保留名 `latest` → 入口就以退出码 2 结束（对齐 --max-concurrency 的入口校验惯例）：
     真零副作用——连读戳都没发生。校验点是 names.validate_variant（ADR 0038「概念模型」节的 variant 名校验）。"""
     record: list = []
@@ -1992,30 +2342,30 @@ def test_worker_variant_invalid_name_exits_2_before_any_cloud_call(tmp_path, mon
     monkeypatch.setattr(m, "_load_and_plan", lambda args: planned.append(args) or load_and_plan(args))
     for bad in ("有中文", "-leading-dash", "bad name", ".dotfirst", "latest", "v" * 129):
         # `=` 形式给值：`-` 开头的值用空格分隔会被 argparse 当成另一个 flag（与本校验无关的前端侧现实）
-        rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                     "--region", "us-east-1", f"--worker-variant={bad}"])
-        assert rc == 2, bad
-        assert planned == [], bad
-        with pytest.raises(ValueError) as said:
-            _names.validate_variant(bad)
+        got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                        "--region", "us-east-1", f"--worker-variant={bad}"])
+        said = ("`latest` 是保留名，不能用作 variant 名，请换一个名字。" if bad == "latest" else
+                f"variant 名不合法：{bad!r}。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、"
+                "`.` 与 `-`，总长不超过 128 个字符。")
         # 整份 stderr 就是这一句：冒号之后是校验给的那一句（保留名，或字符集、长度不合），此外没有别的输出
-        assert capsys.readouterr().err == f"--worker-variant 无效：{said.value}\n", bad
-    assert record == [] and preflight_calls == [] and made["variant"] == []
+        assert (got, planned) == (Exit(2, "", f"--worker-variant 无效：{said}\n"), []), bad
+    assert (record, preflight_calls, made["variant"]) == ([], [], [])
 
 
-def test_worker_variant_valid_names_pass_entry_validation(tmp_path, monkeypatch, capsys):
+def test_worker_variant_valid_names_pass_entry_validation(tmp_path, monkeypatch):
     """合法名放行（字母数字下划线开头，其后可含 `.` `-`，至多 128 个字符）——校验不能宽到放过坏名、也不能严到误拦正常名。"""
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
+    monkeypatch.setattr(m.compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
     good_names = ("base", "login", "checkout-v2", "v1.2_x", "v" * 128)
     for good in good_names:
-        rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                     "--region", "us-east-1", "--worker-variant", good])
-        assert rc == 0, good
-    assert [c["variant"] for c in made["variant"]] == list(good_names)
+        got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                        "--region", "us-east-1", "--worker-variant", good])
+        assert got == _variant_gate_submitted(_FIXED_RUN_ID, jobs=1, variant=good, engines=["novaact"]), good
+    assert typed(made["variant"]) == typed([_variant_gate_resolve_call(good, ["novaact"]) for good in good_names])
 
 
-def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_version(tmp_path, monkeypatch, capsys):
+def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_version(tmp_path, monkeypatch):
     """取不到本机发行版本（未装成包、从源码直接执行）时，合法的 variant 名照常通过入口校验、交给解析（ADR 0038「概念模型」
     节：variant 名不带发行版本）。这时显示的版本是「未知」，拼不进镜像 tag：校验若经发行版本试拼就会把合法名拒掉。"""
     from importlib import metadata
@@ -2026,34 +2376,54 @@ def test_worker_variant_entry_validation_does_not_depend_on_the_local_release_ve
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     monkeypatch.setattr(metadata, "version", _not_installed)
-    assert m._installed_version() is None
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--worker-variant", "login"])
-    assert rc == 0, capsys.readouterr().err
-    assert "--worker-variant 无效" not in capsys.readouterr().err
-    assert [c["variant"] for c in made["variant"]] == ["login"]
+    _fix_variant_gate_clock_and_tokens(monkeypatch)
+    # 取不到本机发行版本：--version 显示「未知」
+    assert cli_exit(["--version"]) == Exit(0, "gherkai 未知\n", "")
+    feat = _write_feature(tmp_path)
+    got = cli_exit(["submit", str(feat), "--backend", "cloud",
+                    "--region", "us-east-1", "--worker-variant", "login"])
+    # 提交记录的头与运行定义里，写出版本是 null（取不到时不写占位值）。期限是创建时刻加 900 秒、再加 job 的缺省预算 300 秒与云端
+    # 每 job 的尾段 210 秒
+    assert typed((got, made["variant"], record, _runs_table_writes(made["ddb_tables"][0]))) == typed((
+        _variant_gate_submitted(_VARIANT_GATE_RUN_ID, jobs=1, variant="login", engines=["novaact"]),
+        [_variant_gate_resolve_call("login", ["novaact"])], _variant_gate_record(),
+        _variant_gate_writes(scopes=[f"{feat}:2"], engines=["novaact"], variant="login", cli_version=None,
+                             deadline_at="2030-01-01T12:23:30+00:00")))
 
 
 @pytest.mark.parametrize("variant", ["login", "bad/x"])
-def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch, capsys, inline_children, variant):
+def test_local_submit_ignores_worker_variant_with_one_note(tmp_path, monkeypatch, inline_children, variant):
     """本机后端的 submit 忽略该 flag、只打一行提示（不拦、不校验——local 的确定性 step 直接从 steps 目录读、不经镜像）：
     不合法的名字同样只提示不生效、照常提交。run 不收这个 flag，见 test_run_and_submit_do_not_accept_cloud_execution_flags。
     后台推进进程在线程里执行，推进换成记录调用的函数。"""
+    from gherkai_core.model import Job, RunMeta, Scenario, Step, Target
     from gherkai_runtime import detached
 
+    _fix_variant_gate_clock_tokens_and_release(monkeypatch)
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
     advanced: list = []
     monkeypatch.setattr(detached, "advance_local_run", lambda advancer, meta, **kw: advanced.append(meta))
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "r"),
-                 "--worker-variant", variant])
+    feat = _write_feature(tmp_path)
+    got = cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r"),
+                    "--worker-variant", variant])
     inline_children.settle()
-    err = capsys.readouterr().err
-    assert rc == 0, err
-    assert "--worker-variant 不生效" in err and "--worker-variant 无效" not in err
-    assert made["variant"] == []      # local 从不解析
-    assert record == []               # 也没碰任何云端读
-    assert len(advanced) == 1 and advanced[0].worker_variant is None
+    assert got == Exit(0, f"{_VARIANT_GATE_RUN_ID}\n", (
+        "--worker-variant 不生效：worker 镜像 variant 只作用于 --backend cloud（本机后端的确定性 step 直接从 steps 目录读、不经镜像）\n"
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        f"已提交（本机后台推进中）。查进度：gherkai status {_VARIANT_GATE_RUN_ID} --backend local --report-dir {tmp_path / 'r'}\n"))
+    # local 从不解析、也没碰任何云端读；交给推进的运行定义里没有 variant 与 task 定义。期限是创建时刻加 900 秒、再加 job 的缺省预算
+    # 300 秒与本机后端每 job 的尾段 310 秒
+    scope = f"{feat}:2"
+    assert typed((made["variant"], record, advanced)) == typed(([], [], [RunMeta(
+        run_id=_VARIANT_GATE_RUN_ID, created_at="2030-01-01T12:00:00+00:00",
+        jobs=(Job(scope_id=scope, scope_name="s", engine="novaact",
+                  scenarios=(Scenario(id=scope, name="s",
+                                      steps=(Step(index=0, keyword="When", text='"做点啥"', argument=None),)),),
+                  assertion_votes=1, timeout_s=300.0, target=Target(device="desktop", ui_kind="web", app=None),
+                  device_request=None),),
+        deadline_at="2030-01-01T12:25:10+00:00", worker_protocol_version=2, extra_http_headers=None, max_concurrency=4,
+        steps_dir=None, worker_variant=None, worker_task_defs=None, cli_version="1.5.0", session_warmup_url=None)]))
 
 
 def test_local_definition_omits_worker_variant_fields(tmp_path, monkeypatch, capsys):
@@ -2106,8 +2476,7 @@ def test_cloud_submit_says_who_writes_a_default_pointer_that_is_not_a_variant_na
 
 
 @pytest.mark.parametrize("value", ["login\n", " login ", "   "])
-def test_default_pointer_with_surrounding_whitespace_is_not_resolved_as_the_name_inside(tmp_path, monkeypatch, capsys,
-                                                                                         value):
+def test_default_pointer_with_surrounding_whitespace_is_not_resolved_as_the_name_inside(tmp_path, monkeypatch, value):
     """默认指针读到的原值整串核：带首尾空白或只含空白的指针以退出码 2 结束、点名参数路径，不解析成里面的名字。解析经生产代码，
     只把 SSM 换成按路径给值的替身；校验在读任何对应关系记录与建 ECS、ECR client 之前。"""
     from botocore.exceptions import ClientError
@@ -2132,15 +2501,18 @@ def test_default_pointer_with_surrounding_whitespace_is_not_resolved_as_the_name
     monkeypatch.setattr(m.compose, "_make_ssm_client", lambda *, region, profile: _Ssm())
     monkeypatch.setattr(m.compose, "_make_ecs_client", no_client)
     monkeypatch.setattr(m.compose, "_make_ecr_client", no_client)
-    rc = m.main(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1", "--prefix", "stage-"])
-    assert rc == 2
-    err = capsys.readouterr().err
-    assert default_path in err and "variant 名不合法" in err
-    assert reads == [default_path]
+    got = cli_exit(["submit", str(_write_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1", "--prefix", "stage-"])
+    # 说明里读到的值是带引号的原值（换行写成 \n），不去首尾空白
+    assert (got, reads) == (Exit(2, "", (
+        "plan: 1 job(s)  (default_engine=novaact)\n"
+        "后端的默认 worker variant 指针（SSM /stage-backend/worker-default）读到的值不能用作 variant 名。"
+        f"variant 名不合法：{value!r}。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 "
+        "`-`，总长不超过 128 个字符。这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。"
+        "提交时用 --worker-variant 显式指定，或请部署方重设默认指针。\n")), ["/stage-backend/worker-default"])
 
 
-def test_status_cloud_terminal_prints_s3_and_ddb_locations(monkeypatch, capsys):
+def test_status_cloud_terminal_prints_s3_and_ddb_locations(monkeypatch):
     """cloud status 到终态打出与本机 run 结束时同一形态的位置行（s3:// 报告与判定明细、ddb:// 元信息），
     落点按 --prefix 推理出的桶/表与 --report-dir 前缀拼——用户不用自己拼 S3 路径。"""
     class _PassedTable:
@@ -2152,16 +2524,13 @@ def test_status_cloud_terminal_prints_s3_and_ddb_locations(monkeypatch, capsys):
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == 0
-    err = capsys.readouterr().err
-    assert "报告: s3://gherkai-artifacts/reports/r1/index.html" in err
-    assert "判定明细: s3://gherkai-artifacts/reports/r1/jobs/" in err
-    assert "ddb://gherkai-runs/r1#META" in err
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert got == Exit(0, "run r1: passed\nended_at=2026-09-10T04:28:41+00:00\n", _STATUS_CLOUD_LOCATIONS)
 
 
-def test_status_cloud_json_includes_artifact_locations(monkeypatch, capsys):
-    """status --json 附加 artifacts：RunState 部分形状不变，多一个键给报告/判定明细/元信息位置。"""
+def test_status_cloud_json_includes_artifact_locations(monkeypatch):
+    """status --json 附加 artifacts：RunState 部分形状不变，多一个键给报告/判定明细/元信息位置。头里没有期限时不带
+    deadline_at 这个键（ADR 0041 决策三）。"""
     class _PassedTable:
         def get_item(self, **kw):
             if kw["Key"]["item_type"] == "META":
@@ -2170,16 +2539,24 @@ def test_status_cloud_json_includes_artifact_locations(monkeypatch, capsys):
 
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _PassedTable())
-    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    assert doc["run_id"] == "r1" and doc["status"] == "passed"
-    assert doc["artifacts"]["report_index"] == "s3://gherkai-artifacts/reports/r1/index.html"
-    assert doc["artifacts"]["jobs_dir"] == "s3://gherkai-artifacts/reports/r1/jobs/"
-    assert doc["artifacts"]["run_meta"] == "ddb://gherkai-runs/r1#META"
-    assert "deadline_at" not in doc  # 头里没有期限：省键（ADR 0041 决策三）
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "run_id": "r1", "status": "passed", "claim_count": 0, "jobs": [],
+        "artifacts": {"run_meta": "ddb://gherkai-runs/r1#META", "run_state": "ddb://gherkai-runs/r1#STATE",
+                      "jobs_dir": "s3://gherkai-artifacts/reports/r1/jobs/",
+                      "report_index": "s3://gherkai-artifacts/reports/r1/index.html"}}, "")
 
 
-def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch, capsys):
+# 不带 --wait 的云端 status 读头与运行态的两次 GetItem（`_FakeTable` 一类替身收到的整份参数）：头只投影记录格式版本、写出版本与期限，
+# 不取 meta_json 与 jobs 对象
+_STATUS_CLOUD_GETS = [
+    {"Key": {"run_id": "r1", "item_type": "META"}, "ConsistentRead": True, "ProjectionExpression": "#sv, #cv, #dl",
+     "ExpressionAttributeNames": {"#sv": "schema_version", "#cv": "cli_version", "#dl": "deadline_at"}},
+    {"Key": {"run_id": "r1", "item_type": "STATE"}, "ConsistentRead": True},
+]
+
+
+def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch):
     """云端 `status --json` 顶层的 `deadline_at` 取自过记录格式版本的闸时读到的那份头（META 顶层的期限），不为它另读、不取 jobs 对象。"""
     gets: list[dict] = []
 
@@ -2193,10 +2570,12 @@ def test_status_cloud_json_carries_the_deadline_from_the_head(monkeypatch, capsy
     _patch_data_versions(monkeypatch)
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
-    assert m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    assert doc["deadline_at"] == "2026-01-01T01:00:00+00:00" and doc["status"] == "running"
-    assert [kw["Key"]["item_type"] for kw in gets] == ["META", "STATE"]
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--json"])
+    assert (got.code, json_doc(got.out), got.err, typed(gets)) == (0, {
+        "run_id": "r1", "status": "running", "claim_count": 0, "jobs": [], "deadline_at": "2026-01-01T01:00:00+00:00",
+        "artifacts": {"run_meta": "ddb://gherkai-runs/r1#META", "run_state": "ddb://gherkai-runs/r1#STATE",
+                      "jobs_dir": "s3://gherkai-artifacts/reports/r1/jobs/",
+                      "report_index": "s3://gherkai-artifacts/reports/r1/index.html"}}, "", _STATUS_CLOUD_GETS)
 
 
 # ---- 运行期限进 definition（ADR 0054 决策二）：云端后端的每 job 尾段固定 210 秒，不看停止宽限 ----
@@ -2205,24 +2584,30 @@ def _deadline_offset_s(meta: dict) -> float:
     return (datetime.fromisoformat(meta["deadline_at"]) - datetime.fromisoformat(meta["created_at"])).total_seconds()
 
 
-def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monkeypatch, capsys):
+def test_cloud_submit_writes_deadline_with_the_cloud_per_job_tail(tmp_path, monkeypatch):
     """云端 submit：期限是创建时刻加 900 秒、再加各 job 的预算与 210 秒之和，两个 job 各算一份；META 条目另把它摊成顶层属性。"""
+    _fix_variant_gate_clock_tokens_and_release(monkeypatch)
+    submitted = _variant_gate_submitted(_VARIANT_GATE_RUN_ID, jobs=2, variant="base", engines=["midscene", "novaact"])
     record: list = []
     _, made, _ = _patch_cloud_handles(monkeypatch, record)
-    rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud", "--default-job-timeout", "600",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    meta = _definition(made["ddb_tables"][0])
-    assert _deadline_offset_s(meta) == 900 + 2 * (600 + 210)
-    [item] = [it for it in made["ddb_tables"][0].puts if it.get("item_type") == "META"]
-    assert item["deadline_at"] == meta["deadline_at"]
+    got = cli_exit(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud", "--default-job-timeout", "600",
+                    "--region", "us-east-1"])
+    # 900 + 2 × (600 + 210) = 2520 秒：第一次读钟的 12:00:00 之后的 12:42:00；创建时刻与期限都出自这一次读钟
+    assert typed((got, record, _runs_table_writes(made["ddb_tables"][0]))) == typed((
+        submitted, _variant_gate_record(),
+        _variant_gate_writes(scopes=["a", "b"], engines=["midscene", "novaact"], variant="base", cli_version="1.5.0",
+                             deadline_at="2030-01-01T12:42:00+00:00")))
 
+    _fix_variant_gate_clock_and_tokens(monkeypatch)   # 墙钟回到起点
     record2: list = []
     _, made2, _ = _patch_cloud_handles(monkeypatch, record2)
-    rc = m.main(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
-                 "--region", "us-east-1"])
-    assert rc == 0
-    assert _deadline_offset_s(_definition(made2["ddb_tables"][0])) == 900 + 2 * (300 + 210)  # 桌面缺省预算 300
+    got = cli_exit(["submit", str(_two_engine_feature(tmp_path)), "--backend", "cloud",
+                    "--region", "us-east-1"])
+    # 桌面缺省预算 300：900 + 2 × (300 + 210) = 1920 秒，即 12:32:00
+    assert typed((got, record2, _runs_table_writes(made2["ddb_tables"][0]))) == typed((
+        submitted, _variant_gate_record(),
+        _variant_gate_writes(scopes=["a", "b"], engines=["midscene", "novaact"], variant="base", cli_version="1.5.0",
+                             deadline_at="2030-01-01T12:32:00+00:00")))
 
 
 # ---- 报告前缀与产物桶的保留前缀重叠（ADR 0033「资源清单」3.）：入参校验，先于任何云端读 ----
@@ -2259,31 +2644,30 @@ _REPORT_PREFIX_ARGV = {
 @pytest.mark.parametrize("command", list(_REPORT_PREFIX_ARGV))
 @pytest.mark.parametrize("report_dir, reserved", [("definitions", "definitions"), ("definitions/", "definitions"),
                                                   ("definitions/x", "definitions"), ("apps", "apps"), ("apps/y", "apps")])
-def test_cloud_report_prefix_in_a_reserved_prefix_exits_2_before_any_cloud_read(tmp_path, monkeypatch, capsys, command,
+def test_cloud_report_prefix_in_a_reserved_prefix_exits_2_before_any_cloud_read(tmp_path, monkeypatch, command,
                                                                                  report_dir, reserved):
     """用到报告前缀的云端命令都在入口以退出码 2 结束，说明陈述这个报告前缀与它落进的那个前缀；不读 AWS（含云端后端接口版本的比对），
     没有凭证、profile 读不出时也是这一句。doctor 不出检查项。"""
     _forbid_cloud_reads(monkeypatch)
     monkeypatch.setenv("AWS_PROFILE", "no-such-profile-anywhere")
-    rc = m.main([*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir, "--json"]
-                if command.startswith("doctor") else [*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir])
-    cap = capsys.readouterr()
-    assert rc == 2 and cap.out == ""
-    assert cap.err.splitlines() == [
+    got = cli_exit([*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir, "--json"]
+                   if command.startswith("doctor") else [*_REPORT_PREFIX_ARGV[command](tmp_path), "--report-dir", report_dir])
+    assert got == Exit(2, "", (
         f"--report-dir 给出的报告前缀 {report_dir!r} 与产物桶的保留前缀 {reserved}/ 重叠（等于它或在它之下）。"
         "产物桶里的 definitions/ 与 apps/ 分别存放提交记录与安装包，云端的报告前缀不能等于它们，也不能落在它们之下。"
-        "请换一个报告前缀（默认 reports）后重新执行。"]
+        "请换一个报告前缀（默认 reports）后重新执行。\n"))
 
 
-def test_cloud_report_prefix_from_the_config_file_is_checked_the_same_way(tmp_path, monkeypatch, capsys):
+def test_cloud_report_prefix_from_the_config_file_is_checked_the_same_way(tmp_path, monkeypatch):
     # 各层取值来源合并之后再判：配置文件 [common] report-dir 给出的保留前缀同样被拒，说明点名文件、节与键
     monkeypatch.chdir(tmp_path)
     (tmp_path / "gherkai.toml").write_text("[common]\nbackend = 'cloud'\nreport-dir = 'apps'\n", encoding="utf-8")
     _forbid_cloud_reads(monkeypatch)
-    assert m.main(["status", "r1"]) == 2
-    err = capsys.readouterr().err
-    assert err.startswith(f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [common] report-dir 给出的报告前缀 'apps' 与"
-                          "产物桶的保留前缀 apps/ 重叠")
+    got = cli_exit(["status", "r1"])
+    assert got == Exit(2, "", (
+        f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [common] report-dir 给出的报告前缀 'apps' 与产物桶的保留前缀 apps/ "
+        "重叠（等于它或在它之下）。产物桶里的 definitions/ 与 apps/ 分别存放提交记录与安装包，云端的报告前缀不能等于它们，也不能落在"
+        "它们之下。请换一个报告前缀（默认 reports）后重新执行。\n"))
 
 
 @pytest.mark.parametrize("argv", [
@@ -2292,26 +2676,31 @@ def test_cloud_report_prefix_from_the_config_file_is_checked_the_same_way(tmp_pa
     ["status", "r1", "--backend", "cloud", "--report-dir", "team/apps"],
     ["list-runs", "--backend", "cloud", "--report-dir", "definitions"],   # 云端 list-runs 不用报告前缀，照旧忽略它
 ], ids=["prefix-lookalike", "default", "nested-lookalike", "list-runs"])
-def test_report_prefix_outside_the_reserved_prefixes_and_cloud_list_runs_go_on(argv, monkeypatch, capsys):
+def test_report_prefix_outside_the_reserved_prefixes_and_cloud_list_runs_go_on(argv, monkeypatch):
+    # 报告前缀不在保留前缀里（或命令不用它）时走过入口检查、到开头的数据版本比对：替身记下前缀、以退出码 2 结束且不写字，所以两条
+    # 流都是空的，保留前缀那一句没有出现
     reached: list = []
     monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda target: (reached.append(target.prefix), 2)[1])
     monkeypatch.setattr(m.compose, "resolve_region", lambda r, p, **kw: "us-east-1")
-    assert m.main(argv) == 2
-    assert reached == ["gherkai-"] and "保留前缀" not in capsys.readouterr().err
+    got = cli_exit(argv)
+    assert (got, reached) == (Exit(2, "", ""), ["gherkai-"])
 
 
-def test_local_report_dir_named_like_a_reserved_prefix_is_a_path_and_not_checked(tmp_path, monkeypatch, capsys):
+def test_local_report_dir_named_like_a_reserved_prefix_is_a_path_and_not_checked(tmp_path, monkeypatch):
     # 本机后端的报告目录是路径，不在这条规则内：名为 definitions 的目录照常是报告目录
     monkeypatch.chdir(tmp_path)
-    assert m.main(["status", "r1", "--report-dir", "definitions"]) == 2
-    err = capsys.readouterr().err
-    assert "保留前缀" not in err and "未找到 run" in err
+    got = cli_exit(["status", "r1", "--report-dir", "definitions"])
+    assert got == Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")
 
 
 # ---- 不带 --wait 的云端 status 的期限提示（ADR 0041 决策七「人读形态」）：与本机同一句、同一个判断 ----
 
-@pytest.mark.parametrize("status, after, hinted", [("running", 301, True), ("running", 299, False), ("passed", 3600, False)])
-def test_status_cloud_gives_the_overdue_hint_from_the_head_only(monkeypatch, capsys, status, after, hinted):
+@pytest.mark.parametrize("status, after, out, err", [
+    ("running", 301, "run r1: running\n", "已超过允许运行的时间（可用 settle-runs 或 status --wait 记为已结束）\n"),
+    ("running", 299, "run r1: running\n", ""),
+    ("passed", 3600, "run r1: passed\n", _STATUS_CLOUD_LOCATIONS),   # 已结束：不给提示，给出产物的位置
+], ids=["running-overdue", "running-within-the-margin", "passed"])
+def test_status_cloud_gives_the_overdue_hint_from_the_head_only(monkeypatch, status, after, out, err):
     """云端只读提交记录的头与运行态：期限取自过记录格式版本的闸时读到的那份头（META 顶层，一次 GetItem，投影只取记录格式版本、写出
     版本与期限，不取 meta_json 与 jobs 对象），不为提示另读；未结束而已过期限加 300 秒才给那一句，已结束的不给。"""
     from datetime import datetime, timezone
@@ -2329,8 +2718,5 @@ def test_status_cloud_gives_the_overdue_hint_from_the_head_only(monkeypatch, cap
     monkeypatch.setattr(m.compose, "_make_ddb_table", lambda table, *, region, profile: _Table())
     monkeypatch.setattr(m.compose, "_make_s3_client", lambda **kw: pytest.fail("不带 --wait 的 status 不该起 S3 client"))
     monkeypatch.setattr(m.compose, "now", lambda: datetime.fromtimestamp(1767229200 + after, tz=timezone.utc))
-    rc = m.main(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
-    assert rc == (0 if status != "failed" else 1)
-    assert (m.render.OVERDUE_HINT in capsys.readouterr().err.splitlines()) is hinted
-    [read] = [kw for kw in gets if kw["Key"]["item_type"] == "META"]
-    assert set(read["ExpressionAttributeNames"].values()) == {"schema_version", "cli_version", "deadline_at"}
+    got = cli_exit(["status", "r1", "--backend", "cloud", "--region", "us-east-1"])
+    assert (got, typed(gets)) == (Exit(0, out, err), _STATUS_CLOUD_GETS)

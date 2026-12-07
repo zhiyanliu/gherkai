@@ -10,13 +10,17 @@
 - scenario 循环 / 投票循环收到 _stop → 协作式停（正常 break/return，不 raise 穿透）。
 - 退避用 _stop.wait（可被 set 唤醒），而非 time.sleep。
 """
-import io
 import signal
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from gherkai_worker_novaact import run_scope as rs
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import Exit, main_exit, outcome, typed  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +53,16 @@ def captured():
 
 def _step(keyword, text, index=0):
     return {"index": index, "keyword": keyword, "text": text}
+
+
+def _started(index=0):
+    """`_run_step` 为 scenario sc:0 的第 index 步发出的 step_started。"""
+    return {"type": "step_started", "scenarioId": "sc:0", "stepIndex": index}
+
+
+def _passed(index=0):
+    """AI 动作那一步（When）通过时发出的 step_done：替身的结果不带耗时，没有 cost。"""
+    return {"type": "step_done", "scenarioId": "sc:0", "stepIndex": index, "status": "passed"}
 
 
 class _Meta:
@@ -102,27 +116,40 @@ def test_sigterm_and_sigint_both_installed_as_flag_only(monkeypatch):
     # 拦截 signal.signal 记录注册的 (signum, handler)，执行到装 handler 那步即可（不真建连）。
     installed = {}
     monkeypatch.setattr(rs.signal, "signal", lambda s, h: installed.__setitem__(s, h))
-    # 让 main 在装完 handler 后、建会话之前停下：stdin 给的 job 缺 schemaVersion，main 在建会话前的自检处拒绝、以 0 返回
-    monkeypatch.setattr(rs.sys, "stdin", type("S", (), {"buffer": io.BytesIO(b'{"scope":{"id":"x"},"scenarios":[]}\n')})())
-    assert rs.main() == 0
-    assert signal.SIGTERM in installed and signal.SIGINT in installed
-    # 两个信号共用同一个 flag-only handler；调用它只置标志、不抛
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() 会装 fatal 出口，测试结束还原
+    # 让 main 在装完 handler 后、建会话之前停下：stdin 给的 job 缺 schemaVersion，main 在建会话前的自检处拒绝、以 0 返回，
+    # 标准输出恰是那一条 scope_done，标准错误恰是一行诊断
+    told = "交给这个 worker 的 job 没有记下 worker 协议版本，这个 worker 是 2，没有执行这个 job。"
+    got = main_exit(rs.main, [], stdin=b'{"scope":{"id":"x"},"scenarios":[]}\n')
+    # 装上的恰是这两个信号，共用同一个 flag-only handler
+    assert (got, installed) == (
+        Exit(0, f'{{"type": "scope_done", "scopeId": "x", "status": "error", "errorType": "precheck_failed", "message": "{told}"}}\n',
+             f"worker: precheck failed — {told}\n"),
+        {signal.SIGTERM: rs._on_signal, signal.SIGINT: rs._on_signal})
+    # 调用它只置标志、不抛
     installed[signal.SIGTERM](signal.SIGTERM, None)
     assert rs._stop.is_set()
     installed[signal.SIGINT](signal.SIGINT, None)  # 再调不抛
 
 
 # ---- act 有界返回：worker 给每个 act/act_get 传 timeout=ACT_TIMEOUT_S ----
-def test_act_called_with_timeout(captured):
+# act 上界在模块导入时取自 NOVA_ACT_TIMEOUT_S，测试进程导入它时宿主设的值照样生效；这两条用例把它定成 7 秒，期望不随宿主而变。
+# 缺省的 120 秒由 test_capabilities.py 的子进程用例经 min_grace_s 守着
+def test_act_called_with_timeout(captured, monkeypatch):
+    monkeypatch.setattr(rs, "ACT_TIMEOUT_S", 7)
     nova = _RecordNova()
-    rs._run_step(nova, "sc:0", _step("When", '"做事"'), 1, captured)
-    assert nova.act_timeouts == [rs.ACT_TIMEOUT_S]  # 动作 act 传了 timeout
+    got = outcome(rs._run_step, nova, "sc:0", _step("When", '"做事"'), 1, captured)
+    # 动作 act 传的 timeout 是 act 上界 7 秒；这一步照常通过
+    assert typed((got, nova.act_timeouts, list(captured))) == ("passed", [7], [_started(), _passed()])
 
 
-def test_act_get_called_with_timeout(captured):
+def test_act_get_called_with_timeout(captured, monkeypatch):
+    monkeypatch.setattr(rs, "ACT_TIMEOUT_S", 7)
     nova = _RecordNova(bool_seq=[True, True, True])
-    rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 3, captured)  # 3 票
-    assert nova.act_get_timeouts == [rs.ACT_TIMEOUT_S] * 3  # 每票都传 timeout
+    got = outcome(rs._run_step, nova, "sc:0", _step("Then", '"对吗"'), 3, captured)  # 3 票
+    # 每票都传 timeout（act 上界 7 秒）；三票都是「是」，判为通过
+    assert typed((got, nova.act_get_timeouts, list(captured))) == ("passed", [7, 7, 7], [
+        _started(), {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": "passed", "votes": {"yes": 3, "total": 3}}])
 
 
 # ---- 投票循环 _stop 检查：中途收到停止信号 → 不再投后续票、且不 emit 误导性 step_done ----
@@ -130,10 +157,9 @@ def test_vote_loop_stops_before_any_vote(captured):
     nova = _RecordNova(bool_seq=[True, True, True])
     rs._stop.set()  # 进 _run_step 前已置位 → 投票循环第一轮顶部即 break
     r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 3, captured)
-    assert nova.act_get_calls == 0          # 一票都没投（停止信号在循环顶生效）
-    assert r == "aborted"                   # 返回 aborted（非 passed/failed）
-    # 关键：**不 emit 任何 step_done**——否则会把「从未执行的断言」误标成 failed(0/3)、污染 RunReport
-    assert not any(e["type"] == "step_done" for e in captured)
+    # 返回 aborted（非 passed/failed）；一票都没投（停止信号在循环顶生效）；
+    # 关键：**不 emit 任何 step_done**，只有开头那条 step_started——否则会把「从未执行的断言」误标成 failed(0/3)、污染 RunReport
+    assert typed((r, nova.act_get_calls, list(captured))) == ("aborted", 0, [_started()])
 
 
 def test_vote_loop_stops_midway_no_bogus_verdict(captured):
@@ -149,9 +175,8 @@ def test_vote_loop_stops_midway_no_bogus_verdict(captured):
     nova.act_get = _act_get_then_stop
 
     r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 3, captured)
-    assert nova.act_get_calls == 1          # 只投了 1 票（第二轮顶部 _stop break）
-    assert r == "aborted"                   # 不是 failed——中止非断言判定
-    assert not any(e["type"] == "step_done" for e in captured)  # 不 emit bogus 的 assertion_failed(1/3)
+    # 不是 failed——中止非断言判定；只投了 1 票（第二轮顶部 _stop break）；不 emit bogus 的 assertion_failed(1/3)
+    assert typed((r, nova.act_get_calls, list(captured))) == ("aborted", 1, [_started()])
 
 
 def test_vote_loop_full_votes_then_stop_still_emits(captured):
@@ -170,11 +195,10 @@ def test_vote_loop_full_votes_then_stop_still_emits(captured):
     nova.act_get = _act_get_then_stop
 
     r = rs._run_step(nova, "sc:0", _step("Then", '"对吗"'), 1, captured)
-    assert r == "passed"                        # 不是 aborted——票已投满，判定是执行事实
-    done = [e for e in captured if e["type"] == "step_done"]
-    assert len(done) == 1
-    assert done[0]["status"] == "passed" and done[0]["votes"] == {"yes": 1, "total": 1}
-    assert done[0]["cost"] == {"time_worked_s": 3.5}  # 真金白银的时长随事件报出
+    # 不是 aborted——票已投满，判定是执行事实；step_done 照发，真金白银的时长随事件报出
+    assert typed((r, list(captured))) == ("passed", [
+        _started(), {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
+                     "cost": {"time_worked_s": 3.5}}])
 
 
 # ---- scenario 循环 _stop 检查：正常 break、不发 step_skipped（区别于 error 短路）----
@@ -182,10 +206,9 @@ def test_run_scenario_stops_on_flag_no_step_skipped(captured):
     nova = _RecordNova()
     rs._stop.set()  # 置位 → scenario 循环第一 step 前即 break
     steps = [_step("When", '"a"', 0), _step("When", '"b"', 1)]
-    statuses, completed = rs._run_scenario(nova, "sc:0", steps, 1, captured)
-    assert statuses == [] and completed is False  # 一步没执行
-    assert nova.act_timeouts == []  # 确认没调 act
-    assert not any(e["type"] == "step_skipped" for e in captured)  # 停止不发 step_skipped（那是 error 短路语义）
+    # 一步没执行、没调 act；停止不发 step_skipped（那是 error 短路语义），一条事件也不发
+    got = rs._run_scenario(nova, "sc:0", steps, 1, captured)
+    assert typed((got, nova.act_timeouts, list(captured))) == (([], False), [], [])
 
 
 def test_run_scenario_stops_midway(captured):
@@ -204,10 +227,9 @@ def test_run_scenario_stops_midway(captured):
 
     import unittest.mock as m
     with m.patch.object(rs, "_run_step", _wrap):
-        statuses, completed = rs._run_scenario(nova, "sc:0", steps, 1, captured)
-    assert calls == [0]  # 只执行了第一步，第二步被 _stop break 掉
-    assert statuses == ["passed"] and completed is False  # 部分 statuses：未完整执行
-    assert not any(e["type"] == "step_skipped" for e in captured)
+        got = rs._run_scenario(nova, "sc:0", steps, 1, captured)
+    # 只执行了第一步，第二步被 _stop break 掉：部分 statuses、未完整执行；事件只有第一步的两条，没有 step_skipped
+    assert typed((got, calls, list(captured))) == ((["passed"], False), [0], [_started(0), _passed(0)])
 
 
 def test_run_scenario_stop_during_last_step_still_counts_as_completed(captured):
@@ -224,17 +246,15 @@ def test_run_scenario_stop_during_last_step_still_counts_as_completed(captured):
 
     import unittest.mock as m
     with m.patch.object(rs, "_run_step", _wrap):
-        statuses, completed = rs._run_scenario(nova, "sc:0", steps, 1, captured)
-    assert statuses == ["passed", "passed"] and completed is True
+        got = rs._run_scenario(nova, "sc:0", steps, 1, captured)
+    assert typed((got, list(captured))) == ((["passed", "passed"], True), [_started(0), _passed(0), _started(1), _passed(1)])
 
 
 # ---- scenario_done 出口 + 中止护栏：判据是单元完成度——未完成不 emit（不把没执行完的 scenario 标成假 passed），已完成照发 ----
 def test_scenario_done_emitted_when_not_stopped(captured):
     # 正常完成（_stop 未置）：emit scenario_done、带聚合判定；返 False（继续执行后续 scenario）。
     aborted = rs._emit_scenario_done_unless_stopped(captured, "sc:0", ["passed", "passed"], True)
-    assert aborted is False
-    done = [e for e in captured if e["type"] == "scenario_done"]
-    assert len(done) == 1 and done[0]["status"] == "passed" and done[0]["scenarioId"] == "sc:0"
+    assert typed((aborted, list(captured))) == (False, [{"type": "scenario_done", "scenarioId": "sc:0", "status": "passed"}])
 
 
 def test_scenario_done_suppressed_when_stopped(captured):
@@ -242,16 +262,14 @@ def test_scenario_done_suppressed_when_stopped(captured):
     # 会把没执行完的 scenario 标成确定 passed，假阳性），返 True 让 _run_session 停。（ADR 0031/0024「worker 不越权标注」）
     rs._stop.set()
     aborted = rs._emit_scenario_done_unless_stopped(captured, "sc:0", ["passed"], False)
-    assert aborted is True
-    assert not any(e["type"] == "scenario_done" for e in captured)  # 关键：中止不留假 verdict
+    assert typed((aborted, list(captured))) == (True, [])  # 关键：中止不留假 verdict
 
 
 def test_scenario_done_suppressed_even_with_zero_statuses(captured):
     # 极端：中止发生在首 step 前（statuses=[]）→ _aggregate([])=="passed" 更是纯假阳性 → 同样不 emit。
     rs._stop.set()
     aborted = rs._emit_scenario_done_unless_stopped(captured, "sc:0", [], False)
-    assert aborted is True
-    assert not any(e["type"] == "scenario_done" for e in captured)
+    assert typed((aborted, list(captured))) == (True, [])
 
 
 def test_scenario_done_emitted_for_a_completed_scenario_even_when_stopped(captured):
@@ -259,9 +277,7 @@ def test_scenario_done_emitted_for_a_completed_scenario_even_when_stopped(captur
     # 执行的 scenario 会从 JobResult 里消失，ADR 0024 判据是单元完成度、ADR 0031 不合成在途 scenario），再返 True 停本 session。
     rs._stop.set()
     aborted = rs._emit_scenario_done_unless_stopped(captured, "sc:0", ["passed", "failed"], True)
-    assert aborted is True
-    done = [e for e in captured if e["type"] == "scenario_done"]
-    assert len(done) == 1 and done[0]["status"] == "failed" and done[0]["scenarioId"] == "sc:0"
+    assert typed((aborted, list(captured))) == (True, [{"type": "scenario_done", "scenarioId": "sc:0", "status": "failed"}])
 
 
 # ---- 建连退避 _backoff_interrupted：收到停止信号即唤醒返回 True（驱动 run_scope 真退避路径）----

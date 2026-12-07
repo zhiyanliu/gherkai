@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import io
 import itertools
 import json
 from collections.abc import Iterator, Mapping, Sequence
@@ -69,6 +68,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
 from _backend_data_versions import stub_backend_data_versions
+from _exits import cli_exit
 
 from gherkai_cli import render
 
@@ -1029,26 +1029,16 @@ def _record_stored_detail(outcome: Outcome, run_id: str, name: str, data: bytes,
     outcome.stored_details[result_id] = None if detail is None else detail.scope_id
 
 
-def _main(argv: list[str]) -> tuple[int, str]:
-    """进程内调 CLI 的 main，取 stdout。stderr 的提示行不核。"""
-    import gherkai_cli.__main__ as cli_main
-
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-        rc = cli_main.main(argv)
-    return rc, out.getvalue()
-
-
 def _cli_docs(location: Sequence[str], run_id: str, outcome: Outcome) -> None:
     """三种执行方式都调 CLI 的 status --json 与 explain --json（location 是定位到这个后端的参数；status 的退出码按 run 的状态给，通过
     为 0、其余终态为 1；explain 为 0），再把 explain 的文档按 `explain --all --full` 渲染成文本（与 CLI 文本形态同一个渲染函数）。"""
     status_rc = 0 if outcome.state.status is Status.PASSED else 1
     for name, argv, want in (("status --json", ["status", run_id, "--json"], status_rc),
                              ("explain --json", ["explain", run_id, "--json"], 0)):
-        rc, text = _main([*argv, *location])
-        if rc != want:
-            raise AssertionError(f"{name} 以退出码 {rc} 结束（应为 {want}）")
-        outcome.docs[name] = strict_json(text)
+        got = cli_exit([*argv, *location])  # 标准错误上的提示行不核
+        if got.code != want:
+            raise AssertionError(f"{name} 以退出码 {got.code} 结束（应为 {want}）")
+        outcome.docs[name] = strict_json(got.out)
     render.render_explain_text(outcome.docs["explain --json"], expand_passed=True, full=True).encode("utf-8")
 
 

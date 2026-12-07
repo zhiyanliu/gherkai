@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import select
@@ -22,6 +23,9 @@ from gherkai_core.errors import DefinitionContractError
 from gherkai_core.model import AppRef, DeviceFarmRequest, Job, Scenario, Step, StepArgument, Target
 from gherkai_core.wire import IntegerTooLong, NonStandardJsonConstant, UnwritableJson
 from gherkai_runtime import handoff
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import CallExit, Raised, call_exit, outcome, typed  # noqa: E402
 
 _SECRET = "tok-3f9c1a"
 _WARMUP = f"https://abc.ngrok-free.app/__gherkai_warmup?token={_SECRET}"
@@ -115,7 +119,7 @@ def _close(fds: dict, end: str) -> None:
     (handoff.AdvancerReport(run_id=None, public_url=None, exit_code=2, message="隧道没有建成：第一行\n第二行。"),
      handoff.encode_advancer_report, handoff.decode_advancer_report),
     (_watch_input(), handoff.encode_watch_input, handoff.decode_watch_input),
-    (handoff.WatchReport(public_url="https://abc.ngrok-free.app", warmup_url=_WARMUP),
+    (handoff.WatchReport(public_url="https://abc.ngrok-free.app", warmup_url=_WARMUP, exit_code=0, message=None),
      handoff.encode_watch_report, handoff.decode_watch_report),
     (handoff.WatchReport(public_url=None, warmup_url=None, exit_code=2, message="隧道没有建成：20 秒内没有连上隧道服务。"),
      handoff.encode_watch_report, handoff.decode_watch_report),
@@ -124,29 +128,22 @@ def _close(fds: dict, end: str) -> None:
 def test_messages_round_trip_as_exactly_one_line(msg, encode, decode):
     line = encode(msg)
     assert isinstance(line, bytes) and line.endswith(b"\n") and line.count(b"\n") == 1  # 正文里的换行已转义
-    assert decode(line) == msg
-    assert decode(line.rstrip(b"\n")) == msg
+    assert typed([decode(line), decode(line.rstrip(b"\n"))]) == [msg, msg]
 
 
 def test_advancer_input_round_trip_keeps_device_requests_and_app_locations():
     back = handoff.decode_advancer_input(handoff.encode_advancer_input(_advancer_input()))
-    assert isinstance(back.jobs, tuple)
-    by = {j.scope_id: j for j in back.jobs}
-    assert by["aw"].device_request == DeviceFarmRequest(
-        project_arn="arn:aws:devicefarm:us-west-2:123456789012:project:p", os_version="15", billing_method="METERED",
-        acquire_timeout_s=600.0)
-    assert by["ia"].target.app == AppRef(alias="shop", app_id="com.example.Shop", bucket="gherkai-apps",
-                                         key="apps/ab12/shop.ipa", sha256="ab" * 32)
-    assert by["ia"].device_request.device_arn == "arn:aws:devicefarm:us-west-2::device:D1"
-    assert by["web"].device_request is None and by["web"].assertion_votes == 3
+    # 读回的与交出的逐层同型相等：jobs 仍是元组，各 job 的设备请求、应用条目与断言票数都在
+    assert typed(back) == _advancer_input()
 
 
 def test_watch_report_and_channel_reprs_leave_out_the_warmup_url(pipe):
-    report = handoff.WatchReport(public_url="https://abc.ngrok-free.app", warmup_url=_WARMUP)
-    assert _SECRET not in repr(report) and "abc.ngrok-free.app" in repr(report)
-    ch = handoff.WatchChannel("https://abc.ngrok-free.app", _WARMUP, stdin_fd=pipe["w"], report_fd=pipe["r"])
-    assert _SECRET not in repr(ch) and "abc.ngrok-free.app" in repr(ch)
-    assert ch.warmup_url == _WARMUP
+    report = handoff.WatchReport(public_url="https://abc.ngrok-free.app", warmup_url=_WARMUP, exit_code=0, message=None)
+    ch = handoff.WatchChannel(public_url="https://abc.ngrok-free.app", warmup_url=_WARMUP, stdin_fd=pipe["w"], report_fd=pipe["r"])
+    assert (repr(report), repr(ch), ch.warmup_url) == (
+        "WatchReport(public_url='https://abc.ngrok-free.app', exit_code=0, message=None)",
+        f"WatchChannel(public_url='https://abc.ngrok-free.app', stdin_fd={pipe['w']}, report_fd={pipe['r']})",
+        _WARMUP)
 
 
 def _without_app_location(line: bytes) -> bytes:
@@ -185,10 +182,9 @@ def test_decoders_reject_malformed_lines_saying_which_kind(make_line, decode, me
     """读不出的一行（不是 UTF-8 编码的文本、按标准 JSON 读不成、不是对象、键不符、jobs 不是数组、job 过不了 definition 的结构校验）
     一律抛 `HandoffUnreadable`：`said` 是读入口拼进给使用者那一句的半句（是哪一种），`str()` 另带消息名，形态不对时还带键名与取值、只供
     诊断；嵌套超出解析器能读的层数归不是合法的 JSON（ADR 0037 决策 7「标准 JSON」条）。原错误留在异常链上。"""
-    with pytest.raises(Exception) as e:
-        decode(make_line())
-    assert (type(e.value), str(e.value), e.value.said, type(e.value.__cause__) if cause else e.value.__cause__) == (
-        handoff.HandoffUnreadable, message, said, cause)
+    got = outcome(decode, make_line())
+    assert (got, got.error.said, type(got.error.__cause__) if cause else got.error.__cause__) == (
+        Raised(handoff.HandoffUnreadable, message), said, cause)
 
 
 # 四种交接消息：消息名 →（合约定的一行，换掉一个数值字段时找的那一段，换掉一个字符串字段时找的那一段）。WatchInput 没有数值字段，换的是
@@ -219,7 +215,7 @@ _NON_STANDARD_VALUES = {
 
 @pytest.mark.parametrize("message", list(_HANDOFF_LINES))
 @pytest.mark.parametrize("case", list(_NON_STANDARD_VALUES))
-def test_decoders_read_lines_as_standard_json(message, case, capsys):
+def test_decoders_read_lines_as_standard_json(message, case):
     """四种交接消息都按 UTF-8 严格解码、按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：一个已知字段的取值换成不是 UTF-8
     的字节、文法不对的写法、NaN 一类字面量、读成无穷的数字、不成对的代理项或超出可读范围的整数时，解码函数抛 `HandoffUnreadable`，异常
     的说明恰是点名这种消息与这一种的一句，`said` 恰是读入口拼进给使用者那一句的半句，都不带解码器或解析器的原话（原错误留在异常链上）；文法合法而读不成的后三种照实说是哪一种，不说成不是
@@ -230,11 +226,9 @@ def test_decoders_read_lines_as_standard_json(message, case, capsys):
     line = encode()
     assert line.count(field.encode()) == 1
     tampered = line.replace(field.encode(), field.split(":", 1)[0].encode() + b":" + written)
-    with pytest.raises(Exception) as e:
-        decode(tampered)
-    assert (type(e.value), str(e.value), e.value.said, type(e.value.__cause__)) == (
-        handoff.HandoffUnreadable, f"交接消息 {message} {said}", said, cause)
-    assert capsys.readouterr() == ("", "")
+    got = call_exit(decode, tampered)
+    assert (got, got.value.error.said, type(got.value.error.__cause__)) == (
+        CallExit(Raised(handoff.HandoffUnreadable, f"交接消息 {message} {said}"), "", ""), said, cause)
 
 
 # ── read_line ───────────────────────────────────────────────────────────────
@@ -270,10 +264,9 @@ def test_read_line_returns_empty_bytes_on_immediate_eof(pipe):
 def test_read_line_rejects_bytes_after_the_newline(pipe):
     """一行之后还有字节：与读不出的一行同一种异常、说形态不对，读入口同样以一句说明结束。"""
     os.write(pipe["w"], b"first\nsecond")   # 一次写入，读端一次读到两段
-    with pytest.raises(Exception) as e:
-        handoff.read_line(pipe["r"])
-    assert (type(e.value), str(e.value), e.value.said) == (
-        handoff.HandoffUnreadable, "交接消息之后还有 6 个字节：一方读到一行之前另一方不应再写", "不完整或形态不对")
+    got = outcome(handoff.read_line, pipe["r"])
+    assert (got, got.error.said) == (
+        Raised(handoff.HandoffUnreadable, "交接消息之后还有 6 个字节：一方读到一行之前另一方不应再写"), "不完整或形态不对")
 
 
 def test_read_line_leaves_a_later_line_for_the_next_read(pipe):
@@ -313,9 +306,8 @@ def test_peer_closed_reports_eof_once_the_process_holding_the_write_end_is_kille
 
 def test_peer_closed_rejects_unexpected_data_and_still_restores_blocking_mode(pipe):
     os.write(pipe["w"], b"x")
-    with pytest.raises(ValueError):
-        handoff.peer_closed(pipe["r"])
-    assert os.get_blocking(pipe["r"]) is True
+    assert (outcome(handoff.peer_closed, pipe["r"]), os.get_blocking(pipe["r"])) == (
+        Raised(ValueError, "检查对端是否还在时读到了数据：此时对端不应再写"), True)
 
 
 # ── wait_readable ───────────────────────────────────────────────────────────
@@ -409,8 +401,8 @@ def test_close_quietly_closes_and_ignores_an_already_closed_descriptor():
     r, w = os.pipe()
     os.close(r)
     handoff.close_quietly(w)
-    with pytest.raises(OSError):
-        os.fstat(w)
+    # 错误原文按本平台的 strerror 拼出
+    assert outcome(os.fstat, w) == Raised(OSError, f"[Errno {errno.EBADF}] {os.strerror(errno.EBADF)}")
     handoff.close_quietly(w)   # 已经关闭：不抛
 
 
@@ -432,8 +424,10 @@ def test_open_log_appends_and_creates_with_mode_0644(tmp_path):
 
 
 def test_open_log_raises_os_error_when_the_directory_is_missing(tmp_path):
-    with pytest.raises(OSError):
-        handoff.open_log(tmp_path / "no-such-run" / "reconcile.log")
+    log = tmp_path / "no-such-run" / "reconcile.log"
+    # 错误原文按本平台的 strerror 拼出
+    assert outcome(handoff.open_log, log) == Raised(
+        FileNotFoundError, f"[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: {str(log)!r}")
 
 
 def test_watch_log_path_is_in_the_system_temp_dir():
@@ -562,8 +556,7 @@ def test_hand_over_delivers_one_line_and_returns_false_once_the_daemon_side_is_c
 def test_hand_over_rejects_ids_that_would_break_the_line(channel_pipes, run_id):
     ch = _channel(channel_pipes)
     try:
-        with pytest.raises(ValueError):
-            ch.hand_over(run_id)
+        assert outcome(ch.hand_over, run_id) == Raised(ValueError, f"run 的标识须为不含换行的非空文本，现为 {run_id!r}")
     finally:
         ch.release()
 
@@ -583,10 +576,8 @@ def test_release_closes_both_ends_once_and_is_idempotent(channel_pipes):
     finally:
         os.close(r)
         os.close(w)
-    with pytest.raises(ValueError):
-        ch.daemon_gone()
-    with pytest.raises(ValueError):
-        ch.hand_over("20261120T080000Z-a3f9c1")
+    assert [outcome(ch.daemon_gone), outcome(ch.hand_over, "20261120T080000Z-a3f9c1")] == [
+        Raised(ValueError, "守护进程的句柄已经释放"), Raised(ValueError, "守护进程的句柄已经释放")]
 
 
 def _assert_both_ends_released(fds: dict) -> None:

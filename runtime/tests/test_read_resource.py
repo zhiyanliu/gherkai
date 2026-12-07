@@ -7,11 +7,18 @@ botocore 怎样在请求里编码对象键属于 SDK 的行为，替身 client �
 请求序列化与它的路由解析。"""
 from __future__ import annotations
 
+import errno
 import io
+import os
+import sys
+from pathlib import Path
 
 import pytest
 
 from gherkai_runtime import compose
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
 
 # 按 URI 拆分会读错的几种名字：`#` 与 `?` 之后被截掉，`%41` 被还原成 `A`；空格与汉字不受影响，一并核
 _ODD = ["build#4", "build?4", "a%41", "with space 汉字"]
@@ -72,9 +79,7 @@ def test_an_s3_ref_without_a_client_uses_the_client_hook(monkeypatch):
 @pytest.mark.parametrize("uri", ["s3://", "s3://bkt", "s3://bkt/", "s3:///reports/ev.json"])
 def test_an_s3_ref_without_a_bucket_or_a_key_is_refused(uri):
     s3 = _RecordingS3()
-    with pytest.raises(ValueError, match="s3 引用缺桶名或对象键"):
-        compose.read_resource(uri, s3=s3)
-    assert s3.calls == []
+    assert (outcome(compose.read_resource, uri, s3=s3), s3.calls) == (Raised(ValueError, f"s3 引用缺桶名或对象键：{uri}"), [])
 
 
 @pytest.mark.parametrize("uri", ["file://[", "https://[", "https://example.com/ev.json", "file://host/ev.json",
@@ -82,15 +87,15 @@ def test_an_s3_ref_without_a_bucket_or_a_key_is_refused(uri):
 def test_a_ref_that_is_neither_a_local_absolute_path_nor_s3_is_refused(uri):
     """别的 scheme、取不回绝对路径的 file 引用（不对当前目录解析）与相对的裸路径都抛同一种 ValueError，说明是这里给出的那一句，不是
     按 URI 解析时 `[` 引起的「Invalid IPv6 URL」。"""
-    with pytest.raises(ValueError) as e:
-        compose.read_resource(uri, s3=_RecordingS3())
-    assert str(e.value) == f"既不是本机文件的绝对路径，也不是 s3 引用：{uri}"
+    assert outcome(compose.read_resource, uri, s3=_RecordingS3()) == Raised(ValueError, f"既不是本机文件的绝对路径，也不是 s3 引用：{uri}")
 
 
 def test_a_missing_local_file_raises_the_os_error(tmp_path):
     """路径里有 `[` 的 file 引用照常当作路径：文件不在时抛 FileNotFoundError（交给调用方按读不到处理），不再因解析而抛 ValueError。"""
-    with pytest.raises(FileNotFoundError):
-        compose.read_resource(f"file://{tmp_path}/[missing].json")
+    path = f"{tmp_path}/[missing].json"
+    # 错误原文按本平台的 strerror 拼出
+    assert outcome(compose.read_resource, f"file://{path}") == Raised(
+        FileNotFoundError, f"[Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: {path!r}")
 
 
 def test_s3_keys_with_hash_question_and_percent_survive_a_real_botocore_round_trip(monkeypatch):

@@ -22,6 +22,9 @@
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from gherkai_core.model import Job, JobResult, JobState, RunMeta, RunState, Scenario, Status, Step
@@ -29,9 +32,37 @@ from gherkai_core.run_status import RUN_ENDINGS, CommitOutcome, state_without_re
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
+
 _T0 = "2026-11-19T00:00:00Z"
 _CLAIMED = "2026-11-19T00:01:00Z"
 _ENDED = "2026-11-19T02:00:00Z"
+
+# 说明表各行写下的三句：run 级说明、pending 的 job 记 skipped 时的说明、running 的 job 记 aborted 时的说明（不结束执行中 job 的
+# 来路没有第三句）
+_SAID = {
+    "deadline": ("已超过允许运行的时间", "这个 run 已超过允许运行的时间，job 没有启动", None),
+    "fail-fast": ("有 job 出错，余下的 job 不再启动（fail-fast）", "fail-fast：其他 job 出错，本 job 没有启动", None),
+    "interrupt": ("收到中断信号，余下的 job 不再启动", "收到中断信号，本 job 没有启动", None),
+    "settle-advancer-exited": ("执行这个 run 的 gherkai 进程已退出（已记为已结束）",
+                               "执行这个 run 的 gherkai 进程已退出，job 没有启动（已记为已结束）",
+                               "执行这个 run 的 gherkai 进程已退出，job 没有结果（已记为已结束）"),
+    "settle-past-deadline": ("已超过允许运行的时间（已记为已结束）", "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）",
+                             "这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"),
+}
+
+
+def _unclaimed(scope_id: str, status: Status = Status.PENDING, *, message: str | None = None) -> JobState:
+    """期望里没有认领过的 job 的条目：给出的状态与说明，没有会话、认领时刻与标识。"""
+    return JobState(scope_id=scope_id, status=status, session_id=None, claimed_at=None, result_id=None, message=message)
+
+
+def _claimed(scope_id: str, status: Status = Status.RUNNING, *, session: str | None = None, result_id: str | None = None,
+             message: str | None = None) -> JobState:
+    """期望里认领过的 job 的条目（认领时刻是 `_CLAIMED`）：给出的状态、会话、标识与说明，各项都写明。"""
+    return JobState(scope_id=scope_id, status=status, session_id=session, claimed_at=_CLAIMED, result_id=result_id, message=message)
 
 
 def _meta(run_id: str, scope_ids: tuple[str, ...]) -> RunMeta:
@@ -61,7 +92,7 @@ def _claim(store, scope_id, *, session=None, run_id="run-1") -> None:
 
 def _done(scope_id, status, *, session=None, result_id=None) -> JobState:
     """由执行结果结束的 job 的终态（调用方带上会话与认领时刻；给出 result_id 时点名那一份明细）。"""
-    return JobState(scope_id, status, session_id=session, claimed_at=_CLAIMED, result_id=result_id)
+    return JobState(scope_id=scope_id, status=status, session_id=session, claimed_at=_CLAIMED, result_id=result_id, message=None)
 
 
 @pytest.fixture(params=["local", "ddb"])
@@ -75,6 +106,11 @@ def run_store(request, tmp_path, lock_holder):
 
 # ---------- 结束写 end_run ----------
 
+# 刚建好、a 与 b 都没有启动的 run（`_create(store, ("a", "b"))`）
+_ALL_PENDING = RunState(run_id="run-1", status=Status.PENDING, jobs={"a": _unclaimed("a"), "b": _unclaimed("b")}, started_at=_T0,
+                        ended_at=None, high_water_mark=None, message=None, claim_count=0)
+
+
 def test_end_run_marks_pending_skipped_running_aborted_and_leaves_terminal_jobs(run_store):
     """处置（锁拿到了）的结束写：pending 记 skipped、running 记 aborted，各带这一行的说明，会话与认领时刻保留；已是终态的 job 原样；
     run 状态按取法（passed、skipped、aborted 并存）为 aborted，run 级说明与结束时刻同一次写下；认领计数、HWM 与开始时刻不变。"""
@@ -83,48 +119,48 @@ def test_end_run_marks_pending_skipped_running_aborted_and_leaves_terminal_jobs(
     _claim(run_store, "c", session="sess-c")
     assert run_store.commit_job_states("run-1", [_done("c", Status.PASSED, session="sess-c")],
                                        ended_at="never") is CommitOutcome.OPEN
-    before = run_store.load_run_state("run-1")
-    ending = RUN_ENDINGS["settle-advancer-exited"]
+    passed_c = _claimed("c", Status.PASSED, session="sess-c")
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _unclaimed("a"), "b": _claimed("b", session="sess-b"), "c": passed_c},
+        started_at=_T0, ended_at=None, high_water_mark=3, message=None, claim_count=2)
 
-    assert run_store.end_run("run-1", ending, ended_at=_ENDED) is True
+    assert run_store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at=_ENDED) is True
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.SKIPPED, message=ending.skipped_message)
-    assert got.jobs["b"] == JobState("b", Status.ABORTED, session_id="sess-b", claimed_at=_CLAIMED,
-                                     message=ending.aborted_message)
-    assert got.jobs["c"] == before.jobs["c"]
-    assert (got.status, got.message, got.ended_at) == (Status.ABORTED, ending.run_message, _ENDED)
-    assert (got.claim_count, got.high_water_mark, got.started_at) == (2, 3, _T0)
+    run_message, skipped, aborted = _SAID["settle-advancer-exited"]
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.ABORTED,
+        jobs={"a": _unclaimed("a", Status.SKIPPED, message=skipped), "b": _claimed("b", Status.ABORTED, session="sess-b", message=aborted),
+              "c": passed_c},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=3, message=run_message, claim_count=2)
 
 
-@pytest.mark.parametrize("route, setup, expected_jobs, expected_run", [
+@pytest.mark.parametrize("route, setup, expected_jobs, expected_run, claim_count", [
     # 执行方自己到期：全部没有启动
-    ("deadline", {}, {"a": Status.SKIPPED, "b": Status.SKIPPED}, Status.ABORTED),
+    ("deadline", {}, {"a": _unclaimed("a", Status.SKIPPED, message=_SAID["deadline"][1]),
+                      "b": _unclaimed("b", Status.SKIPPED, message=_SAID["deadline"][1])}, Status.ABORTED, 0),
     # fail-fast：一个 job 出错，余下没有启动，run 是 error 而不是 aborted
-    ("fail-fast", {"a": Status.ERROR}, {"a": Status.ERROR, "b": Status.SKIPPED}, Status.ERROR),
+    ("fail-fast", {"a": Status.ERROR}, {"a": _claimed("a", Status.ERROR),
+                                        "b": _unclaimed("b", Status.SKIPPED, message=_SAID["fail-fast"][1])}, Status.ERROR, 1),
     # 使用方中断：已执行的 job 通过，余下没有启动，run 没有执行完
-    ("interrupt", {"a": Status.PASSED}, {"a": Status.PASSED, "b": Status.SKIPPED}, Status.ABORTED),
+    ("interrupt", {"a": Status.PASSED}, {"a": _claimed("a", Status.PASSED),
+                                         "b": _unclaimed("b", Status.SKIPPED, message=_SAID["interrupt"][1])}, Status.ABORTED, 1),
     # 处置（已过期限加 300 秒）：一个 job 断言没过，一个已认领而没有结果
-    ("settle-past-deadline", {"a": Status.FAILED, "b": Status.RUNNING}, {"a": Status.FAILED, "b": Status.ABORTED},
-     Status.FAILED),
+    ("settle-past-deadline", {"a": Status.FAILED, "b": Status.RUNNING},
+     {"a": _claimed("a", Status.FAILED), "b": _claimed("b", Status.ABORTED, message=_SAID["settle-past-deadline"][2])}, Status.FAILED, 2),
 ])
-def test_end_run_takes_the_run_status_from_the_job_statuses(run_store, route, setup, expected_jobs, expected_run):
+def test_end_run_takes_the_run_status_from_the_job_statuses(run_store, route, setup, expected_jobs, expected_run, claim_count):
     """各条来路的结束写之后，未结束的 job 按运行态里的状态记成终态，run 状态由各 job 的终态按取法算出，run 级说明取这一行。"""
     _create(run_store, ("a", "b"))
     for sid, status in setup.items():
         _claim(run_store, sid)
         if status != Status.RUNNING:
             assert run_store.commit_job_states("run-1", [_done(sid, status)], ended_at="never") is CommitOutcome.OPEN
-    ending = RUN_ENDINGS[route]
 
-    assert run_store.end_run("run-1", ending, ended_at=_ENDED) is True
+    assert run_store.end_run("run-1", RUN_ENDINGS[route], ended_at=_ENDED) is True
 
-    got = run_store.load_run_state("run-1")
-    assert {sid: js.status for sid, js in got.jobs.items()} == expected_jobs
-    assert (got.status, got.message, got.ended_at) == (expected_run, ending.run_message, _ENDED)
-    for sid, status in expected_jobs.items():
-        expected_message = {Status.SKIPPED: ending.skipped_message, Status.ABORTED: ending.aborted_message}.get(status)
-        assert got.jobs[sid].message == expected_message
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=expected_run, jobs=expected_jobs, started_at=_T0, ended_at=_ENDED, high_water_mark=None,
+        message=_SAID[route][0], claim_count=claim_count)
 
 
 @pytest.mark.parametrize("route", ["deadline", "fail-fast", "interrupt"])
@@ -132,10 +168,12 @@ def test_end_run_of_a_route_that_does_not_end_running_jobs_leaves_a_run_with_a_r
     """不结束执行中 job 的来路（ends_running_jobs 为 False）：运行态里有 running 的 job 时结束写不成立，返回 False，运行态整份不变。"""
     _create(run_store)
     _claim(run_store, "a")
-    before = run_store.load_run_state("run-1")
+    state = RunState(run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a"), "b": _unclaimed("b"), "c": _unclaimed("c")},
+                     started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.end_run("run-1", RUN_ENDINGS[route], ended_at=_ENDED) is False
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
 
 def test_end_run_on_an_ended_run_changes_nothing(run_store):
@@ -143,10 +181,12 @@ def test_end_run_on_an_ended_run_changes_nothing(run_store):
     _create(run_store, ("a",))
     _claim(run_store, "a")
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED)], ended_at=_ENDED) is CommitOutcome.ENDED_RUN
-    before = run_store.load_run_state("run-1")
+    state = RunState(run_id="run-1", status=Status.PASSED, jobs={"a": _claimed("a", Status.PASSED)}, started_at=_T0, ended_at=_ENDED,
+                     high_water_mark=None, message=None, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at="later") is False
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
 
 def test_end_run_without_a_record_returns_false(run_store):
@@ -160,28 +200,36 @@ def test_only_the_first_of_two_end_runs_lands(run_store):
     _create(run_store)
     _claim(run_store, "a")
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at=_ENDED) is True
-    first = run_store.load_run_state("run-1")
+    run_message, skipped, aborted = _SAID["settle-advancer-exited"]
+    first = RunState(run_id="run-1", status=Status.ABORTED,
+                     jobs={"a": _claimed("a", Status.ABORTED, message=aborted), "b": _unclaimed("b", Status.SKIPPED, message=skipped),
+                           "c": _unclaimed("c", Status.SKIPPED, message=skipped)},
+                     started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == first
 
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at="later") is False
-    assert run_store.load_run_state("run-1") == first
+    assert typed(run_store.load_run_state("run-1")) == first
 
 
 def test_end_run_by_deadline_does_not_overtake_a_claim_landing_after_the_read(run_store):
     """执行方读到运行态（没有执行中的 job、余下的都没有启动）之后另一方的认领落下：到期的结束写不成立、run 不结束，新认领的 job
     仍是 running；那个 job 记下终态之后再做结束写才写成，余下没有启动的记 skipped。"""
     _create(run_store, ("a", "b"))
-    seen = run_store.load_run_state("run-1")
-    assert all(js.status == Status.PENDING for js in seen.jobs.values()), "前提：读到的运行态里没有执行中的 job"
+    # 前提：读到的运行态里没有执行中的 job
+    assert typed(run_store.load_run_state("run-1")) == _ALL_PENDING
     _claim(run_store, "b")  # 另一方的认领落在读之后
 
     assert run_store.end_run("run-1", RUN_ENDINGS["deadline"], ended_at=_ENDED) is False
-    got = run_store.load_run_state("run-1")
-    assert got.status == Status.RUNNING and got.jobs["b"].status == Status.RUNNING
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _unclaimed("a"), "b": _claimed("b")}, started_at=_T0, ended_at=None,
+        high_water_mark=None, message=None, claim_count=1)
 
     assert run_store.commit_job_states("run-1", [_done("b", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
     assert run_store.end_run("run-1", RUN_ENDINGS["deadline"], ended_at=_ENDED) is True
-    got = run_store.load_run_state("run-1")
-    assert (got.jobs["a"].status, got.jobs["b"].status, got.status) == (Status.SKIPPED, Status.PASSED, Status.ABORTED)
+    run_message, skipped, _ = _SAID["deadline"]
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.ABORTED, jobs={"a": _unclaimed("a", Status.SKIPPED, message=skipped), "b": _claimed("b", Status.PASSED)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=1)
 
 
 def test_end_run_by_deadline_lands_when_a_claim_after_the_read_already_has_its_result(run_store):
@@ -189,21 +237,24 @@ def test_end_run_by_deadline_lands_when_a_claim_after_the_read_already_has_its_r
     结束写：结束写按写下时的运行态判断，这时没有 running 的 job，写成；a 记 skipped，b 保留它的 error、不带说明，run 随之为 error。
     「读之后出现了新的认领」本身不使结束写不成立，不成立的只是写下时仍有执行中 job 的情形。"""
     _create(run_store, ("a", "b"))
-    seen = run_store.load_run_state("run-1")
-    assert all(js.status == Status.PENDING for js in seen.jobs.values()), "前提：读到的运行态里没有执行中的 job"
+    # 前提：读到的运行态里没有执行中的 job
+    assert typed(run_store.load_run_state("run-1")) == _ALL_PENDING
     _claim(run_store, "b")  # 另一方的认领与补偿写都落在读之后
     assert run_store.commit_job_states("run-1", [_done("b", Status.ERROR)], ended_at="never") is CommitOutcome.OPEN
-    ending = RUN_ENDINGS["deadline"]
 
-    assert run_store.end_run("run-1", ending, ended_at=_ENDED) is True
+    assert run_store.end_run("run-1", RUN_ENDINGS["deadline"], ended_at=_ENDED) is True
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.SKIPPED, message=ending.skipped_message)
-    assert got.jobs["b"] == _done("b", Status.ERROR)
-    assert (got.status, got.message, got.ended_at) == (Status.ERROR, ending.run_message, _ENDED)
+    run_message, skipped, _ = _SAID["deadline"]
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.ERROR, jobs={"a": _unclaimed("a", Status.SKIPPED, message=skipped), "b": _claimed("b", Status.ERROR)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=1)
 
 
 # ---------- 带结果的 job 终态写 commit_job_states ----------
+
+# a 与 b 都已认领、都在执行中的 run
+_BOTH_RUNNING = RunState(run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a"), "b": _claimed("b")}, started_at=_T0,
+                         ended_at=None, high_water_mark=None, message=None, claim_count=2)
 
 def test_commit_returns_open_while_other_jobs_are_unfinished(run_store):
     """还有 job 未结束时终态写写成、返回 OPEN：job 记为给出的终态，run 状态按取法为 running，不写结束时刻。"""
@@ -214,11 +265,9 @@ def test_commit_returns_open_while_other_jobs_are_unfinished(run_store):
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED, session="sess-a")],
                                        ended_at=_ENDED) is CommitOutcome.OPEN
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == _done("a", Status.PASSED, session="sess-a")
-    assert got.jobs["b"].status == Status.RUNNING
-    assert (got.status, got.ended_at, got.message) == (Status.RUNNING, None, None)
-    assert (got.claim_count, got.high_water_mark, got.started_at) == (2, 2, _T0)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a", Status.PASSED, session="sess-a"), "b": _claimed("b")},
+        started_at=_T0, ended_at=None, high_water_mark=2, message=None, claim_count=2)
 
 
 def test_commit_of_the_last_unfinished_job_ends_the_run_with_its_ended_at(run_store):
@@ -230,8 +279,9 @@ def test_commit_of_the_last_unfinished_job_ends_the_run_with_its_ended_at(run_st
 
     assert run_store.commit_job_states("run-1", [_done("b", Status.FAILED)], ended_at=_ENDED) is CommitOutcome.ENDED_RUN
 
-    got = run_store.load_run_state("run-1")
-    assert (got.status, got.ended_at, got.message) == (Status.FAILED, _ENDED, None)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.FAILED, jobs={"a": _claimed("a", Status.PASSED), "b": _claimed("b", Status.FAILED)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=None, claim_count=2)
 
 
 def test_one_commit_records_several_jobs(run_store):
@@ -241,18 +291,19 @@ def test_one_commit_records_several_jobs(run_store):
         _claim(run_store, sid)
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED), _done("b", Status.FAILED)],
                                        ended_at="not-this") is CommitOutcome.OPEN
-    mid = run_store.load_run_state("run-1")
-    assert {sid: js.status for sid, js in mid.jobs.items()} == {
-        "a": Status.PASSED, "b": Status.FAILED, "c": Status.RUNNING}
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING,
+        jobs={"a": _claimed("a", Status.PASSED), "b": _claimed("b", Status.FAILED), "c": _claimed("c")},
+        started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=3)
 
     _create(run_store, ("x", "y"), run_id="run-2")
     _claim(run_store, "x", run_id="run-2")
     _claim(run_store, "y", run_id="run-2")
     assert run_store.commit_job_states("run-2", [_done("x", Status.ERROR), _done("y", Status.PASSED)],
                                        ended_at=_ENDED) is CommitOutcome.ENDED_RUN
-    got = run_store.load_run_state("run-2")
-    assert (got.jobs["x"].status, got.jobs["y"].status, got.status, got.ended_at) == (
-        Status.ERROR, Status.PASSED, Status.ERROR, _ENDED)
+    assert typed(run_store.load_run_state("run-2")) == RunState(
+        run_id="run-2", status=Status.ERROR, jobs={"x": _claimed("x", Status.ERROR), "y": _claimed("y", Status.PASSED)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=None, claim_count=2)
 
 
 def test_commit_does_not_rewrite_a_job_that_is_already_terminal(run_store):
@@ -263,17 +314,20 @@ def test_commit_does_not_rewrite_a_job_that_is_already_terminal(run_store):
     _claim(run_store, "b")
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED, session="sess-a")],
                                        ended_at="never") is CommitOutcome.OPEN
-    before = run_store.load_run_state("run-1")
+    passed_a = _claimed("a", Status.PASSED, session="sess-a")
+    state = RunState(run_id="run-1", status=Status.RUNNING, jobs={"a": passed_a, "b": _claimed("b")}, started_at=_T0, ended_at=None,
+                     high_water_mark=None, message=None, claim_count=2)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.commit_job_states("run-1", [_done("a", Status.ERROR, session="other")],
                                        ended_at="never") is CommitOutcome.OPEN
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.commit_job_states("run-1", [_done("a", Status.ERROR), _done("b", Status.PASSED)],
                                        ended_at=_ENDED) is CommitOutcome.ENDED_RUN
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == before.jobs["a"]
-    assert (got.jobs["b"].status, got.status) == (Status.PASSED, Status.PASSED)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.PASSED, jobs={"a": passed_a, "b": _claimed("b", Status.PASSED)}, started_at=_T0, ended_at=_ENDED,
+        high_water_mark=None, message=None, claim_count=2)
 
 
 def test_commit_on_an_ended_run_does_not_land(run_store):
@@ -281,11 +335,14 @@ def test_commit_on_an_ended_run_does_not_land(run_store):
     _create(run_store, ("a",))
     _claim(run_store, "a")
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at=_ENDED) is True
-    before = run_store.load_run_state("run-1")
+    run_message, _, aborted = _SAID["settle-past-deadline"]
+    state = RunState(run_id="run-1", status=Status.ABORTED, jobs={"a": _claimed("a", Status.ABORTED, message=aborted)}, started_at=_T0,
+                     ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED)],
                                        ended_at="later") is CommitOutcome.ALREADY_ENDED
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
 
 def test_commit_after_an_end_run_inserted_between_read_and_write_does_not_land(run_store):
@@ -293,14 +350,18 @@ def test_commit_after_an_end_run_inserted_between_read_and_write_does_not_land(r
     _create(run_store, ("a", "b"))
     _claim(run_store, "a")
     _claim(run_store, "b")
-    seen = run_store.load_run_state("run-1")
-    assert seen.status == Status.RUNNING, "前提：调用方读到的 run 未结束"
+    # 前提：调用方读到的 run 未结束
+    assert typed(run_store.load_run_state("run-1")) == _BOTH_RUNNING
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at=_ENDED) is True  # 插在读与写之间
-    ended = run_store.load_run_state("run-1")
+    run_message, _, aborted = _SAID["settle-advancer-exited"]
+    ended = RunState(run_id="run-1", status=Status.ABORTED,
+                     jobs={"a": _claimed("a", Status.ABORTED, message=aborted), "b": _claimed("b", Status.ABORTED, message=aborted)},
+                     started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=2)
+    assert typed(run_store.load_run_state("run-1")) == ended
 
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED)],
                                        ended_at="later") is CommitOutcome.ALREADY_ENDED
-    assert run_store.load_run_state("run-1") == ended
+    assert typed(run_store.load_run_state("run-1")) == ended
 
 
 def test_only_one_of_two_writers_gets_ended_run(run_store):
@@ -309,15 +370,16 @@ def test_only_one_of_two_writers_gets_ended_run(run_store):
     _create(run_store, ("a", "b"))
     _claim(run_store, "a")
     _claim(run_store, "b")
-    seen = run_store.load_run_state("run-1")
-    assert seen.jobs["a"].status == seen.jobs["b"].status == Status.RUNNING, "前提：两方读到的都是两个 job 执行中"
+    # 前提：两方读到的都是两个 job 执行中
+    assert typed(run_store.load_run_state("run-1")) == _BOTH_RUNNING
 
     assert run_store.commit_job_states("run-1", [_done("b", Status.PASSED)], ended_at="t-b") is CommitOutcome.OPEN
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED)], ended_at="t-a") is CommitOutcome.ENDED_RUN
     assert run_store.commit_job_states("run-1", [_done("b", Status.PASSED)],
                                        ended_at="t-b2") is CommitOutcome.ALREADY_ENDED
-    got = run_store.load_run_state("run-1")
-    assert (got.status, got.ended_at) == (Status.PASSED, "t-a")
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.PASSED, jobs={"a": _claimed("a", Status.PASSED), "b": _claimed("b", Status.PASSED)},
+        started_at=_T0, ended_at="t-a", high_water_mark=None, message=None, claim_count=2)
 
 
 def test_end_run_after_the_last_commit_ended_the_run_does_not_land(run_store):
@@ -326,32 +388,39 @@ def test_end_run_after_the_last_commit_ended_the_run_does_not_land(run_store):
     _claim(run_store, "a")
     assert run_store.commit_job_states("run-1", [_done("a", Status.ERROR)], ended_at=_ENDED) is CommitOutcome.ENDED_RUN
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at="later") is False
-    got = run_store.load_run_state("run-1")
-    assert (got.status, got.ended_at, got.message, got.jobs["a"].message) == (Status.ERROR, _ENDED, None, None)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.ERROR, jobs={"a": _claimed("a", Status.ERROR)}, started_at=_T0, ended_at=_ENDED,
+        high_water_mark=None, message=None, claim_count=1)
 
 
-@pytest.mark.parametrize("job_states, match", [
-    ([], "至少"),
-    ([_done("a", Status.PASSED), _done("a", Status.FAILED)], "不止一次"),
-    ([_done("a", Status.RUNNING)], "只记终态"),
-    ([_done("a", Status.PENDING)], "只记终态"),
-    ([_done("ghost", Status.PASSED)], "不在"),
+@pytest.mark.parametrize("job_states, message", [
+    ([], "终态写至少要给出一个 job"),
+    ([_done("a", Status.PASSED), _done("a", Status.FAILED)], "终态写里 job a 出现了不止一次"),
+    ([_done("a", Status.RUNNING)], "终态写只记终态，job a 的状态是 running"),
+    ([_done("a", Status.PENDING)], "终态写只记终态，job a 的状态是 pending"),
+    ([_done("ghost", Status.PASSED)], "job ghost 不在 run run-1 的运行态里"),
 ])
-def test_commit_rejects_bad_arguments_without_writing(run_store, job_states, match):
+def test_commit_rejects_bad_arguments_without_writing(run_store, job_states, message):
     """参数不合要求（空、scope_id 重复、不是终态、不在这个 run 里）抛 ValueError，运行态整份不变。"""
     _create(run_store, ("a", "b"))
     _claim(run_store, "a")
-    before = run_store.load_run_state("run-1")
+    state = RunState(run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a"), "b": _unclaimed("b")}, started_at=_T0,
+                     ended_at=None, high_water_mark=None, message=None, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == state
 
-    with pytest.raises(ValueError, match=match):
-        run_store.commit_job_states("run-1", job_states, ended_at=_ENDED)
-    assert run_store.load_run_state("run-1") == before
+    assert outcome(run_store.commit_job_states, "run-1", job_states, ended_at=_ENDED) == Raised(ValueError, message)
+    assert typed(run_store.load_run_state("run-1")) == state
+
+
+# 记录不存在时终态写的说明：两个 adapter 各按自己存放运行态的那一项称呼它（本机的 run_state 文件、云端的 STATE item）
+_NO_RECORD = {"LocalRunStore": "commit_job_states：run_state 不存在（须先 create_run）：ghost",
+              "DynamoDBRunStore": "commit_job_states：STATE 不存在（须先 create_run）：ghost"}
 
 
 def test_commit_without_a_record_raises_file_not_found(run_store):
     """run 的记录不存在时终态写抛 FileNotFoundError（须先 create_run），不建出记录。"""
-    with pytest.raises(FileNotFoundError):
-        run_store.commit_job_states("ghost", [_done("a", Status.PASSED)], ended_at=_ENDED)
+    assert outcome(run_store.commit_job_states, "ghost", [_done("a", Status.PASSED)], ended_at=_ENDED) == Raised(
+        FileNotFoundError, _NO_RECORD[type(run_store).__name__])
     assert run_store.load_run_state("ghost") is None
 
 
@@ -372,22 +441,26 @@ def _session_by_projection(store):
 
 @pytest.mark.parametrize(("own_session", "kept_session"), [(None, "sess-new"), ("sess-result", "sess-result")],
                          ids=["no-session-given", "own-session-given"])
-@pytest.mark.parametrize("other_write", [_session_by_job_write, _session_by_projection],
+@pytest.mark.parametrize("other_write, hwm", [(_session_by_job_write, 0), (_session_by_projection, 1)],
                          ids=["update_job_state", "project_state"])
-def test_commit_merges_the_session_and_claim_time_written_after_the_caller_prepared_it(run_store, other_write,
+def test_commit_merges_the_session_and_claim_time_written_after_the_caller_prepared_it(run_store, other_write, hwm,
                                                                                        own_session, kept_session):
     """调用方读到 a 仍 pending、按读到的条目准备好终态参数（没有认领时刻；会话为空，或是产出这个结果的那次执行的会话）之后，另一方
     认领 a（写下认领时刻）并写下会话；终态写之后 a 是给出的终态，认领时刻是另一方写下的。会话在参数没有会话时是另一方写下的、不被
     空值覆盖，参数带了会话时取参数的。"""
     _create(run_store, ("a", "b"), hwm=0)
-    seen = run_store.load_run_state("run-1").jobs["a"]
-    assert (seen.session_id, seen.claimed_at) == (None, None), "前提：参数按读到的 pending 条目准备"
-    prepared = JobState("a", Status.PASSED, session_id=own_session, claimed_at=seen.claimed_at)
+    seen = run_store.load_run_state("run-1")
+    # 前提：参数按读到的 pending 条目准备
+    assert typed(seen) == RunState(run_id="run-1", status=Status.PENDING, jobs={"a": _unclaimed("a"), "b": _unclaimed("b")},
+                                   started_at=_T0, ended_at=None, high_water_mark=0, message=None, claim_count=0)
+    prepared = JobState("a", Status.PASSED, session_id=own_session, claimed_at=seen.jobs["a"].claimed_at)
     other_write(run_store)  # 落在准备参数之后、终态写之前
 
     assert run_store.commit_job_states("run-1", [prepared], ended_at="never") is CommitOutcome.OPEN
-    assert run_store.load_run_state("run-1").jobs["a"] == JobState(
-        "a", Status.PASSED, session_id=kept_session, claimed_at=_CLAIMED)
+    # 投影写下的 HWM 留着，执行中的写不改它
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a", Status.PASSED, session=kept_session), "b": _unclaimed("b")},
+        started_at=_T0, ended_at=None, high_water_mark=hwm, message=None, claim_count=1)
 
 
 def test_commit_takes_the_given_session_and_the_recorded_claim_time(run_store):
@@ -402,9 +475,12 @@ def test_commit_takes_the_given_session_and_the_recorded_claim_time(run_store):
         JobState("b", Status.ERROR, claimed_at=given_claim),
     ], ended_at="never") is CommitOutcome.OPEN
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.FAILED, session_id="sess-result", claimed_at=_CLAIMED)
-    assert got.jobs["b"] == JobState("b", Status.ERROR, claimed_at=given_claim)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING,
+        jobs={"a": _claimed("a", Status.FAILED, session="sess-result"),
+              "b": JobState(scope_id="b", status=Status.ERROR, session_id=None, claimed_at=given_claim, result_id=None, message=None),
+              "c": _unclaimed("c")},
+        started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=1)
 
 
 # ---------- 终态只写一次：执行中的写不重开已结束的 job ----------
@@ -415,21 +491,23 @@ def test_a_late_running_write_does_not_reopen_a_committed_job(run_store):
     _create(run_store, ("a", "b"))
     _claim(run_store, "a")
     _claim(run_store, "b")
-    first = JobState("a", Status.PASSED, session_id="first", claimed_at=_CLAIMED)
+    first = JobState(scope_id="a", status=Status.PASSED, session_id="first", claimed_at=_CLAIMED, result_id=None, message=None)
     assert run_store.commit_job_states("run-1", [first], ended_at="never") is CommitOutcome.OPEN
+    state = RunState(run_id="run-1", status=Status.RUNNING, jobs={"a": first, "b": _claimed("b")}, started_at=_T0, ended_at=None,
+                     high_water_mark=None, message=None, claim_count=2)
 
     late = JobState("a", Status.RUNNING, session_id="late", claimed_at="2026-11-19T00:05:00Z")
     assert run_store.update_job_state("run-1", late) is True
-    got = run_store.load_run_state("run-1")
-    assert (got.jobs["a"], got.status) == (first, Status.RUNNING)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     second = JobState("a", Status.ERROR, session_id="second", claimed_at="2026-11-19T00:06:00Z")
     assert run_store.commit_job_states("run-1", [second], ended_at="never") is CommitOutcome.OPEN
-    assert run_store.load_run_state("run-1").jobs["a"] == first
+    assert typed(run_store.load_run_state("run-1")) == state
 
     assert run_store.commit_job_states("run-1", [_done("b", Status.PASSED)], ended_at=_ENDED) is CommitOutcome.ENDED_RUN
-    got = run_store.load_run_state("run-1")
-    assert (got.jobs["a"], got.status, got.ended_at) == (first, Status.PASSED, _ENDED)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.PASSED, jobs={"a": first, "b": _claimed("b", Status.PASSED)}, started_at=_T0, ended_at=_ENDED,
+        high_water_mark=None, message=None, claim_count=2)
 
 
 @pytest.mark.parametrize("scope_id", ["a", "b", "ghost"], ids=["aborted", "skipped", "outside-the-run"])
@@ -439,11 +517,16 @@ def test_a_job_write_after_an_end_run_changes_nothing(run_store, scope_id):
     _create(run_store, ("a", "b"))
     _claim(run_store, "a", session="sess-a")
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-past-deadline"], ended_at=_ENDED) is True
-    before = run_store.load_run_state("run-1")
+    run_message, skipped, aborted = _SAID["settle-past-deadline"]
+    state = RunState(run_id="run-1", status=Status.ABORTED,
+                     jobs={"a": _claimed("a", Status.ABORTED, session="sess-a", message=aborted),
+                           "b": _unclaimed("b", Status.SKIPPED, message=skipped)},
+                     started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=1)
+    assert typed(run_store.load_run_state("run-1")) == state
 
     late = JobState(scope_id, Status.RUNNING, session_id="late", claimed_at=_CLAIMED)
     assert run_store.update_job_state("run-1", late) is False
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
 
 @pytest.mark.parametrize("claimed", [False, True], ids=["run-pending", "run-running"])
@@ -453,9 +536,12 @@ def test_a_job_write_for_a_job_outside_the_run_writes_nothing(run_store, claimed
     _create(run_store, ("a", "b"))
     if claimed:
         _claim(run_store, "a")
-    before = run_store.load_run_state("run-1")
+    state = RunState(run_id="run-1", status=Status.RUNNING if claimed else Status.PENDING,
+                     jobs={"a": _claimed("a") if claimed else _unclaimed("a"), "b": _unclaimed("b")}, started_at=_T0, ended_at=None,
+                     high_water_mark=None, message=None, claim_count=1 if claimed else 0)
+    assert typed(run_store.load_run_state("run-1")) == state
     assert run_store.update_job_state("run-1", JobState("ghost", Status.RUNNING, session_id="s")) is True
-    assert run_store.load_run_state("run-1") == before
+    assert typed(run_store.load_run_state("run-1")) == state
 
 
 def test_a_job_write_replaces_the_model_keys_of_its_entry(run_store):
@@ -467,15 +553,17 @@ def test_a_job_write_replaces_the_model_keys_of_its_entry(run_store):
     _claim(run_store, "b", session="sess-b")
     assert run_store.update_job_state("run-1", JobState("a", Status.RUNNING, session_id="sess-a",
                                                         claimed_at=_CLAIMED)) is True
-    assert run_store.load_run_state("run-1").jobs["a"] == JobState("a", Status.RUNNING, session_id="sess-a",
-                                                                   claimed_at=_CLAIMED)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a", session="sess-a"), "b": _claimed("b", session="sess-b")},
+        started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=2)
 
     assert run_store.update_job_state("run-1", JobState("a", Status.RUNNING)) is True
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.RUNNING)
-    assert got.jobs["b"] == JobState("b", Status.RUNNING, session_id="sess-b", claimed_at=_CLAIMED)
-    assert got.status == Status.RUNNING
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING,
+        jobs={"a": JobState(scope_id="a", status=Status.RUNNING, session_id=None, claimed_at=None, result_id=None, message=None),
+              "b": _claimed("b", session="sess-b")},
+        started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=2)
 
 
 # ---------- 终态只写一次：投影不改写终态写与结束写记下的终态 ----------
@@ -497,10 +585,9 @@ def test_projection_does_not_rewrite_a_terminal_job_written_by_a_commit(run_stor
                      jobs={"a": JobState("a", Status.ERROR, session_id="other"),
                            "b": JobState("b", Status.RUNNING, session_id="sess-b")})
     assert run_store.project_state("run-1", later) is True
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == first
-    assert got.jobs["b"] == JobState("b", Status.RUNNING, session_id="sess-b", claimed_at=_CLAIMED)
-    assert got.status == Status.RUNNING
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": first, "b": _claimed("b", session="sess-b")}, started_at=_T0, ended_at=None,
+        high_water_mark=hwm, message=None, claim_count=2)
 
 
 def test_projection_does_not_rewrite_jobs_ended_by_an_end_run_landing_after_its_scalar_step(aws, monkeypatch):
@@ -534,21 +621,20 @@ def test_projection_does_not_rewrite_jobs_ended_by_an_end_run_landing_after_its_
                                "b": JobState("b", Status.RUNNING, session_id="sess-new")})
     assert store.project_state("run-1", projected) is True
     assert len(calls) == 3, "前提：标量一步之后两个 job 各发了一次逐 job 写"
-    got = store.load_run_state("run-1")
-    assert ended is not None and got.jobs == ended.jobs
-    ending = RUN_ENDINGS["settle-advancer-exited"]
-    assert got.jobs["a"] == JobState("a", Status.ABORTED, session_id="sess-a", claimed_at=_CLAIMED,
-                                     message=ending.aborted_message)
-    assert got.jobs["b"] == JobState("b", Status.ABORTED, session_id="sess-b", claimed_at=_CLAIMED,
-                                     message=ending.aborted_message)
-    assert (got.status, got.message, got.ended_at) == (Status.ABORTED, ending.run_message, _ENDED)
+    run_message, _, aborted = _SAID["settle-advancer-exited"]
+    # 结束写落下时的记录与投影返回之后的记录相同：余下的逐 job 写一个也没有写成
+    expected = RunState(run_id="run-1", status=Status.ABORTED,
+                        jobs={"a": _claimed("a", Status.ABORTED, session="sess-a", message=aborted),
+                              "b": _claimed("b", Status.ABORTED, session="sess-b", message=aborted)},
+                        started_at=_T0, ended_at=_ENDED, high_water_mark=5, message=run_message, claim_count=2)
+    assert (typed(ended), typed(store.load_run_state("run-1"))) == (expected, expected)
 
 
 # ---------- 没有记录的执行：内存里算出的运行态与记录相同 ----------
 
-@pytest.mark.parametrize("route, first", [("deadline", Status.PASSED), ("fail-fast", Status.ERROR),
-                                          ("interrupt", Status.ABORTED)])
-def test_state_without_record_matches_the_record_written_by_the_two_entries(run_store, route, first):
+@pytest.mark.parametrize("route, first, run_status", [("deadline", Status.PASSED, Status.ABORTED), ("fail-fast", Status.ERROR, Status.ERROR),
+                                                      ("interrupt", Status.ABORTED, Status.ABORTED)])
+def test_state_without_record_matches_the_record_written_by_the_two_entries(run_store, route, first, run_status):
     """同一组执行事实（a 判出结果，b、c 没有启动，余下的 job 不再启动的来源是 route）：有记录时经终态写与结束写写下的运行态，与没有
     记录时在内存里算出的相同（两边都没有开始时刻与认领写）。"""
     meta = _meta("run-1", ("a", "b", "c"))
@@ -558,7 +644,13 @@ def test_state_without_record_matches_the_record_written_by_the_two_entries(run_
                                        ended_at=_ENDED) is CommitOutcome.OPEN
     assert run_store.end_run("run-1", RUN_ENDINGS[route], ended_at=_ENDED) is True
     results = [JobResult(job=meta.jobs[0], status=first, session_id="s-a")]
-    assert state_without_record(meta, results, route, ended_at=_ENDED) == run_store.load_run_state("run-1")
+    run_message, skipped, _ = _SAID[route]
+    expected = RunState(run_id="run-1", status=run_status,
+                        jobs={"a": JobState(scope_id="a", status=first, session_id="s-a", claimed_at=None, result_id=None, message=None),
+                              "b": _unclaimed("b", Status.SKIPPED, message=skipped), "c": _unclaimed("c", Status.SKIPPED, message=skipped)},
+                        started_at=None, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=0)
+    assert (typed(state_without_record(meta, results, route, ended_at=_ENDED)), typed(run_store.load_run_state("run-1"))) == (
+        expected, expected)
 
 
 # ---------- job 级说明：别的写原样保留 ----------
@@ -572,9 +664,11 @@ def test_projection_and_claim_keep_the_job_message(run_store):
     assert run_store.project_state("run-1", projected) is True
     assert run_store.try_claim_job("run-1", "b", claimed_at=_CLAIMED) is True
 
-    got = run_store.load_run_state("run-1")
-    assert got.jobs["a"] == JobState("a", Status.RUNNING, session_id="sess-a", message="说明 a")
-    assert got.jobs["b"] == JobState("b", Status.RUNNING, claimed_at=_CLAIMED, message="说明 b")
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING,
+        jobs={"a": JobState(scope_id="a", status=Status.RUNNING, session_id="sess-a", claimed_at=None, result_id=None, message="说明 a"),
+              "b": _claimed("b", message="说明 b")},
+        started_at=_T0, ended_at=None, high_water_mark=1, message=None, claim_count=1)
 
 
 # ---------- 点名的标识：终态写写下、此后的写原样保留 ----------
@@ -592,18 +686,22 @@ def test_commit_names_the_given_id_and_later_whole_writes_keep_every_name(run_st
                                        ended_at="never") is CommitOutcome.OPEN
     assert run_store.commit_job_states("run-1", [_done("c", Status.ERROR, result_id="00000000000000c1")],
                                        ended_at="never") is CommitOutcome.OPEN
-    mid = run_store.load_run_state("run-1")
-    assert {sid: js.result_id for sid, js in mid.jobs.items()} == {
-        "a": "00000000000000a1", "b": "00000000000000b1", "c": "00000000000000c1", "d": None, "e": None}
-    assert mid.jobs["a"] == _done("a", Status.PASSED, session="sess-a", result_id="00000000000000a1")
+    # 终态写没有带会话的 b、c 留着认领之后写下的会话
+    named = {"a": _claimed("a", Status.PASSED, session="sess-a", result_id="00000000000000a1"),
+             "b": _claimed("b", Status.FAILED, session="sess-b", result_id="00000000000000b1"),
+             "c": _claimed("c", Status.ERROR, session="sess-c", result_id="00000000000000c1")}
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={**named, "d": _claimed("d", session="sess-d"), "e": _unclaimed("e")},
+        started_at=_T0, ended_at=None, high_water_mark=None, message=None, claim_count=4)
 
     assert run_store.end_run("run-1", RUN_ENDINGS["settle-advancer-exited"], ended_at=_ENDED) is True
 
-    got = run_store.load_run_state("run-1")
-    assert {sid: js.result_id for sid, js in got.jobs.items()} == {
-        "a": "00000000000000a1", "b": "00000000000000b1", "c": "00000000000000c1", "d": None, "e": None}
-    assert {sid: got.jobs[sid] for sid in ("a", "b", "c")} == {sid: mid.jobs[sid] for sid in ("a", "b", "c")}
-    assert (got.jobs["d"].status, got.jobs["e"].status) == (Status.ABORTED, Status.SKIPPED)
+    run_message, skipped, aborted = _SAID["settle-advancer-exited"]
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.ERROR,
+        jobs={**named, "d": _claimed("d", Status.ABORTED, session="sess-d", message=aborted),
+              "e": _unclaimed("e", Status.SKIPPED, message=skipped)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=run_message, claim_count=4)
 
 
 def test_a_second_commit_of_a_job_does_not_rename_its_detail(run_store):
@@ -618,9 +716,10 @@ def test_a_second_commit_of_a_job_does_not_rename_its_detail(run_store):
     assert run_store.commit_job_states("run-1", [_done("a", Status.FAILED, result_id="00000000000000a2"),
                                                  _done("b", Status.PASSED, result_id="00000000000000b1")],
                                        ended_at=_ENDED) is CommitOutcome.ENDED_RUN
-    got = run_store.load_run_state("run-1")
-    assert (got.jobs["a"].status, got.jobs["a"].result_id) == (Status.PASSED, "00000000000000a1")
-    assert got.jobs["b"].result_id == "00000000000000b1"
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.PASSED,
+        jobs={"a": _claimed("a", Status.PASSED, result_id="00000000000000a1"), "b": _claimed("b", Status.PASSED, result_id="00000000000000b1")},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=None, message=None, claim_count=2)
 
 
 def test_commit_without_an_id_leaves_the_job_unnamed(run_store):
@@ -628,4 +727,6 @@ def test_commit_without_an_id_leaves_the_job_unnamed(run_store):
     _create(run_store, ("a", "b"))
     _claim(run_store, "a")
     assert run_store.commit_job_states("run-1", [_done("a", Status.PASSED)], ended_at="never") is CommitOutcome.OPEN
-    assert run_store.load_run_state("run-1").jobs["a"] == _done("a", Status.PASSED)
+    assert typed(run_store.load_run_state("run-1")) == RunState(
+        run_id="run-1", status=Status.RUNNING, jobs={"a": _claimed("a", Status.PASSED), "b": _unclaimed("b")}, started_at=_T0,
+        ended_at=None, high_water_mark=None, message=None, claim_count=1)

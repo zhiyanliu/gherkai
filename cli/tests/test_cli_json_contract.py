@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import platform
 import re
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from gherkai_core import model as M
@@ -27,6 +30,7 @@ from gherkai_cli.device_selection import build_device_request, resolve_device_se
 from gherkai_runtime import compose
 
 from _backend_data_versions import stub_backend_data_versions
+from _exits import cli_exit, installed_as, json_doc
 
 DOC = Path(__file__).resolve().parents[2] / "docs" / "internals" / "cli-json-contract.md"
 
@@ -308,12 +312,6 @@ def test_status_json_keys_are_documented():
     _assert_documented(doc_ended, section="status")
 
 
-# list-runs 里标出记录格式的项（记录格式与本机不同，或提交记录不存在或读不出）只带的键：由运行态里各个记录格式共有的部分推出的
-# 几项与两个版本键
-_MARKED_LISTING_KEYS = {"run_id", "status", "started_at", "ended_at", "message", "job_counts", "cli_version",
-                        "run_record_format_version"}
-
-
 def _table_key_columns(text: str) -> list[set[str]]:
     """一段文档里各张键表首列写出的键名（书写形态同 `_documented_keys`），按表在文中的先后；表头与分隔行不计。"""
     tables: list[set[str]] = []
@@ -341,35 +339,15 @@ def _assert_list_runs_layers_documented(doc: dict) -> None:
     assert item_keys <= item, f"list-runs 每项的这些键不在契约页 `runs[]` 那张表的首列：{sorted(item_keys - item)}"
 
 
-def _assert_list_runs_value_types(doc: dict) -> None:
-    """list-runs 的值类型与各项的三种形态：差集只核键名，值的类型（契约页「list-runs」一节写明的字符串、布尔、计数、整数）与各形态的
-    键集由这里核。顶层与每项的 `cli_version` 恒有，值是字符串或 null；顶层的 `run_record_format_version` 恒有、是整数，每项的恒有、
-    是整数或 null。记录格式与本机相同的可读项带布尔的 `detached`，标出记录格式的项不带它与 `deadline_at`。"""
-    assert "cli_version" in doc and (doc["cli_version"] is None or isinstance(doc["cli_version"], str))
-    local_format = doc["run_record_format_version"]
-    assert type(local_format) is int
-    for r in doc["runs"]:
-        assert isinstance(r["run_id"], str)
-        assert "cli_version" in r and (r["cli_version"] is None or isinstance(r["cli_version"], str))
-        assert "run_record_format_version" in r
-        assert r["run_record_format_version"] is None or type(r["run_record_format_version"]) is int
-        if "unreadable" in r:
-            assert r["unreadable"] is True and set(r) == {"run_id", "unreadable", "cli_version", "run_record_format_version"}
-            continue
-        assert isinstance(r["status"], str)
-        assert all(isinstance(r[k], str) for k in ("started_at", "ended_at", "message", "deadline_at") if k in r)
-        assert isinstance(r["job_counts"], dict)
-        assert all(isinstance(k, str) and type(n) is int for k, n in r["job_counts"].items())
-        if r["run_record_format_version"] == local_format:
-            assert isinstance(r["detached"], bool)
-        else:
-            assert set(r) <= _MARKED_LISTING_KEYS
-
-
-def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
+def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch):
     """list-runs 的样例取真实命令的 --json 输出，各行都经真实的本机运行存储列出。本机 fixture：一个终态（起止时刻、run 级 message
     齐全，写出版本与本机的发行版本不同）、一个未结束（写出版本与本机相同）、一个写出版本不是字符串的、一个别的记录格式写出的、一个没有
-    提交记录而运行态读得出的，另加一个运行态损坏的目录，`unreadable` 进差集。云端变体经替身 store 让顶层落点的三个云端键进差集。"""
+    提交记录而运行态读得出的，另加一个运行态损坏的目录，`unreadable` 进差集。云端变体经替身 store 让顶层落点的三个云端键进差集。
+
+    两份输出各自整份与写出的文档相比（值连同类型），契约页「list-runs」一节写明的值类型与各项的三种形态因此逐项核到：顶层与每项的
+    `cli_version` 是字符串或 null，`run_record_format_version` 顶层是整数、每项是整数或 null；记录格式与本机相同的可读项带布尔的
+    `detached`，标出记录格式的项（记录格式与本机不同，或提交记录不存在或读不出）只带由运行态里各个记录格式共有的部分推出的几项与
+    两个版本键。"""
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
     from test_main import _cloud_list_runs_env, _listing, _rewrite_record_format, _seed_raw_run_state, _seed_run
 
@@ -387,42 +365,55 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch, capsys):
         "run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00", "detached": True,
         "jobs": [{"scope_id": "s", "status": "running"}]}))
     _seed_raw_run_state(root, "20261110T100000Z-c00001", "{broken")
-    assert m.main(["list-runs", "--report-dir", str(root), "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    by = {r["run_id"]: r for r in doc["runs"]}
-    # 正向断言：条件出现的键确实出现了（少一个 run，差集在缺键上直接变绿）
-    assert {"started_at", "ended_at", "message", "cli_version", "run_record_format_version", "job_counts", "deadline_at",
-            "detached"} <= set(by["20261110T080000Z-a00001"])
-    assert by["20261110T080000Z-a00001"]["cli_version"] == "1.5.1"
-    # 记录格式 1 写出的项：只带由运行态里各个记录格式共有的部分推出的键与两个版本键（各种头的整份项见 test_list_runs_record_formats）
-    assert by["20261110T092000Z-o00001"] == {
-        "run_id": "20261110T092000Z-o00001", "status": "failed", "started_at": "2026-11-10T08:00:00+00:00",
-        "ended_at": "2026-11-10T09:25:00+00:00", "message": "m", "job_counts": {"failed": 1}, "cli_version": "1.4.9",
-        "run_record_format_version": 1}
-    assert by["20261110T100000Z-c00001"]["unreadable"] is True
+    got = cli_exit(["list-runs", "--report-dir", str(root), "--json"])
+    started, deadline = "2026-11-10T08:00:00+00:00", "2026-01-01T01:00:00+00:00"
+    # 条件出现的键都在其中：少一个 run，差集在缺键上直接变绿。记录格式 1 写出的 o00001 只带由运行态里各个记录格式共有的部分推出的
+    # 键与两个版本键（各种头的整份项见 test_list_runs_record_formats）
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "backend": "local", "report_dir": str(root.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
+            {"run_id": "20261110T100000Z-c00001", "unreadable": True, "cli_version": None, "run_record_format_version": None},
+            {"run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00",
+             "job_counts": {"running": 1}, "cli_version": None, "run_record_format_version": None},
+            {"run_id": "20261110T092000Z-o00001", "status": "failed", "started_at": started,
+             "ended_at": "2026-11-10T09:25:00+00:00", "message": "m", "job_counts": {"failed": 1}, "cli_version": "1.4.9",
+             "run_record_format_version": 1},
+            {"run_id": "20261110T091000Z-b00002", "status": "running", "started_at": started, "job_counts": {"running": 1},
+             "deadline_at": deadline, "detached": False, "cli_version": None, "run_record_format_version": 2},
+            {"run_id": "20261110T090000Z-b00001", "status": "running", "started_at": started, "job_counts": {"running": 1},
+             "deadline_at": deadline, "detached": False, "cli_version": "1.5.0", "run_record_format_version": 2},
+            {"run_id": "20261110T080000Z-a00001", "status": "failed", "started_at": started,
+             "ended_at": "2026-11-10T08:05:00+00:00", "message": "m", "job_counts": {"passed": 1, "failed": 1},
+             "deadline_at": deadline, "detached": False, "cli_version": "1.5.1", "run_record_format_version": 2}]}, "")
+    doc = json_doc(got.out).value
     _assert_documented(doc, section="list-runs")
     _assert_list_runs_layers_documented(doc)
-    _assert_list_runs_value_types(doc)
 
     _cloud_list_runs_env(monkeypatch, tmp_path, parts={("pending", "running"): [
         _listing("20261110T090000Z-b00001", M.Status.RUNNING, jobs=[M.Status.RUNNING])]})
-    assert m.main(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"]) == 0
-    doc = json.loads(capsys.readouterr().out)
-    assert {"prefix", "region", "ddb_table"} <= set(doc) and len(doc["runs"]) == 1
+    got = cli_exit(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": "vfy-runs", "cli_version": "1.5.0",
+        "run_record_format_version": 2, "runs": [
+            {"run_id": "20261110T090000Z-b00001", "status": "running", "started_at": started, "job_counts": {"running": 1},
+             "detached": True, "cli_version": "1.5.0", "run_record_format_version": 2}]}, "")
+    doc = json_doc(got.out).value
     _assert_documented(doc, section="list-runs")
     _assert_list_runs_layers_documented(doc)
-    _assert_list_runs_value_types(doc)
 
 
-def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, capsys):
+def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch):
     def fake(name, *, version):
         if name == "novaact":
             return compose.WorkerCmd(cmd=["python", "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
         raise compose.WorkerNotFoundError(name, "未找到")
     monkeypatch.setattr(m.compose, "resolve_worker_cmd", fake)
     # 样例取真实命令的 --json 输出：一个引擎可用、一个没有定位到（键集与可用与否无关，各值为 null 或有值）
-    assert m.main(["list-engines", "--json"]) == 0
-    _assert_documented(json.loads(capsys.readouterr().out), section="list-engines")
+    got = cli_exit(["list-engines", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, [
+        {"engine": "midscene", "available": False, "cmd": None, "cwd": None, "source": None, "hint": "未找到", "reason": None},
+        {"engine": "novaact", "available": True, "cmd": ["python", "-m", "gherkai_worker_novaact"], "cwd": None,
+         "source": "同 venv 模块 gherkai_worker_novaact", "hint": None, "reason": None}], "")
+    _assert_documented(json_doc(got.out).value, section="list-engines")
     # list-deterministic：样例取真实命令的 --json 输出（worker 原样条目加 CLI 追加的 available_targets，ADR 0049 决策 6），
     # 以后 CLI 再追加键也进对照
     monkeypatch.setattr(m.compose, "query_capabilities", lambda engine, *, cli_version, steps_dir=None, timeout_s=60.0: {
@@ -431,8 +422,13 @@ def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch, ca
         "deterministic_steps": [{"pattern": "p", "description": "d", "example": "e", "keywords": ["Given", "When"],
                                  "targets": [{"device": "desktop", "ui_kinds": ["web"]},
                                              {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}]}]})
-    assert m.main(["list-deterministic", "--engine", "novaact", "--json"]) == 0
-    _assert_documented(json.loads(capsys.readouterr().out), section="list-deterministic")
+    got = cli_exit(["list-deterministic", "--engine", "novaact", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, {"engine": "novaact", "deterministic_steps": [
+        {"pattern": "p", "description": "d", "example": "e", "keywords": ["Given", "When"],
+         "targets": [{"device": "desktop", "ui_kinds": ["web"]},
+                     {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]}],
+         "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}, "")
+    _assert_documented(json_doc(got.out).value, section="list-deterministic")
 
 
 def _stub_local_doctor(monkeypatch):
@@ -447,23 +443,71 @@ def _stub_local_doctor(monkeypatch):
         "model_id": "nova-act-v1.0"})  # 自述六键齐（doctor 的模型行取 model_id、目标行取 targets，ADR 0036「5.」、0049 决策 6）
 
 
-def _doctor_samples(monkeypatch, capsys) -> "dict[str, list[dict]]":
+def _check(section: str, name: str, detail: str, *, ok: bool = True, required: bool = False, skipped: bool = False,
+           **extra) -> dict:
+    """doctor --json 的一行。"""
+    return {"section": section, "name": name, "ok": ok, "required": required, "skipped": skipped, "detail": detail, **extra}
+
+
+_CONFIG_ROW = _check("config", "file", "未使用配置文件（按 --config、环境变量 GHERKAI_CONFIG、当前目录的 gherkai.toml 查找）")
+_NO_PROVIDER_ROW = _check("provider", "deploy-aws", "未装 [deploy-aws] extra（只有部署方需要）", skipped=True)
+_STEPS_DIR_WRONG = "未查：steps 目录有误（见 steps.dir 一行），没有问能力自述"
+_GRACE = ("云端宽限尚未达到平台上限时，可让部署方运行一次 gherkai deploy --provider aws --prefix vfy- --region us-east-1 --stop-timeout "
+          "<秒数> … 提高超时配置；已达平台上限时则无法再提高——这条差距来自平台限制，属已知并接受的代价，不必处理")
+_SAME_VERSIONS = {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
+
+
+def _doctor_samples(monkeypatch, request) -> "dict[str, list[dict]]":
     """doctor --json 的真实输出，查本机与查云端各取几种状态，合起来出现全部项名：查本机取两个引擎都可用与 steps 目录有误（引擎行记
     未查）；查云端取各行都通过（AWS 调用全部打桩：身份、数据版本参数与版本戳、资源、默认 variant 与解析、停止宽限、Device Farm 项目
     参数与会话列举，项目已部署、有一个未结束的会话，`backend.devices.sessions` 才会出现）、身份一行失败（`backend.reachability` 才会
-    出现），以及部署 provider 报出工具链各项、provider 不提供自检两种（provider 名作项名）。返回 {"local": [文档…], "cloud": [文档…]}。"""
-    from datetime import datetime, timezone
+    出现），以及部署 provider 报出工具链各项、provider 不提供自检两种（provider 名作项名）。每次执行的退出码、标准输出的整份文档与
+    标准错误都与写出的相比。返回 {"local": [文档…], "cloud": [文档…]}。
 
+    本机的发行版本定为 1.5.0，本机时区定为东八区（`TZ` 加 `time.tzset`，用例结束时复原），会话的创建时刻因此写成东八区的时刻；
+    版本一行的 Python 版本取执行测试的解释器，期望照这一项事实拼出。"""
     from gherkai_runtime import devicefarm
 
-    def run(argv: list[str], rc: int) -> dict:
-        assert m.main([*argv, "--json"]) == rc
-        return json.loads(capsys.readouterr().out)
+    def run(argv: list[str], rc: int, checks: list[dict]) -> dict:
+        got = cli_exit([*argv, "--json"])
+        assert (got.code, json_doc(got.out), got.err) == (rc, {"ok": rc == 0, "checks": checks}, "")
+        return json_doc(got.out).value
 
+    installed_as(monkeypatch, "1.5.0")
+    monkeypatch.setenv("TZ", "Asia/Shanghai")
+    time.tzset()
+    request.addfinalizer(lambda: (monkeypatch.undo(), time.tzset()))
+    version = _check("cli", "version", f"gherkai 1.5.0，Python {platform.python_version()}")
     _stub_local_doctor(monkeypatch)
-    local = [run(["doctor"], 0), run(["doctor", "--steps-dir", "/nonexistent-steps"], 2)]
+    env_region = _check("aws", "region", "us-east-1（取自环境变量 AWS_REGION）", required=True)
+    local = [
+        run(["doctor"], 0, [
+            version, _CONFIG_ROW,
+            _check("engines", "midscene", "x（s）"), _check("engines", "novaact", "x（s）"),
+            _check("engines", "any", "至少一个引擎可用", required=True),
+            *(_check("engines", f"model.{e}", "模型 nova-act-v1.0（本机 worker 自报）") for e in ("midscene", "novaact")),
+            *(_check("engines", f"targets.{e}", "支持的测试目标：桌面网页、Android 网页（会话上限 148 分钟）（本机 worker 自报）")
+              for e in ("midscene", "novaact")),
+            _check("steps", "dir", "无 steps/ 目录：只有内建确定性 step"),
+            *(_check("steps", f"load.{e}", "0 条确定性 step（含内建）；无 steps/ 目录，仅内建") for e in ("midscene", "novaact")),
+            env_region]),
+        run(["doctor", "--steps-dir", "/nonexistent-steps"], 2, [
+            version, _CONFIG_ROW,
+            _check("engines", "midscene", f"x（s）；{_STEPS_DIR_WRONG}", skipped=True),
+            _check("engines", "novaact", f"x（s）；{_STEPS_DIR_WRONG}", skipped=True),
+            _check("engines", "any", _STEPS_DIR_WRONG, skipped=True),
+            _check("steps", "dir", "--steps-dir='/nonexistent-steps' 不是目录：其中的确定性 step 一条都加载不了。静默跳过等于把这些 step"
+                                   " 悄悄换成 AI 判定（可能假绿），故拒绝运行", ok=False, required=True),
+            env_region])]
     cloud_argv = ["doctor", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1"]
-    cloud = [run(cloud_argv, 2)]  # 凭证链为空：身份一行失败，其后只有占位行
+    option_region = _check("aws", "region", "us-east-1（取自 --region）", required=True)
+    # 凭证链为空：身份一行失败，其后只有占位行
+    cloud = [run(cloud_argv, 2, [
+        version, _CONFIG_ROW, option_region,
+        _check("aws", "identity", "AWS 凭证不可用：Unable to locate credentials（凭证取自 --profile、环境变量 AWS_PROFILE 或配置文件 "
+                                  "[common] profile 指定的 profile，都没有给时取 AWS SDK 缺省的凭证来源）。请在这一来源配置可用的凭证"
+                                  "（已过期的先刷新），再重新运行 doctor", ok=False, required=True),
+        _check("backend", "reachability", "未查：AWS 身份检查未通过", skipped=True), _NO_PROVIDER_ROW])]
     monkeypatch.setattr(m.compose, "probe_aws_identity", lambda *, region, profile: {
         "account": "123456789012", "arn": "arn:aws:sts::123456789012:assumed-role/r/s", "region": region})
     stub_backend_data_versions(monkeypatch)
@@ -475,10 +519,33 @@ def _doctor_samples(monkeypatch, capsys) -> "dict[str, list[dict]]":
     monkeypatch.setattr(m.compose, "read_task_def_stop_timeout",
                         lambda revision_arn, *, engine, region=None, profile=None, ecs=None: 120)
     monkeypatch.setattr(m.compose, "read_device_farm_project", lambda **kw: _DF_PROJECT)
+    created = datetime(2026, 10, 29, 8, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(devicefarm, "list_open_sessions", lambda project_arn, *, profile: [
-        devicefarm.OpenSession(arn=_DF_ARN, name="gherkai-r-s", status="RUNNING",
-                               created=datetime(2026, 10, 29, 8, 0, tzinfo=timezone.utc))])
-    cloud.append(run(cloud_argv, 0))
+        devicefarm.OpenSession(arn=_DF_ARN, name="gherkai-r-s", status="RUNNING", created=created)])
+    passing = [
+        version, _CONFIG_ROW, option_region,
+        _check("aws", "identity", "身份 arn:aws:sts::123456789012:assumed-role/r/s", required=True),
+        _check("backend", "data_versions", "本机与后端的数据版本都相同。run 记录格式版本 后端 2、本机 2；worker 协议版本 后端 2、本机 2；"
+                                           "云端后端接口版本 后端 1、本机 1（后端记下的发行版本：1.5.0；本机 gherkai 1.5.0）",
+               required=True, data_versions={"cli": _SAME_VERSIONS, "backend": _SAME_VERSIONS}),
+        _check("backend", "resources", "运行状态表、events 表、cluster、两引擎 task-def、三个 Lambda 都在；报告前缀与 --report-dir 一致",
+               required=True),
+        _check("backend", "worker.default", "默认 variant base"),
+        *(_check("backend", f"worker.{e}", f"variant base → arn:{e}:7（镜像的 worker 协议版本 2）") for e in ("midscene", "novaact")),
+        _check("backend", "worker.any", "至少一个引擎的默认 variant 镜像可用", required=True),
+        _check("backend", "worker.grace", "midscene: 收尾需 150s > 云端停止宽限 120s——收尾较慢时，worker 可能在释放会话或保存产物之前"
+                                          f"被强制终止。{_GRACE}；novaact: 收尾需 150s > 云端停止宽限 120s——极端情形（停止信号正好落在"
+                                          "一次耗满时长上限的 AI 操作刚开始时）收尾会被强制终止：浏览器会话改由云端会话超时回收、该 scope "
+                                          f"最后一两张截图可能没有保存至 S3。{_GRACE}", ok=False),
+        _check("backend", "devices.project", f"Device Farm 项目 {_DF_PROJECT}（us-west-2）"),
+        _check("backend", "devices.sessions", (
+            "1 个远程访问会话未结束（排队中的也计在内）。正在执行的 run 也有会话，停止前请确认没有 run 在使用它；没有 run 使用的会话"
+            "会继续计费并占用设备，最长到 Device Farm 的 150 分钟上限。可在控制台查看，或用各条的停止命令停止（需要 "
+            f"devicefarm:StopRemoteAccessSession 权限）：{_DF_ARN}（状态 RUNNING，名称 gherkai-r-s，创建于 "
+            "2026-10-29 16:00:00），控制台 https://us-west-2.console.aws.amazon.com/devicefarm/home"
+            f"?region=us-west-2#/mobile/projects/p/sessions/s，停止命令 aws devicefarm stop-remote-access-session --region us-west-2 "
+            f"--arn {_DF_ARN}"), ok=False)]
+    cloud.append(run(cloud_argv, 0, [*passing, _NO_PROVIDER_ROW]))
 
     class _Toolchain:
         name = "aws"
@@ -490,9 +557,10 @@ def _doctor_samples(monkeypatch, capsys) -> "dict[str, list[dict]]":
         name = "aws"
 
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [object()])
-    for provider in (_Toolchain(), _NoSelfCheck()):
+    for provider, rows in ((_Toolchain(), [_check("provider", n, "可用") for n in ("node", "cdk", "container-engine")]),
+                           (_NoSelfCheck(), [_check("provider", "aws", "provider 未提供自检", skipped=True)])):
         monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option, provider=provider: (provider, "aws", None))
-        cloud.append(run(cloud_argv, 0))
+        cloud.append(run(cloud_argv, 0, [*passing, *rows]))
     return {"local": local, "cloud": cloud}
 
 
@@ -546,20 +614,19 @@ def _page_check_names() -> "set[tuple[str, str]]":
     return pairs
 
 
-def test_doctor_json_keys_are_documented(monkeypatch, capsys):
-    """查本机与查云端两边的真实输出：每个键都写进了契约页 doctor 一节，每一行都带 skipped（未查的与查过的都有，这个键才确实进了差集）。"""
-    samples = _doctor_samples(monkeypatch, capsys)
+def test_doctor_json_keys_are_documented(monkeypatch, request):
+    """查本机与查云端两边的真实输出：每个键都写进了契约页 doctor 一节。每一行都带 skipped，未查的与查过的两边都有（整份输出在
+    `_doctor_samples` 里比过），这个键才确实进了差集。"""
+    samples = _doctor_samples(monkeypatch, request)
     for side, docs in samples.items():
-        rows = [c for d in docs for c in d["checks"]]
-        assert all("skipped" in c for c in rows) and {c["skipped"] for c in rows} == {True, False}, side
         for doc in docs:
             _assert_documented(doc, section="doctor")
 
 
-def test_doctor_sections_and_check_names_match_the_contract_page_both_ways(monkeypatch, capsys):
+def test_doctor_sections_and_check_names_match_the_contract_page_both_ways(monkeypatch, request):
     """项名是 `name` 的**值**，键名护栏照不出它：契约页 doctor 一节写出的组与（组, 项名）跟两边真实输出里出现的逐项相同，两个方向都核
     （漏写与多写都失败）；查本机与查云端各出哪几组与页上那一句相同。"""
-    samples = _doctor_samples(monkeypatch, capsys)
+    samples = _doctor_samples(monkeypatch, request)
     seen = {side: {(c["section"], _check_name(c)) for d in docs for c in d["checks"]} for side, docs in samples.items()}
     every, local, cloud = _page_sections()
     assert ({s for s, _ in seen["local"]}, {s for s, _ in seen["cloud"]}) == (local, cloud)
@@ -666,10 +733,10 @@ def test_explain_json_for_jobs_ended_while_running_is_documented():
     _assert_documented(doc, section="explain", opaque={"provider_minutes", "device"})
 
 
-def test_settle_runs_json_keys_are_documented(tmp_path, capsys):
+def test_settle_runs_json_keys_are_documented(tmp_path):
     """settle-runs 的样例取真实命令的 --json 输出（本机）：一个被处置的 run（带 `report_written`）、一个跳过的 run、一个会删去的与一个
-    被持有的暂存目录，所以 `runs[]` 与 `staging_dirs[]` 两种项的全部键都进差集。另核值的类型与取值集合：`outcome`、`reason` 只取契约页
-    列出的值，`report_written` 只在 settled 的项上、是布尔，跳过之外的暂存目录 `reason` 为 null。"""
+    被持有的暂存目录，所以 `runs[]` 与 `staging_dirs[]` 两种项的全部键都进差集。输出整份与写出的文档相比，值的类型与取值因此逐项核到：
+    `report_written` 只在 settled 的项上、是布尔，跳过之外的暂存目录 `reason` 为 null。另核契约页写出了 `outcome`、`reason` 的各个取值。"""
     import os
 
     from test_settle_runs import _create, _hold_dir, _staging
@@ -682,26 +749,21 @@ def test_settle_runs_json_keys_are_documented(tmp_path, capsys):
         _staging(root, "0123456789abcdef")
         busy_fd = _hold_dir(_staging(root, "fedcba9876543210"))
         try:
-            assert m.main(["settle-runs", "--report-dir", str(root), "--json"]) == 0
+            got = cli_exit(["settle-runs", "--report-dir", str(root), "--json"])
         finally:
             os.close(busy_fd)
     finally:
         for h in holders:
             h.release()
-    doc = json.loads(capsys.readouterr().out)
-    settled, skipped = doc["runs"]
-    assert set(settled) == {"run_id", "outcome", "reason", "report_written"} and set(skipped) == {"run_id", "outcome", "reason"}
-    assert {"backend", "report_dir", "dry_run", "staging_dirs"} <= set(doc) and len(doc["staging_dirs"]) == 2
-    _assert_documented(doc, section="settle-runs")
-    assert isinstance(doc["dry_run"], bool) and isinstance(settled["report_written"], bool)
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
+        "runs": [{"run_id": "20300102T000000Z-aaaaaa", "outcome": "settled", "reason": "advancer_exited", "report_written": True},
+                 {"run_id": "20300101T000000Z-aaaaaa", "outcome": "skipped", "reason": "lock_held"}],
+        "staging_dirs": [{"name": ".gherkai-creating-0123456789abcdef", "outcome": "removed", "reason": None},
+                         {"name": ".gherkai-creating-fedcba9876543210", "outcome": "skipped", "reason": "held"}]}, "")
+    _assert_documented(json_doc(got.out).value, section="settle-runs")
     reasons = {"other_version", "unreadable", "already_finished", "unsupported_filesystem", "advancer_exited", "past_deadline",
                "lock_held", "undetermined"}
-    for r in doc["runs"]:
-        assert r["outcome"] in {"settled", "would_settle", "skipped"} and r["reason"] in reasons
-    for s in doc["staging_dirs"]:
-        assert s["outcome"] in {"removed", "would_remove", "skipped"}
-        assert (s["reason"] is None) == (s["outcome"] != "skipped")
-        assert s["reason"] in {None, "held", "unsupported_filesystem", "lock_unavailable", "unopenable", "remove_failed"}
     section = _sections()["settle-runs"]
     for value in sorted(reasons | {"settled", "would_settle", "skipped", "removed", "would_remove", "held", "lock_unavailable",
                                    "unopenable", "remove_failed"}):

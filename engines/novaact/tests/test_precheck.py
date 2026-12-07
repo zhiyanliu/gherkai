@@ -90,7 +90,7 @@ def test_refusal_messages_match_the_cross_language_fixture(case):
     if case["message"] is None:
         assert typed(got) == typed(json.loads(line.decode("utf-8")))  # 通过时交回解析出的 job，主流程读的就是它
     else:
-        assert got == Refusal(case["message"], expected_scope_id(case))
+        assert got == Refusal(message=case["message"], scope_id=expected_scope_id(case))
 
 
 def test_fixture_literals_reach_the_raw_bytes():
@@ -183,7 +183,7 @@ def test_official_event_sample_carries_the_actual_refusal():
     # 返回值整份比（Refusal 是 dataclass，相等要求类型相同），样本那一行的 message 与 scopeId 比同一份手写的期望
     told = "交给这个 worker 的 job 是 worker 协议版本 3，这个 worker 是 2，没有执行这个 job。"
     assert (outcome(precheck_job, b'{"schemaVersion": 3}', rs.WORKER_TARGETS), sampled["message"], sampled["scopeId"]) == (
-        Refusal(told, "unknown"), told, "unknown")
+        Refusal(message=told, scope_id="unknown"), told, "unknown")
 
 
 def test_worker_protocol_version_is_pinned_by_fixtures_and_capabilities():
@@ -206,14 +206,13 @@ def test_capabilities_schema_version_follows_the_protocol_constant(monkeypatch):
     import gherkai_worker_novaact
     from gherkai_worker_novaact.lib import precheck
 
-    sentinel = WORKER_PROTOCOL_VERSION + 5
-    monkeypatch.setattr(precheck, "WORKER_PROTOCOL_VERSION", sentinel)
+    monkeypatch.setattr(precheck, "WORKER_PROTOCOL_VERSION", 7)  # 哨兵值：与现值 2 不同
     # 新加载的模块只在本用例里用：结束时 sys.modules 与包上的属性都还原成原来那一份，别的用例 patch 的仍是它
     monkeypatch.delitem(sys.modules, rs.__name__)
     monkeypatch.setattr(gherkai_worker_novaact, "run_scope", rs)
     fresh = importlib.import_module(rs.__name__)
     assert fresh is not rs
-    assert fresh._capabilities()["schema_version"] == sentinel
+    assert typed(fresh._capabilities()["schema_version"]) == 7
 
 
 def test_device_job_rejected_by_nova_with_product_message():
@@ -223,13 +222,16 @@ def test_device_job_rejected_by_nova_with_product_message():
 
 
 def test_unsupported_ui_kind_on_supported_device_is_rejected():
-    assert "不支持在 Android 应用上" in precheck_target({"target": {"device": "android", "uiKind": "app"}}, [{"device": "android", "ui_kinds": ["web"]}])
+    assert precheck_target({"target": {"device": "android", "uiKind": "app"}}, [{"device": "android", "ui_kinds": ["web"]}]) == (
+        "这个 worker 不支持在 Android 应用上执行测试（它支持：Android 网页）。请改用支持该目标的引擎。")
 
 
 def test_timeout_over_session_limit_is_rejected_and_within_passes():
-    over = precheck_target({"target": {"device": "android", "uiKind": "web"}, "timeoutS": 9000}, DEVICE_TARGETS)
-    assert over is not None and "墙钟预算 9000 秒超过了 Android 网页的会话上限 8000 秒" in over and "--default-job-timeout" in over
-    assert "预算 1500.5 秒" in precheck_target({"target": {"device": "android", "uiKind": "web"}, "timeoutS": 1500.5}, [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}])
+    assert precheck_target({"target": {"device": "android", "uiKind": "web"}, "timeoutS": 9000}, DEVICE_TARGETS) == (
+        "这个 job 的墙钟预算 9000 秒超过了 Android 网页的会话上限 8000 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。")
+    assert precheck_target({"target": {"device": "android", "uiKind": "web"}, "timeoutS": 1500.5},
+                           [{"device": "android", "ui_kinds": ["web"], "max_session_s": 10}]) == (
+        "这个 job 的墙钟预算 1500.5 秒超过了 Android 网页的会话上限 10 秒。请调低这个 scope 的 @timeout 或 --default-job-timeout。")
     assert precheck_target({"target": {"device": "android", "uiKind": "web"}, "timeoutS": 8000}, DEVICE_TARGETS) is None
     assert precheck_target({"target": {"device": "android", "uiKind": "web"}}, DEVICE_TARGETS) is None  # 没带预算不比较
     assert precheck_target({"target": {"device": "desktop", "uiKind": "web"}, "timeoutS": 10 ** 9}, DEVICE_TARGETS) is None  # 桌面无上限
@@ -591,9 +593,10 @@ def _over_the_android_web_session_limit(budget: str) -> str:
 
 
 @pytest.mark.parametrize("timeout, expected", [
-    pytest.param("9e15", Refusal(_over_the_android_web_session_limit("9000000000000000"), "aw"), id="9e15"),
-    pytest.param("9007199254740993.0", Refusal(_over_the_android_web_session_limit("9007199254740992"), "aw"), id="9007199254740993.0"),
-    pytest.param("1e21", Refusal(_off_contract("timeoutS（job 墙钟预算）超过 2 的 53 次方"), "aw"), id="1e21"),
+    pytest.param("9e15", Refusal(message=_over_the_android_web_session_limit("9000000000000000"), scope_id="aw"), id="9e15"),
+    pytest.param("9007199254740993.0", Refusal(message=_over_the_android_web_session_limit("9007199254740992"), scope_id="aw"),
+                 id="9007199254740993.0"),
+    pytest.param("1e21", Refusal(message=_off_contract("timeoutS（job 墙钟预算）超过 2 的 53 次方"), scope_id="aw"), id="1e21"),
     pytest.param("8880", {**GOLDEN["android_web"], "timeoutS": 8880}, id="8880_equal_to_the_limit"),
     pytest.param("null", {**GOLDEN["android_web"], "timeoutS": None}, id="null"),
 ])

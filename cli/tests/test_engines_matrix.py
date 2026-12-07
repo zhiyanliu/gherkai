@@ -7,15 +7,13 @@ engines/midscene/src/worker/engines-matrix.test.mts 在 npm 测试里真起 Mids
 """
 from __future__ import annotations
 
-import json
-import os
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 from gherkai_runtime.compose import target_label
 from gherkai_runtime import names
+
+from _exits import json_doc, novaact_worker_exit
 
 REPO = Path(__file__).resolve().parents[2]
 MATRIX = REPO / "docs" / "user-guide" / "engines.md"
@@ -47,8 +45,9 @@ def expected_rows(caps: dict) -> list[dict]:
 
 
 def test_matrix_lists_exactly_the_two_engines():
-    """表里的引擎集合与产品的引擎集合相等：少一个引擎的行、或多出一个不存在的引擎名都失败。"""
-    assert {r["engine"] for r in matrix_rows()} == set(names.ENGINES)
+    """表里的引擎集合与产品的引擎集合相等：少一个引擎的行、或多出一个不存在的引擎名都失败。两边都与写出的两个引擎名相比，产品
+    增减引擎时这里同样失败。"""
+    assert ({r["engine"] for r in matrix_rows()}, names.ENGINES) == ({"novaact", "midscene"}, ("novaact", "midscene"))
 
 
 def test_matrix_target_names_are_the_product_labels():
@@ -60,15 +59,11 @@ def test_matrix_target_names_are_the_product_labels():
 
 
 def test_matrix_rows_for_novaact_match_the_worker_self_description():
-    """Nova 行逐行对照真子进程的自述（剥掉 NOVA_* / GHERKAI_* / AWS_* 等覆盖，取无覆盖时的默认值）。"""
-    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
-    env = {k: v for k, v in os.environ.items() if k in keep}
-    env["AWS_EC2_METADATA_DISABLED"] = "true"
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-                          capture_output=True, timeout=60, env=env)
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    caps = json.loads(proc.stdout.decode("utf-8"))
-    assert caps["engine"] == "novaact"
+    """Nova 行逐行对照真子进程的自述（只继承 `worker_env` 的几项，NOVA_* / GHERKAI_* / AWS_* 等覆盖都不带，取无覆盖时的默认值）。
+    自述是这张表的真值集：标准输出读成一份文档，由它推出应有的行，退出码与标准错误整份比。"""
+    got = novaact_worker_exit("--capabilities", timeout=60)
+    assert (got.code, got.err) == (0, "")
+    caps = json_doc(got.out).value
     documented = [r for r in matrix_rows() if r["engine"] == "novaact"]
     assert documented == expected_rows(caps), (
         "docs/user-guide/engines.md 的 Nova Act 行与 worker 自述不一致（多一行、少一行或值不符）：\n"

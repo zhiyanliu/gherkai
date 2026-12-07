@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
+from _exits import Raised, WorkerExit, outcome, process_exit
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github/scripts/release_notes.py"
@@ -53,30 +53,62 @@ def _mod():
 
 
 def test_section_extracts_exactly_one_version():
+    """节边界停在下一个 `## `（前后两节的条目不进来）；正文不含版本标题行（Release 页已用 tag 作标题），两端的空行去掉。"""
     m = _mod()
-    body = m.section(SAMPLE, "1.4.4")
-    assert "GPT-5.6 Terra" in body and "gherkai deploy" in body
-    assert "还没发的东西" not in body and "一条修复" not in body, "节边界要停在下一个 `## `"
-    assert not body.startswith("## ["), "正文不含版本标题行（Release 页已用 tag 作标题）"
+    assert outcome(m.section, SAMPLE, "1.4.4") == (
+        "### 变化\n"
+        "- Midscene 默认模型改为 GPT-5.6 Terra。\n"
+        "\n"
+        "### 升级须知\n"
+        "- 部署方须重新运行 `gherkai deploy`。"
+    )
 
 
 def test_section_missing_or_empty_is_an_error():
     m = _mod()
-    with pytest.raises(ValueError, match="没有版本 9.9.9"):
-        m.section(SAMPLE, "9.9.9")
-    with pytest.raises(ValueError, match="是空的"):
-        m.section(SAMPLE, "1.4.2")  # 只有小标题、没有条目
+    assert outcome(m.section, SAMPLE, "9.9.9") == Raised(
+        ValueError, "CHANGELOG 里没有版本 9.9.9 的节（需要一行 `## [9.9.9] - YYYY-MM-DD`）")
+    assert outcome(m.section, SAMPLE, "1.4.2") == Raised(  # 只有小标题、没有条目
+        ValueError, "CHANGELOG 里版本 1.4.2 的节是空的：至少写一条使用者可见的变化")
 
 
 def test_render_pins_links_to_the_tag():
+    """正文以 CHANGELOG 的节开头，接 footer；占位符全部替换，文档链接锁定 tag（不随 HEAD 变），装法与 skill 安装命令钉本版。"""
     m = _mod()
-    out = m.render(SAMPLE, FOOTER.read_text(encoding="utf-8"), "1.4.4", "zhiyanliu", "gherkai")
-    assert out.startswith("### 变化"), "正文以 CHANGELOG 节开头"
-    assert "{{" not in out, "占位符须全部替换"
-    assert "blob/v1.4.4/docs/user-guide/README.md" in out and "blob/v1.4.4/CHANGELOG.md" in out
-    assert "blob/HEAD/" not in out, "Release 正文的文档链接锁定 tag，不随 HEAD 漂"
-    assert "gherkai[local]==1.4.4" in out and "@gherkai/worker-midscene@1.4.4" in out
-    assert "github.com/zhiyanliu/gherkai/tree/v1.4.4/cli/gherkai_cli/skills/gherkai" in out, "Release 页的 skill 安装命令由渲染自动钉本版"
+    assert outcome(m.render, SAMPLE, FOOTER.read_bytes().decode("utf-8"), "1.4.4", "zhiyanliu", "gherkai") == (
+        "### 变化\n"
+        "- Midscene 默认模型改为 GPT-5.6 Terra。\n"
+        "\n"
+        "### 升级须知\n"
+        "- 部署方须重新运行 `gherkai deploy`。\n"
+        "\n"
+        "## 安装\n"
+        "\n"
+        "```bash\n"
+        "uv tool install 'gherkai[local]==1.4.4'          # CLI + 本机 Nova Act worker\n"
+        "npm i -g @gherkai/worker-midscene@1.4.4          # 本机 Midscene worker\n"
+        "uv tool install 'gherkai[deploy-aws]==1.4.4'     # 部署方：云端后端的部署命令\n"
+        "gherkai skill install                                  "
+        "# 让 AI agent 替你做：把 agent skill 装进项目（Claude Code；--agent codex / all）\n"
+        "npx skills add https://github.com/zhiyanliu/gherkai/tree/v1.4.4/cli/gherkai_cli/skills/gherkai -a claude-code -a codex   "
+        "# 不经 gherkai 命令的同一份\n"
+        "```\n"
+        "\n"
+        "worker 基础镜像（linux/amd64）：\n"
+        "`ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.4` · `ghcr.io/zhiyanliu/gherkai-worker-midscene:1.4.4`\n"
+        "\n"
+        "## 升级\n"
+        "\n"
+        "1. 部署方升级 CLI：`uv tool upgrade gherkai`（安装时带的 extras 沿用）。\n"
+        "2. 部署方立刻执行 `gherkai deploy --vpc <与上次相同的取值> --prefix <同前缀>`，让云端后端与 CLI 同版本。"
+        "这两步之间，只有这台刚升级的机器自己的提交与查询会被拒绝（以退出码 2 结束），属预期；团队其他成员不受影响。\n"
+        "3. 团队其他成员再升级各自的 CLI；在本机运行用例的人同时把 Midscene worker 升到同版本：`npm i -g @gherkai/worker-midscene@1.4.4`。"
+        "有自定义 worker 镜像 variant 的团队，从新版本的基础镜像重新构建后，用 `gherkai deploy push-worker` 推送一次。\n"
+        "\n"
+        "本版文档：https://github.com/zhiyanliu/gherkai/blob/v1.4.4/docs/user-guide/README.md\n"
+        "· 云端后端升级细节：https://github.com/zhiyanliu/gherkai/blob/v1.4.4/docs/user-guide/cloud-backend.md\n"
+        "· 完整变更历史：https://github.com/zhiyanliu/gherkai/blob/v1.4.4/CHANGELOG.md\n"
+    )
 
 
 SKILL_CMD = "npx skills add https://github.com/zhiyanliu/gherkai/tree/v{v}/cli/gherkai_cli/skills/gherkai -a claude-code -a codex"
@@ -84,19 +116,19 @@ SKILL_CMD = "npx skills add https://github.com/zhiyanliu/gherkai/tree/v{v}/cli/g
 
 def test_skill_install_tag_problems():
     m = _mod()
-    assert m.skill_install_tag_problems(SKILL_CMD.format(v="1.4.4"), "1.4.4", required=True) == []
-    stale = m.skill_install_tag_problems("x\n" + SKILL_CMD.format(v="1.4.3"), "1.4.4", required=True)
-    assert len(stale) == 1 and "第 2 行" in stale[0] and "v1.4.3" in stale[0] and "v1.4.4" in stale[0]
-    absent = m.skill_install_tag_problems("没有命令", "1.4.4", required=True)
-    assert len(absent) == 1 and "没有" in absent[0], "README 里丢了这条命令也要红"
-    assert m.skill_install_tag_problems("没有命令", "1.4.4", required=False) == [], "user guide 允许没有"
+    assert outcome(m.skill_install_tag_problems, SKILL_CMD.format(v="1.4.4"), "1.4.4", required=True) == []
+    assert outcome(m.skill_install_tag_problems, "x\n" + SKILL_CMD.format(v="1.4.3"), "1.4.4", required=True) == [
+        "第 2 行 skill 安装命令钉的是 v1.4.3，本版是 v1.4.4"]
+    assert outcome(m.skill_install_tag_problems, "没有命令", "1.4.4", required=True) == [
+        "没有 `npx skills add …/tree/v1.4.4/cli/gherkai_cli/skills/gherkai` 这条 skill 安装命令"], "README 里丢了这条命令也要红"
+    assert outcome(m.skill_install_tag_problems, "没有命令", "1.4.4", required=False) == [], "user guide 允许没有"
     placeholder = SKILL_CMD.replace("v{v}", "v<版本>")
-    assert m.skill_install_tag_problems(placeholder, "1.4.4", required=False) == [], "占位符不是具体版本，不算"
+    assert outcome(m.skill_install_tag_problems, placeholder, "1.4.4", required=False) == [], "占位符不是具体版本，不算"
     fork = SKILL_CMD.format(v="1.4.4").replace("zhiyanliu/gherkai", "someone/fork")
-    assert m.skill_install_tag_problems(fork, "1.4.4", required=True) == [], "owner / repo 不写死"
+    assert outcome(m.skill_install_tag_problems, fork, "1.4.4", required=True) == [], "owner / repo 不写死"
 
 
-def _check(tmp_path: Path, version: str, readme_tag: str, guide_tag: str | None = None) -> subprocess.CompletedProcess[str]:
+def _check(tmp_path: Path, version: str, readme_tag: str, guide_tag: str | None = None) -> WorkerExit:
     cl = tmp_path / "CHANGELOG.md"
     cl.write_text(SAMPLE, encoding="utf-8")
     readme = tmp_path / "README.md"
@@ -105,21 +137,26 @@ def _check(tmp_path: Path, version: str, readme_tag: str, guide_tag: str | None 
     guide.mkdir(exist_ok=True)
     (guide / "getting-started.md").write_text(SKILL_CMD.format(v=guide_tag) if guide_tag else SKILL_CMD.replace("v{v}", "v<版本>"),
                                               encoding="utf-8")
-    return subprocess.run([sys.executable, str(SCRIPT), "check", "--version", version, "--changelog", str(cl),
-                           "--readme", str(readme), "--user-guide", str(guide)], capture_output=True, text=True)
+    return process_exit([sys.executable, str(SCRIPT), "check", "--version", version, "--changelog", str(cl),
+                         "--readme", str(readme), "--user-guide", str(guide)])
 
 
 def test_cli_check_exit_codes(tmp_path: Path):
-    ok = _check(tmp_path, "1.4.4", readme_tag="1.4.4")
-    assert ok.returncode == 0, ok.stderr
-    bad = _check(tmp_path, "1.4.5", readme_tag="1.4.5")
-    assert bad.returncode == 1 and "::error::" in bad.stderr, "缺节必须非零退出并用 ::error:: 标注（gate 靠它红）"
-    stale = _check(tmp_path, "1.4.4", readme_tag="1.4.3")
-    assert stale.returncode == 1 and "v1.4.3" in stale.stderr and "README.md" in stale.stderr, "README 的 tag 忘了改要红"
-    missing = _check(tmp_path, "1.4.4", readme_tag="")
-    assert missing.returncode == 1 and "没有" in missing.stderr, "README 里没有这条命令要红"
-    guide_stale = _check(tmp_path, "1.4.4", readme_tag="1.4.4", guide_tag="1.4.2")
-    assert guide_stale.returncode == 1 and "getting-started.md" in guide_stale.stderr, "user guide 里带具体旧版本也要红"
+    readme = tmp_path / "README.md"
+    guide = tmp_path / "user-guide" / "getting-started.md"
+    pinned = "skill 安装命令没钉到本版 tag，发版前改成 v1.4.4："
+    assert _check(tmp_path, "1.4.4", readme_tag="1.4.4") == WorkerExit(
+        0, "CHANGELOG 有版本 1.4.4 的节；README 的 skill 安装命令钉 v1.4.4\n", "")
+    assert _check(tmp_path, "1.4.5", readme_tag="1.4.5") == WorkerExit(
+        1, "", "::error::CHANGELOG 里没有版本 1.4.5 的节（需要一行 `## [1.4.5] - YYYY-MM-DD`）\n"), \
+        "缺节必须非零退出并用 ::error:: 标注（gate 靠它红）"
+    assert _check(tmp_path, "1.4.4", readme_tag="1.4.3") == WorkerExit(
+        1, "", f"::error::{pinned}{readme}：第 4 行 skill 安装命令钉的是 v1.4.3，本版是 v1.4.4\n"), "README 的 tag 忘了改要红"
+    assert _check(tmp_path, "1.4.4", readme_tag="") == WorkerExit(
+        1, "", f"::error::{pinned}{readme}：没有 `npx skills add …/tree/v1.4.4/cli/gherkai_cli/skills/gherkai` 这条 skill 安装命令\n"), \
+        "README 里没有这条命令要红"
+    assert _check(tmp_path, "1.4.4", readme_tag="1.4.4", guide_tag="1.4.2") == WorkerExit(
+        1, "", f"::error::{pinned}{guide}：第 1 行 skill 安装命令钉的是 v1.4.2，本版是 v1.4.4\n"), "user guide 里带具体旧版本也要红"
 
 
 def test_repo_changelog_has_every_released_tag_and_unreleased():

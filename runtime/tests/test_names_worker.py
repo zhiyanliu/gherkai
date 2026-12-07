@@ -6,21 +6,23 @@
 """
 from __future__ import annotations
 
-import json
-import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from gherkai_runtime import names
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, WorkerExit, outcome, process_exit, typed  # noqa: E402
+
 
 # ---- ecr_repo_name == task_def_name（收拢曾散在 stack.py 注释与推送脚本内联副本里的那条规则）----
 def test_ecr_repo_name_is_task_def_name():
-    for prefix in ("gherkai-", "prod-", ""):
-        for engine in names.ENGINES:
-            assert names.ecr_repo_name(prefix, engine) == names.task_def_name(prefix, engine)
-    assert names.ecr_repo_name("prod-", "novaact") == "prod-novaact-worker"
+    got = [(names.ecr_repo_name(prefix, engine), names.task_def_name(prefix, engine))
+           for prefix in ("gherkai-", "prod-", "") for engine in names.ENGINES]
+    assert got == [(f"{prefix}{engine}-worker", f"{prefix}{engine}-worker")
+                   for prefix in ("gherkai-", "prod-", "") for engine in ("novaact", "midscene")]
 
 
 # ---- validate_variant：variant 名即 ECR 里的 tag，按 docker/ECR 的 tag 字符集与长度核、拒绝 `latest` ----
@@ -45,16 +47,14 @@ def test_validate_variant_returns_the_name_itself_as_the_tag(variant):
     "v" * 129,      # 超过 128 个字符
 ])
 def test_validate_variant_rejects_names_outside_the_tag_charset_and_length(variant):
-    with pytest.raises(ValueError) as e:
-        names.validate_variant(variant)
-    assert "variant 名不合法" in str(e.value) and "128" in str(e.value)
+    assert outcome(names.validate_variant, variant) == Raised(
+        ValueError, f"variant 名不合法：{variant!r}。variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、"
+                    "下划线、`.` 与 `-`，总长不超过 128 个字符。")
 
 
 def test_validate_variant_rejects_latest():
     """模板 revision 的镜像栏用 `<repo>:latest` 作占位，variant 不与占位同名。"""
-    with pytest.raises(ValueError) as e:
-        names.validate_variant("latest")
-    assert "`latest` 是保留名" in str(e.value)
+    assert outcome(names.validate_variant, "latest") == Raised(ValueError, "`latest` 是保留名，不能用作 variant 名，请换一个名字。")
 
 
 def test_variant_naming_takes_no_release_version():
@@ -72,7 +72,7 @@ def test_worker_ssm_keys():
     # 对应关系记录每个（引擎，variant）一条，根是 `worker-variant`（按路径列举用）
     assert names.WORKER_VARIANT_ROOT_KEY == "worker-variant"
     assert names.worker_variant_key("midscene", "base") == "worker-variant/midscene/base"
-    assert names.worker_variant_key("novaact", "login").startswith(names.WORKER_VARIANT_ROOT_KEY + "/")
+    assert names.worker_variant_key("novaact", "login") == "worker-variant/novaact/login"
     # 全路径落在 ADR 0033 已授的 /{prefix}backend/* 通配内
     assert names.ssm_path("gherkai-", names.worker_variant_key("novaact", "login")) == \
         "/gherkai-backend/worker-variant/novaact/login"
@@ -95,7 +95,7 @@ def test_state_worker_task_def_arns_attr_matches_ddb_writer():
     """
     from gherkai_core.adapters.run_store import ddb
 
-    assert names.STATE_WORKER_TASK_DEF_ARNS_ATTR == ddb._WORKER_TASK_DEF_ARNS_ATTR
+    assert (names.STATE_WORKER_TASK_DEF_ARNS_ATTR, ddb._WORKER_TASK_DEF_ARNS_ATTR) == ("worker_task_def_arns", "worker_task_def_arns")
 
 
 def test_engine_names_match_the_closed_set_in_core():
@@ -103,7 +103,7 @@ def test_engine_names_match_the_closed_set_in_core():
     逐项相同、次序相同：任何一边加减引擎而另一边没有跟上，这里失败。"""
     from gherkai_core import model
 
-    assert names.ENGINES == model.ENGINES
+    assert typed((names.ENGINES, model.ENGINES)) == (("novaact", "midscene"), ("novaact", "midscene"))
 
 
 def test_importing_names_loads_neither_core_nor_boto3():
@@ -113,9 +113,7 @@ def test_importing_names_loads_neither_core_nor_boto3():
     code = ("import json, sys\n"
             "import gherkai_runtime.names\n"
             "print(json.dumps(sorted(m for m in sys.modules if m.partition('.')[0] in ('gherkai_core', 'boto3', 'botocore'))))\n")
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == []
+    assert process_exit([sys.executable, "-c", code]) == WorkerExit(0, "[]\n", "")
 
 
 def test_status_group_names_match_ddb_writer():
@@ -124,10 +122,11 @@ def test_status_group_names_match_ddb_writer():
     from gherkai_core.adapters.run_store import ddb
     from gherkai_core.model import TERMINAL_STATUSES, Status
 
-    assert names.STATE_STATUS_GROUP_ATTR == ddb._STATUS_GROUP_ATTR
-    assert {ddb.status_group(Status.PENDING), ddb.status_group(Status.RUNNING)} == {names.STATUS_GROUP_LIVE}
-    assert {ddb.status_group(s) for s in TERMINAL_STATUSES} == {s.value for s in TERMINAL_STATUSES}
-    assert names.STATUS_GROUP_LIVE not in {s.value for s in Status}
+    assert (names.STATE_STATUS_GROUP_ATTR, ddb._STATUS_GROUP_ATTR, names.STATUS_GROUP_LIVE) == ("status_group", "status_group", "live")
+    assert typed(({s.value: ddb.status_group(s) for s in Status}, {s.value for s in TERMINAL_STATUSES})) == (
+        {"pending": "live", "running": "live",
+         "passed": "passed", "failed": "failed", "error": "error", "skipped": "skipped", "aborted": "aborted"},
+        {"passed", "failed", "error", "skipped", "aborted"})
 
 
 def test_runs_item_type_names_match_ddb_writer():
@@ -135,5 +134,5 @@ def test_runs_item_type_names_match_ddb_writer():
     逐字一致（ADR 0033 资源清单 13.）。不一致时过滤与分辨认不出任何一条 STATE 的新建，run 不被冷启动。"""
     from gherkai_core.adapters.run_store import ddb
 
-    assert names.RUNS_ITEM_TYPE_ATTR == ddb._ITEM_TYPE_ATTR
-    assert names.RUNS_STATE_ITEM == ddb._STATE
+    assert (names.RUNS_ITEM_TYPE_ATTR, ddb._ITEM_TYPE_ATTR, names.RUNS_STATE_ITEM, ddb._STATE) == (
+        "item_type", "item_type", "STATE", "STATE")

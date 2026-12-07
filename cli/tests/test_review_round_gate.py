@@ -9,25 +9,35 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import subprocess
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
 from _doc_rules import REPO
+from _exits import WorkerExit, json_doc, process_exit
 
 HOOK = REPO / ".claude" / "hooks" / "review-round-gate.sh"
 SETTINGS = REPO / ".claude" / "settings.json"
 
 
-def _gate(stdin: str, project: Path, path_prefix: str = "", path: str | None = None) -> subprocess.CompletedProcess:
+def _gate(stdin: str, project: Path, path_prefix: str = "", path: str | None = None) -> WorkerExit:
     env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project),
            "PATH": path if path is not None else f"{path_prefix}{os.environ.get('PATH', '')}"}
-    return subprocess.run(["/bin/bash", str(HOOK)], input=stdin, env=env, capture_output=True, text=True)
+    return process_exit(["/bin/bash", str(HOOK)], stdin=stdin, env=env)
 
 
-def _run(command: str, project: Path, **extra) -> subprocess.CompletedProcess:
+def _run(command: str, project: Path, **extra) -> WorkerExit:
     return _gate(json.dumps({"tool_input": {"command": command, **extra}}), project)
+
+
+# 拦下时标准错误上的整段说明
+_BLOCKED = ("复核轮闸门：复核轮经 tools/codex_review.py 送出，它在执行时检查简报并固定只读沙箱。用法：\n"
+            "  首轮：uv run python tools/codex_review.py --round first --brief <简报> --out <输出文件> [--model <模型>]"
+            " [--effort <推理强度>]\n"
+            "  后续轮：uv run python tools/codex_review.py --round followup --brief <简报> --out <输出文件> [--resume <会话 id>]"
+            " [--model <模型>] [--effort <推理强度>]\n"
+            "简报的写法见 docs/ai-eng/peer-review.md 第三、四节，Codex CLI 上的做法见第五节；本会话上下文压缩之后没有读过它的，先读再送。\n")
 
 
 @pytest.mark.parametrize("command", [
@@ -51,10 +61,7 @@ def _run(command: str, project: Path, **extra) -> subprocess.CompletedProcess:
     "( nohup /opt/codex/bin/codex exec -o out - < brief.md > log 2>&1 & )",
 ])
 def test_direct_call_at_the_start_is_blocked(tmp_path, command):
-    proc = _run(command, tmp_path)
-    assert proc.returncode == 2, proc.stderr
-    assert proc.stdout == ""
-    assert "tools/codex_review.py" in proc.stderr
+    assert _run(command, tmp_path) == WorkerExit(2, "", _BLOCKED)
 
 
 @pytest.mark.parametrize("command", [
@@ -93,25 +100,16 @@ def test_direct_call_at_the_start_is_blocked(tmp_path, command):
     "uv run python tools/codex_review.py --round first --brief brief.md --out out.md",
 ])
 def test_other_forms_pass(tmp_path, command):
-    proc = _run(command, tmp_path)
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stderr == "" and proc.stdout == ""
+    assert _run(command, tmp_path) == WorkerExit(0, "", "")
 
 
 def test_block_message_points_to_the_sending_tool_and_the_guide(tmp_path):
-    proc = _run("codex exec -o out - < brief.md", tmp_path)
-    assert proc.returncode == 2
-    assert "复核轮经 tools/codex_review.py 送出，它在执行时检查简报并固定只读沙箱" in proc.stderr
-    assert "uv run python tools/codex_review.py --round first --brief <简报> --out <输出文件> [--model" in proc.stderr
-    assert ("uv run python tools/codex_review.py --round followup --brief <简报> --out <输出文件> [--resume <会话 id>]"
-            in proc.stderr)
-    assert "docs/ai-eng/peer-review.md 第三、四节" in proc.stderr and "上下文压缩之后" in proc.stderr
+    assert _run("codex exec -o out - < brief.md", tmp_path) == WorkerExit(2, "", _BLOCKED)
 
 
 def test_only_the_command_is_checked_not_the_whole_input(tmp_path):
     """shell 的预筛看整段 JSON；判定只看 tool_input.command。"""
-    proc = _run("git status", tmp_path, description="codex exec 复核")
-    assert proc.returncode == 0 and proc.stderr == "" and proc.stdout == ""
+    assert _run("git status", tmp_path, description="codex exec 复核") == WorkerExit(0, "", "")
 
 
 @pytest.mark.parametrize("stdin", [
@@ -122,8 +120,7 @@ def test_only_the_command_is_checked_not_the_whole_input(tmp_path):
     '{"tool_input": "codex exec -"}',
 ])
 def test_empty_or_malformed_input_passes(tmp_path, stdin):
-    proc = _gate(stdin, tmp_path)
-    assert proc.returncode == 0 and proc.stderr == "" and proc.stdout == ""
+    assert _gate(stdin, tmp_path) == WorkerExit(0, "", "")
 
 
 def _python_stub(tmp_path: Path, body: str) -> str:
@@ -146,18 +143,18 @@ def _python_stub(tmp_path: Path, body: str) -> str:
 def test_other_commands_do_not_start_python(tmp_path, command, started):
     record = tmp_path / "python-called"
     prefix = _python_stub(tmp_path, f"touch {shlex.quote(str(record))}")
-    _gate(json.dumps({"tool_input": {"command": command}}), tmp_path, path_prefix=prefix)
-    assert record.exists() == started
+    got = _gate(json.dumps({"tool_input": {"command": command}}), tmp_path, path_prefix=prefix)
+    assert (got, record.exists()) == (WorkerExit(0, "", ""), started)
 
 
 def test_missing_python_passes_silently(tmp_path):
     """PATH 里没有 python3 时直接放行，不报「找不到命令」。"""
     bin_dir = tmp_path / "bin-no-python"
     bin_dir.mkdir()
-    (bin_dir / "cat").symlink_to(subprocess.run(["sh", "-c", "command -v cat"], capture_output=True,
-                                                text=True, check=True).stdout.strip())
-    proc = _gate(json.dumps({"tool_input": {"command": "codex exec -"}}), tmp_path, path=str(bin_dir))
-    assert proc.returncode == 0 and proc.stderr == "" and proc.stdout == ""
+    cat = shutil.which("cat")
+    assert cat is not None, "前提：PATH 上有 cat"
+    (bin_dir / "cat").symlink_to(cat)
+    assert _gate(json.dumps({"tool_input": {"command": "codex exec -"}}), tmp_path, path=str(bin_dir)) == WorkerExit(0, "", "")
 
 
 def test_script_error_passes_with_a_hint(tmp_path):
@@ -166,12 +163,10 @@ def test_script_error_passes_with_a_hint(tmp_path):
     marker = tmp_path / "failed-once"
     prefix = _python_stub(tmp_path, f'if [ ! -e {shlex.quote(str(marker))} ]; then touch {shlex.quote(str(marker))}; '
                                     'echo "Traceback: boom" >&2; exit 1; fi')
-    proc = _gate(json.dumps({"tool_input": {"command": "codex exec -"}}), tmp_path, path_prefix=prefix)
-    assert proc.returncode == 0 and proc.stderr == ""
-    context = json.loads(proc.stdout)["hookSpecificOutput"]
-    assert context["hookEventName"] == "PreToolUse"
-    assert "没能完成检查（退出码 1）" in context["additionalContext"] and "未经检查" in context["additionalContext"]
-    assert "Traceback: boom" in context["additionalContext"]
+    got = _gate(json.dumps({"tool_input": {"command": "codex exec -"}}), tmp_path, path_prefix=prefix)
+    assert (got.code, json_doc(got.out), got.err) == (0, {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "additionalContext": "复核轮闸门这次没能完成检查（退出码 1），本次调用不阻断，未经检查：Traceback: boom"}}, "")
 
 
 def test_registered_after_commit_gate_with_timeout():

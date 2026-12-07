@@ -1,7 +1,6 @@
 """人读呈现件（ADR 0047）的单测：对齐、不折断标识、无 ANSI、颜色开关、标记不解析、写不出的字符在排版之前转义。排版细节只在这里锁，
 其它测试只断言内容。"""
 import io
-import re
 import sys
 import unicodedata
 from datetime import datetime, timedelta, timezone
@@ -20,18 +19,31 @@ def test_cjk_headers_and_ascii_cells_align_by_display_width():
     text = render_table(["variant", "推送时间", "revision"],
                         [["base", "2026-09-29 14:26:03", "vfy-novaact-worker:27"], ["demo", "2026-09-29 15:09:14", "vfy-novaact-worker:28"]],
                         width=120)
-    lines = text.splitlines()
-    assert len({_shown(l) for l in lines}) == 1, lines   # 每行显示宽度相同：中文表头按两格计
-    assert "推送时间" in text and "vfy-novaact-worker:28" in text
+    # 每行显示宽度相同：中文表头按两格计
+    assert text == ("╭─────────┬─────────────────────┬───────────────────────╮\n"
+                    "│ variant │ 推送时间            │ revision              │\n"
+                    "├─────────┼─────────────────────┼───────────────────────┤\n"
+                    "│ base    │ 2026-09-29 14:26:03 │ vfy-novaact-worker:27 │\n"
+                    "│ demo    │ 2026-09-29 15:09:14 │ vfy-novaact-worker:28 │\n"
+                    "╰─────────┴─────────────────────┴───────────────────────╯")
 
 
 def test_identifier_columns_never_fold_but_wrap_columns_do():
     sid = "features/checkout_flow_long_name.feature:120:45"
     text = render_table(["scope_id", "说明"], [[sid, "很长的说明" * 12]], wrap=[1], width=70)
-    assert sid in text                                    # 标识列整条在同一行
-    lines = text.splitlines()
-    assert sum(1 for l in lines if "说明" in l and "scope_id" not in l) > 1   # 说明列在格内折成多行
-    assert all(_shown(l) <= 70 for l in lines), lines     # 折的是说明列，整表仍守住宽度
+    # 标识列整条在同一行，说明列在格内折成多行；折的是说明列，整表仍守住宽度
+    assert text == ("╭─────────────────────────────────────────────────┬──────────────────╮\n"
+                    "│ scope_id                                        │ 说明             │\n"
+                    "├─────────────────────────────────────────────────┼──────────────────┤\n"
+                    "│ features/checkout_flow_long_name.feature:120:45 │ 很长的说明很长的 │\n"
+                    "│                                                 │ 说明很长的说明很 │\n"
+                    "│                                                 │ 长的说明很长的说 │\n"
+                    "│                                                 │ 明很长的说明很长 │\n"
+                    "│                                                 │ 的说明很长的说明 │\n"
+                    "│                                                 │ 很长的说明很长的 │\n"
+                    "│                                                 │ 说明很长的说明很 │\n"
+                    "│                                                 │ 长的说明         │\n"
+                    "╰─────────────────────────────────────────────────┴──────────────────╯")
 
 
 def test_identifier_columns_stay_whole_when_they_do_not_fit_the_width():
@@ -58,9 +70,14 @@ def test_identifier_columns_stay_whole_when_they_do_not_fit_the_width():
 def test_a_table_that_fits_keeps_the_given_width():
     """放得下时照给的宽度排：标识列整条在，折行列用掉余下的宽度，整表不超过给的宽度。"""
     text = render_table(["scope_id", "说明"], [["a.feature:3", "说明" * 40]], wrap=[1], width=60)
-    lines = text.splitlines()
-    assert "a.feature:3" in text and all(_shown(l) <= 60 for l in lines), lines
-    assert sum(1 for l in lines if "说明说明" in l) > 1
+    assert text == ("╭─────────────┬────────────────────────────────────────────╮\n"
+                    "│ scope_id    │ 说明                                       │\n"
+                    "├─────────────┼────────────────────────────────────────────┤\n"
+                    "│ a.feature:3 │ 说明说明说明说明说明说明说明说明说明说明说 │\n"
+                    "│             │ 明说明说明说明说明说明说明说明说明说明说明 │\n"
+                    "│             │ 说明说明说明说明说明说明说明说明说明说明说 │\n"
+                    "│             │ 明说明说明说明说明说明说明说明说明         │\n"
+                    "╰─────────────┴────────────────────────────────────────────╯")
 
 
 @pytest.mark.parametrize("width", [60, 61])
@@ -125,26 +142,42 @@ def test_wide_headers_of_a_table_without_wrap_columns_stay_whole(width):
 
 
 def test_no_ansi_when_stdout_is_not_a_tty_and_none_shows_dash():
-    text = render_table(["a", "b"], [["x", None]], width=80)
-    assert "\x1b[" not in text
-    assert re.search(r"│\s*-\s*│", text), text
+    assert render_table(["a", "b"], [["x", None]], width=80) == ("╭───┬───╮\n"
+                                                                "│ a │ b │\n"
+                                                                "├───┼───┤\n"
+                                                                "│ x │ - │\n"
+                                                                "╰───┴───╯")
 
 
 def test_markup_and_emoji_codes_in_user_text_render_literally():
     text = render_table(["step"], [['[red]Then[/] :smile: [link=http://x]y[/link]']], width=200)
-    assert "[red]Then[/] :smile: [link=http://x]y[/link]" in text
-    tree = TreeNode("[bold]根[/bold]"); tree.add("[0] Given \"http://a\"")
-    out = render_tree(tree)
-    assert "[bold]根[/bold]" in out and '[0] Given "http://a"' in out
+    root = TreeNode("[bold]根[/bold]"); root.add("[0] Given \"http://a\"")
+    assert (text, render_tree(root)) == (
+        ("╭──────────────────────────────────────────────╮\n"
+         "│ step                                         │\n"
+         "├──────────────────────────────────────────────┤\n"
+         "│ [red]Then[/] :smile: [link=http://x]y[/link] │\n"
+         "╰──────────────────────────────────────────────╯"),
+        ("[bold]根[/bold]\n"
+         '└── [0] Given "http://a"'))
 
 
 def test_color_is_emitted_when_enabled_and_absent_when_disabled(monkeypatch):
     monkeypatch.setattr(textui, "use_color", lambda: True)
     colored = render_table(["状态"], [[textui.status_text("passed")]], width=40)
-    assert "\x1b[" in colored and "passed" in re.sub(r"\x1b\[[0-9;]*m", "", colored)   # 去掉颜色后文字完整
     monkeypatch.setattr(textui, "use_color", lambda: False)
     plain = render_table(["状态"], [[textui.status_text("passed")]], width=40)
-    assert "\x1b[" not in plain and "passed" in plain
+    assert (colored, plain) == (
+        ("╭────────╮\n"
+         "│ 状态   │\n"
+         "├────────┤\n"
+         "│ \x1b[32mpassed\x1b[0m │\n"
+         "╰────────╯"),
+        ("╭────────╮\n"
+         "│ 状态   │\n"
+         "├────────┤\n"
+         "│ passed │\n"
+         "╰────────╯"))
 
 
 def test_use_color_policy(monkeypatch):
@@ -165,17 +198,34 @@ def test_use_color_policy(monkeypatch):
     monkeypatch.setenv("FORCE_COLOR", "1")
     assert textui.use_color() is True                       # 非终端但 FORCE_COLOR：上色（如 | less -R）
     monkeypatch.delenv("FORCE_COLOR")
-    assert textui.output_width() == textui.NO_WRAP_WIDTH   # 非终端：表格不折行
+    assert textui.output_width() == 100_000   # 非终端：表格不折行
 
 
-def test_tree_has_guide_lines_and_keeps_long_lines_unwrapped():
+class _Stdout:
+    """换上的标准输出：声明 UTF-8 编码，按给出的参数报告自己是不是终端。"""
+
+    encoding = "utf-8"
+
+    def __init__(self, tty: bool) -> None:
+        self._tty = tty
+
+    def isatty(self) -> bool:
+        return self._tty
+
+
+@pytest.mark.parametrize("tty, width", [(False, 100_000), (True, 80)], ids=["not-a-tty", "tty-80-columns"])
+def test_tree_has_guide_lines_and_keeps_long_lines_unwrapped(monkeypatch, tty, width):
+    """树在任何时候都不折行：标准输出不是终端时，与是 80 列的终端时（表格在那里按 80 列排），长行都保持一行。"""
+    monkeypatch.undo()   # 撤销共用环境固定的关色与表格宽度，按真实的取法
+    monkeypatch.setattr(sys, "stdout", _Stdout(tty))
+    monkeypatch.setenv("COLUMNS", "80"); monkeypatch.setenv("LINES", "24")
+    monkeypatch.setenv("NO_COLOR", "1")   # 只看排版：终端上同样不上色
     root = TreeNode("运行结果")
     job = root.add("job 'a': passed")
     job.add("原因: " + "很长的原因" * 60)
-    text = render_tree(root)
-    assert "└── job 'a': passed" in text
-    assert "原因: " + "很长的原因" * 60 in text      # 不折行：长行保持一行
-    assert "\x1b[" not in text
+    assert (textui.output_width(), render_tree(root)) == (width, ("运行结果\n"
+                                                                  "└── job 'a': passed\n"
+                                                                  "    └── 原因: " + "很长的原因" * 60))   # 不折行：长行保持一行
 
 
 @pytest.fixture

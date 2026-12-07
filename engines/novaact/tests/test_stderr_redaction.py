@@ -4,7 +4,7 @@
 run_scope 的 `log()`、未捕获异常的 fatal 出口（traceback 写出前）、ArtifactUploader 的 `_log`。云端没有 core 的转发层，
 worker 的 stderr 原样进 CloudWatch，所以脱敏要在 worker 写出的那一刻完成。Nova Act SDK 自己写的 stdout / stderr 不经这些出口。
 
-样本取用例表里输入与期望不同的条目（即带凭据的输入）：出口写出的文字要含期望的脱敏结果、不含原始输入。另有一条静态差集：
+样本取用例表里输入与期望不同的条目（即带凭据的输入）：出口写出的整段文字与期望相等，样本所在的位置是用例表里的脱敏结果。另有一条静态差集：
 包内能写到 stderr 的出口只能是上面三处，且每处自己调用 `redact_secrets`；新加的出口只要用的是静态差集一节开头注释所列的写法
 就会被判出。静态检查只核对能直接解析到的引用，已知无法识别的写法列在那段注释里，不穷尽。出口按模块路径加类名与函数名标识，
 类里同名的方法不并入模块级的函数。
@@ -14,9 +14,8 @@ from __future__ import annotations
 import ast
 import functools
 import json
-import os
+import re
 import signal
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,8 +24,11 @@ import pytest
 
 import gherkai_worker_novaact.run_scope as rs
 from gherkai_worker_novaact.lib import artifact_upload
-from gherkai_worker_novaact.lib.redact import SECRET_MASK, redact_secrets
-from gherkai_worker_novaact.user_steps import EX_STEPS_LOAD
+from gherkai_worker_novaact.lib.redact import redact_secrets
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import (CallExit, Exit, WorkerExit, call_exit, main_exit, matching_text, novaact_worker_exit,  # noqa: E402
+                    process_exit, typed, worker_env)
 
 _FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "redaction-cases.json"
 CASES = [tuple(c) for c in json.loads(_FIXTURE.read_text(encoding="utf-8"))["cases"]]
@@ -34,11 +36,6 @@ SECRET_CASES = [(i, e) for i, e in CASES if i != e]
 # 参数化的用例名取它在用例表里的序号（原文很长、还带控制字符，不适合当用例名）
 _SECRET_PARAMS = [pytest.param(i, e, id=f"case{n}") for n, (i, e) in enumerate(CASES) if i != e]
 _PKG = Path(rs.__file__).resolve().parent
-
-
-def _assert_redacted(out: str, raw: str, expected: str) -> None:
-    assert expected in out, f"应写出脱敏后的 {expected!r}，实际 {out!r}"
-    assert raw not in out, f"不应写出原始输入 {raw!r}，实际 {out!r}"
 
 
 def _plain(sample: str) -> bool:
@@ -50,6 +47,14 @@ def _sample(pred) -> tuple[str, str]:
     return next((i, e) for i, e in SECRET_CASES if i.startswith("https://") and _plain(i) and pred(i))
 
 
+def _hidden_parts(raw: str, masked: str) -> list[str]:
+    """用例表里一条样本被盖住的各段：脱敏结果里每个 `***` 在原始输入里对应的那段文字，按出现的先后。"""
+    pattern = "(.+?)".join(re.escape(piece) for piece in masked.split("***"))
+    found = re.fullmatch(pattern, raw)
+    assert found, (raw, masked)
+    return list(found.groups())
+
+
 def test_secret_samples_cover_all_three_rules():
     """防止样本被筛空后出口用例全部空转。"""
     assert any("@" in i for i, _ in SECRET_CASES), "userinfo 样本"
@@ -58,43 +63,37 @@ def test_secret_samples_cover_all_three_rules():
 
 
 @pytest.mark.parametrize(("raw", "expected"), _SECRET_PARAMS)
-def test_log_redacts_before_writing_stderr(raw, expected, capsys):
-    rs.log(f"worker: {raw}")
-    out = capsys.readouterr().err
-    assert out.startswith("worker: ") and out.endswith("\n"), out
-    _assert_redacted(out, raw, expected)
+def test_log_redacts_before_writing_stderr(raw, expected):
+    """run_scope 的 `log` 写出的恰是那一行：前缀照原样，样本换成用例表里的脱敏结果，以换行结尾；标准输出为空。"""
+    assert call_exit(rs.log, f"worker: {raw}") == CallExit(None, "", f"worker: {expected}\n")
 
 
-def test_log_call_site_release_failure_message_is_redacted(capsys):
-    """真实调用点：释放出错那一行把异常文本原样拼进日志，凭据要在写出时被盖住。"""
+def test_log_call_site_release_failure_message_is_redacted():
+    """真实调用点：释放出错那一行把异常文本原样拼进日志，凭据要在写出时被盖住。释放的那一步记为失败（返回 False），标准错误恰是这一行。"""
     raw, expected = _sample(lambda i: "/remote-endpoint/" in i)
     session = rs._BrowserSession(region="us-east-1", logs_dir=None, sink=None, scope_id="s1", request_name="n")
 
     def boom():
         raise RuntimeError(f"连接被关闭：{raw}")
 
-    assert session._step("AgentCore 会话", boom) is False
-    out = capsys.readouterr().err
-    assert "释放出错" in out, out
-    _assert_redacted(out, raw, expected)
+    assert typed(call_exit(session._step, "AgentCore 会话", boom)) == CallExit(
+        False, "", f"worker: AgentCore 会话释放出错（退出码将为 1）：RuntimeError: 连接被关闭：{expected}\n")
 
 
-def test_steps_dir_load_failure_line_is_redacted(monkeypatch, capsys):
-    """main() 的 steps 加载失败行：目录路径取自 GHERKAI_STEPS_DIR，路径里带设备端点令牌与隧道令牌参数。"""
+def test_steps_dir_load_failure_line_is_redacted(monkeypatch):
+    """main() 的 steps 加载失败行：目录路径取自 GHERKAI_STEPS_DIR，路径里带设备端点令牌与隧道令牌参数。以 2 退出、标准输出为空，标准错误
+    恰是这一行，路径里的两个令牌换成用例表里脱敏之后的写法。"""
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)  # main() 会装 fatal 出口，测试结束还原
-    endpoint, _ = _sample(lambda i: "/remote-endpoint/" in i)
-    query, _ = _sample(lambda i: "&gherkai_tunnel_token=" in i)
+    endpoint, endpoint_masked = _sample(lambda i: "/remote-endpoint/" in i)
+    query, query_masked = _sample(lambda i: "&gherkai_tunnel_token=" in i)
     steps_dir = endpoint.split("amazonaws.com", 1)[1] + "/" + query.rsplit("/", 1)[1]  # 不存在的目录；不含 :// 免得被路径归一化
+    masked = endpoint_masked.split("amazonaws.com", 1)[1] + "/" + query_masked.rsplit("/", 1)[1]
     monkeypatch.setenv("GHERKAI_STEPS_DIR", steps_dir)
-    assert rs.main() == EX_STEPS_LOAD
-    out = capsys.readouterr().err
-    assert "steps 目录不存在" in out, out
-    _assert_redacted(out, steps_dir, redact_secrets(steps_dir))
-    assert f"/remote-endpoint/{SECRET_MASK}" in out and f"gherkai_tunnel_token={SECRET_MASK}" in out, out
+    assert main_exit(rs.main, []) == Exit(2, "", f"worker: steps 目录不存在或不是目录：{masked}（GHERKAI_STEPS_DIR 指向它）\n")
 
 
 @pytest.mark.parametrize(("raw", "expected"), _SECRET_PARAMS)
-def test_fatal_hook_redacts_traceback(raw, expected, capsys):
+def test_fatal_hook_redacts_traceback(raw, expected):
     """未捕获异常的 traceback 整段经脱敏：消息与被链接的上游异常里的凭据都被盖住，traceback 的结构照旧。"""
     try:
         try:
@@ -102,47 +101,61 @@ def test_fatal_hook_redacts_traceback(raw, expected, capsys):
         except OSError as inner:
             raise RuntimeError(f"worker 失败：{raw}") from inner
     except RuntimeError as e:
-        rs._redacting_excepthook(type(e), e, e.__traceback__)
-    out = capsys.readouterr().err
-    assert out.startswith("Traceback (most recent call last):"), out
-    assert "OSError: 上游：" in out and "RuntimeError: worker 失败：" in out, out
-    assert out.count(expected) >= 2, out
-    assert raw not in out, out
+        error = e
+    got = call_exit(rs._redacting_excepthook, type(error), error, error.__traceback__)
+    # 两帧的行号取自两个异常各自的回溯：它们随本文件的排版而变
+    assert got == CallExit(None, "", (
+        "Traceback (most recent call last):\n"
+        f'  File "{__file__}", line {error.__cause__.__traceback__.tb_lineno}, in test_fatal_hook_redacts_traceback\n'
+        '    raise OSError(f"上游：{raw}")\n'
+        f"OSError: 上游：{expected}\n"
+        "\n"
+        "The above exception was the direct cause of the following exception:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        f'  File "{__file__}", line {error.__traceback__.tb_lineno}, in test_fatal_hook_redacts_traceback\n'
+        '    raise RuntimeError(f"worker 失败：{raw}") from inner\n'
+        f"RuntimeError: worker 失败：{expected}\n"))
 
 
 def test_main_installs_fatal_hook(monkeypatch):
-    """fatal 出口在 main() 第一步装上：三条入口（python -m、console script、直接运行模块）都经 main()。"""
+    """fatal 出口在 main() 第一步装上：三条入口（python -m、console script、直接运行模块）都经 main()。steps 目录不存在时以 2 退出，
+    之后进程的 excepthook 是脱敏的那一个。"""
     monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
     monkeypatch.setenv("GHERKAI_STEPS_DIR", "/nonexistent-gherkai-steps-dir")
-    assert rs.main() == EX_STEPS_LOAD
-    assert sys.excepthook is rs._redacting_excepthook
+    assert (main_exit(rs.main, []), sys.excepthook) == (
+        Exit(2, "", "worker: steps 目录不存在或不是目录：/nonexistent-gherkai-steps-dir（GHERKAI_STEPS_DIR 指向它）\n"),
+        rs._redacting_excepthook)
 
 
 def test_fatal_from_real_entry_is_redacted():
     """真入口子进程：未捕获异常由解释器交给 sys.excepthook 写出，这是进程级行为，进程内单测看不到。
 
     取一个不碰 AWS 的启动期失败：JOB_S3_URI 不是 s3:// 地址时读 job 即抛出，异常文本原样带着这个值。三个样本（userinfo、签名参数、
-    设备端点令牌）以空格拼接，各自的脱敏结果互不影响（前提先核）。"""
+    设备端点令牌）以空格拼接，各自的脱敏结果互不影响（前提先核）。以 1 退出、标准输出为空，标准错误是一段回溯，末行是读 job 的那一句，
+    三个样本都是脱敏之后的写法。"""
     picks = [_sample(lambda i: "@" in i),
              _sample(lambda i: "x-amz-signature=" in i.lower()),
              _sample(lambda i: "/remote-endpoint/" in i)]
     raw = " ".join(i for i, _ in picks)
-    assert redact_secrets(raw) == " ".join(e for _, e in picks)
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("GHERKAI_", "EVENTS_", "ARTIFACT_", "JOB_")) and k != "RUN_ID"}
-    env["JOB_S3_URI"] = raw
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact"], stdin=subprocess.DEVNULL,
-                          capture_output=True, text=True, env=env, timeout=120)
-    assert proc.returncode == 1, proc.stderr
-    assert "Traceback (most recent call last):" in proc.stderr and "ValueError: JobSource" in proc.stderr, proc.stderr
-    for sample, expected in picks:
-        _assert_redacted(proc.stderr, sample, expected)
-    assert "u1:p1" not in proc.stderr and "deadbeef" not in proc.stderr and "abcDEF123xyz" not in proc.stderr
+    masked = " ".join(e for _, e in picks)
+    assert redact_secrets(raw) == masked
+    got = novaact_worker_exit(env=worker_env(JOB_S3_URI=raw))
+    # 回溯里的各帧是生产代码的路径、行号与源码，随源码而变、用例固定不了，按要素比：首行与末行整句相等，其间是一个以上的帧，每帧是
+    # `  File "路径", line 行号, in 函数名` 一行，接零到多行四格缩进的源码行与插入符行；这些行都不含样本里被盖住的任何一段凭据（每段
+    # 由样本的输入与它的脱敏结果对比得出）
+    hidden = [part for i, e in picks for part in _hidden_parts(i, e)]
+    assert hidden == ["u1:p1", "AKIAX%2F20260101%2Fus-east-1%2Fs3%2Faws4_request", "deadbeef", "abcDEF123xyz"]
+    clean = rf"(?!.*(?:{'|'.join(re.escape(part) for part in hidden)}))"
+    assert typed(got) == WorkerExit(1, "", matching_text(
+        r"Traceback \(most recent call last\):\n"
+        rf'(?:{clean}  File "[^"\n]+", line \d+, in [^\n]+\n(?:{clean}    [^\n]*\n)*)+'
+        + re.escape(f"ValueError: JobSource: JOB_S3_URI 须为 s3:// URI，得到 {masked!r}\n")))
 
 
 def test_fatal_hook_keeps_the_keyboard_interrupt_exit():
     """未捕获的 KeyboardInterrupt 经钩子后仍按 SIGINT 结束（与解释器缺省一致），被链接的上游异常里的凭据仍被脱敏处理。
-    退出方式是解释器的真实行为，进程内单测看不到，所以起真子进程。"""
+    退出方式是解释器的真实行为，进程内单测看不到，所以起真子进程。标准输出为空，标准错误是解释器缺省写法的两段回溯。"""
     raw, expected = _sample(lambda i: "@" in i)
     code = ("import os, sys\n"
             "from gherkai_worker_novaact.run_scope import _redacting_excepthook\n"
@@ -151,17 +164,24 @@ def test_fatal_hook_keeps_the_keyboard_interrupt_exit():
             "    raise RuntimeError(os.environ['GHERKAI_TEST_SAMPLE'])\n"
             "except RuntimeError:\n"
             "    raise KeyboardInterrupt()\n")
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "GHERKAI_TEST_SAMPLE": raw})
-    assert proc.returncode == -signal.SIGINT, proc.stderr
-    assert "KeyboardInterrupt" in proc.stderr, proc.stderr
-    _assert_redacted(proc.stderr, raw, expected)
+    assert process_exit([sys.executable, "-c", code], env=worker_env(GHERKAI_TEST_SAMPLE=raw)) == WorkerExit(-signal.SIGINT, "", (
+        "Traceback (most recent call last):\n"
+        '  File "<string>", line 5, in <module>\n'
+        "    raise RuntimeError(os.environ['GHERKAI_TEST_SAMPLE'])\n"
+        f"RuntimeError: {expected}\n"
+        "\n"
+        "During handling of the above exception, another exception occurred:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        '  File "<string>", line 7, in <module>\n'
+        "    raise KeyboardInterrupt()\n"
+        "KeyboardInterrupt\n"))
 
 
 @pytest.mark.parametrize(("raw", "expected"), _SECRET_PARAMS)
-def test_uploader_log_redacts_before_writing_stderr(raw, expected, capsys):
-    artifact_upload._log(f"证据截图上传失败：{raw}")
-    _assert_redacted(capsys.readouterr().err, raw, expected)
+def test_uploader_log_redacts_before_writing_stderr(raw, expected):
+    """ArtifactUploader 的 `_log` 写出的恰是那一行：样本换成用例表里的脱敏结果，以换行结尾；标准输出为空。"""
+    assert call_exit(artifact_upload._log, f"证据截图上传失败：{raw}") == CallExit(None, "", f"证据截图上传失败：{expected}\n")
 
 
 # ---- 静态差集：包内写 stderr 的出口恰为这三处，且每处自己调用 redact_secrets ----

@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
+from pathlib import Path
 from typing import get_args
 
 import pytest
@@ -30,6 +32,10 @@ from gherkai_core.run_status import state_without_record
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, to_dict
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION, event_from_line, raise_for_worker_exit
 
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome, typed  # noqa: E402
+
 
 # ---- wire：按 ADR 0024 的 camelCase 示例形状解析 ----
 
@@ -38,11 +44,9 @@ def _ev(d: dict):
     return event_from_line(json.dumps(d))
 
 
-def _rejected(d: dict) -> str:
-    """一条应被拒绝的事件：只许抛违约类型，返回违约的那一句。"""
-    with pytest.raises(EventProtocolViolation) as caught:
-        _ev(d)
-    return str(caught.value)
+def _rejected(d: dict):
+    """一条应被拒绝的事件经 `_ev` 解析的结果：用例与 `Raised(EventProtocolViolation, 违约的那一句)` 相比。"""
+    return outcome(_ev, d)
 
 
 def test_session_opened_parses_all_origins_and_opaque_device():
@@ -55,8 +59,8 @@ def test_session_opened_parses_all_origins_and_opaque_device():
     found = _ev({"type": "session_opened", "scopeId": "login", "sessionId": "arn:orphan", "name": "n", "origin": "discovered"})
     assert isinstance(found, SessionOpened) and found.session_id == "arn:orphan" and found.device is None  # 孤儿会话：device 可缺
     # 找回的孤儿会话是确实存在的会话，必带 sessionId（ADR 0024「事件的读法」条第 12 项）：不带时它失去配对键
-    assert _rejected({"type": "session_opened", "scopeId": "login", "name": "n", "origin": "discovered"}) == (
-        'session_opened 的 origin 为 "discovered" 时缺少 sessionId')
+    assert _rejected({"type": "session_opened", "scopeId": "login", "name": "n", "origin": "discovered"}) == Raised(
+        EventProtocolViolation, 'session_opened 的 origin 为 "discovered" 时缺少 sessionId')
     tried = _ev({"type": "session_opened", "scopeId": "login", "sessionId": None, "name": "n", "origin": "attempted"})
     assert isinstance(tried, SessionOpened) and tried.session_id is None and tried.origin == "attempted"  # 结果未知的尝试只带名
 
@@ -84,7 +88,7 @@ def test_session_closed_keeps_null_observed_distinct_from_zero_and_carries_provi
 ], ids=["origin", "no-name", "empty-name", "release", "closed-no-name"])
 def test_session_events_reject_unknown_enums_and_missing_pairing_key(bad, sentence):
     """core 会按 origin / release 分支、按 name 回退配对，故不认的取值与缺键按协议核对拒绝（与未知事件类型同一口径）。"""
-    assert _rejected(bad) == sentence
+    assert _rejected(bad) == Raised(EventProtocolViolation, sentence)
 
 
 def test_scope_done_optional_fields_come_and_go_together():
@@ -105,31 +109,29 @@ def test_scope_done_optional_fields_come_and_go_together():
                            ({"status": "error", "errorType": "precheck_failed", "message": None}, "status、errorType"),
                            # errorType 为 null 同理，按只给出了 status 与 message 拒绝
                            ({"status": "error", "errorType": None, "message": "m"}, "status、message")):
-        assert _rejected({"type": "scope_done", "scopeId": "s", **partial}) == together + given
-    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "passed", "errorType": "x", "message": "m"}) == (
-        'scope_done 的 status 须为 "error"，收到 "passed"')
+        assert _rejected({"type": "scope_done", "scopeId": "s", **partial}) == Raised(EventProtocolViolation, together + given)
+    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "passed", "errorType": "x", "message": "m"}) == Raised(
+        EventProtocolViolation, 'scope_done 的 status 须为 "error"，收到 "passed"')
     for bad, echoed in (("", ' ""'), (7, " 7")):  # 给出了的 errorType 须为非空字符串：scope 级 error 没有归因，使用方无从处置
-        assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": bad, "message": "m"}) == (
-            f"scope_done 的 errorType 须为非空字符串，收到{echoed}")
-    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "x", "message": 5}) == (
-        "scope_done 的 message 须为字符串，收到 5")
+        assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": bad, "message": "m"}) == Raised(
+            EventProtocolViolation, f"scope_done 的 errorType 须为非空字符串，收到{echoed}")
+    assert _rejected({"type": "scope_done", "scopeId": "s", "status": "error", "errorType": "x", "message": 5}) == Raised(
+        EventProtocolViolation, "scope_done 的 message 须为字符串，收到 5")
 
 
 def test_session_closed_observed_s_must_be_a_finite_nonnegative_number_or_absent():
     base = {"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed"}
-    assert _ev({**base, "observedS": None}).observed_s is None
-    assert _ev({**base, "observedS": 12}).observed_s == 12
-    assert _ev({**base, "observedS": 0.5}).observed_s == 0.5
-    assert _ev({**base, "observedS": 0}).observed_s == 0
+    for observed in (None, 12, 0.5, 0):  # 读回的数原样：整数仍是整数
+        assert typed(_ev({**base, "observedS": observed})) == typed(SessionClosed(
+            scope_id="s", name="n", release="confirmed", session_id=None, observed_s=observed, provider_minutes=None,
+            type="session_closed")), observed
     rule = "session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到"
     for bad, echoed in (("12", ' "12"'), (True, " true"), ([1], "数组"), ({"s": 1}, "对象"), (-1, " -1"), (1e308, " 1e+308")):
-        assert _rejected({**base, "observedS": bad}) == rule + echoed
+        assert _rejected({**base, "observedS": bad}) == Raised(EventProtocolViolation, rule + echoed)
     # 解码溢出的 1e400 是非有限数、不回显取值；NaN 不属 JSON，按「不是 JSON」那一句拒绝
     closed = '{"type": "session_closed", "scopeId": "s", "name": "n", "release": "confirmed", "observedS": %s}'
-    with pytest.raises(EventProtocolViolation, match=r"^session_closed 的 observedS 须为不超过 2 的 53 次方的非负有限数，收到非有限数$"):
-        event_from_line(closed % "1e400")
-    with pytest.raises(EventProtocolViolation, match=r"^事件行不是 JSON$"):
-        event_from_line(closed % "NaN")
+    assert outcome(event_from_line, closed % "1e400") == Raised(EventProtocolViolation, rule + "非有限数")
+    assert outcome(event_from_line, closed % "NaN") == Raised(EventProtocolViolation, "事件行不是 JSON")
 
 
 def test_error_type_category_set_is_exactly_the_eleven_of_adr_0024():
@@ -141,12 +143,10 @@ def test_error_type_category_set_is_exactly_the_eleven_of_adr_0024():
 
 
 def test_worker_exit_error_carries_exit_code_and_network_is_a_subclass():
-    with pytest.raises(WorkerExitError) as ei:
-        raise_for_worker_exit(137, code_label="exitCode")
-    assert ei.value.exit_code == 137 and "exitCode=137" in str(ei.value)
-    with pytest.raises(WorkerExitError) as neg:
-        raise_for_worker_exit(-9, code_label="returncode")
-    assert neg.value.exit_code == -9
+    got = outcome(raise_for_worker_exit, 137, code_label="exitCode")
+    assert (got, got.error.exit_code) == (Raised(WorkerExitError, "worker 异常退出 exitCode=137"), 137)
+    neg = outcome(raise_for_worker_exit, -9, code_label="returncode")
+    assert (neg, neg.error.exit_code) == (Raised(WorkerExitError, "worker 异常退出 returncode=-9"), -9)
     assert issubclass(WorkerNetworkError, WorkerExitError)
     assert WorkerNetworkError("x").exit_code == 80
 

@@ -28,7 +28,8 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from gherkai_runtime import compose
 
 from _doctor_rows import doc as _doc, human as _human
-from _exits import Exit, Spawn, Table, Tree, WorkerExit, cli_exit, json_doc, json_lines, parse_output, process_exit, spawns, written_so_far
+from _exits import (Exit, Spawn, Table, Tree, WorkerExit, cli_exit, installed_as, json_doc, json_lines, parse_output, process_exit, spawns,
+                    written_so_far)
 from _inline_children import background_entry, inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
@@ -116,23 +117,6 @@ if flag == "--match-steps":
 sys.exit(1)
 ''' % {"protocol": WORKER_PROTOCOL_VERSION}
 
-# 各状态的不可用原因里要出现的事实（哪个值、什么原因；引擎名另行断言）。起不来时带操作系统给的错误（拉起命令指向的文件没有执行权限）
-# 与成因提示，那个文件的路径另行断言
-_REASON_FACTS = {
-    "unstartable": ("起不来", os.strerror(errno.EACCES), "该命令不可执行或工作目录不可用？"),
-    "nonzero": ("退出码 3", "unrecognized arguments: --capabilities", "以 worker 自己的报错为准"),
-    "notjson": ("输出非 JSON", "hello, not json"),
-    "nonobject": ("能力自述输出不是 JSON 对象", "读不出它的 worker 协议版本"),
-    "noschema": ("schema_version 缺席", "读不出它的 worker 协议版本"),
-    "strschema": ("schema_version 不是整数", "读不出它的 worker 协议版本"),
-    "mismatch": ("报出的 worker 协议版本是 1", f"是 {WORKER_PROTOCOL_VERSION}"),
-    "badkeys": (f"不合 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的约定", "缺 targets"),
-    "wrongengine": ("回答的却自称",),
-    "timeout_bad": ("NOVA_ACT_TIMEOUT_S", "'abc'"),
-    "steps_broken": ("退出码 1", "steps/broken.py 加载失败"),
-}
-
-
 def _override_unparsable(engine: str) -> str:
     """显式覆写的拉起命令是 'unterminated（引号不配对，`worker_env` 的 override 状态）时定位链给的指引：值按 Python 的 repr 引出。照现文
     手写。"""
@@ -151,13 +135,7 @@ def worker_env(tmp_path, monkeypatch):
     monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda module: False)
     monkeypatch.setattr(compose.shutil, "which", lambda name: None)
-    monkeypatch.setattr(compose, "_nova_act_timeout_cached", None)  # 每个用例按自己的环境变量重新读
-    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
-    for engine in ("NOVAACT", "MIDSCENE"):
-        monkeypatch.delenv(f"GHERKAI_WORKER_{engine}_CMD", raising=False)
-        monkeypatch.delenv(f"GHERKAI_WORKER_{engine}_CWD", raising=False)
-    monkeypatch.delenv("NOVA_ACT_TIMEOUT_S", raising=False)
-    monkeypatch.delenv("GHERKAI_STEPS_DIR", raising=False)
+    installed_as(monkeypatch, "1.5.0")
     monkeypatch.setattr(m._deploy, "provider_entry_points", lambda: [])
     monkeypatch.setattr(m._deploy, "resolve_provider", lambda name, *, accepts_provider_option: (None, None, "没有部署 provider"))
 
@@ -212,12 +190,133 @@ _CASES = (
 # 各格在 test_doctor_sides.py
 
 
+def _matrix_launch(tmp_path: Path, engine: str, mode: str) -> list[str]:
+    """`worker_env` 按 mode 摆下的一个引擎经显式覆写定位到的拉起命令（按 shell 分词之后的各段）。"""
+    if mode == "unstartable":
+        return [str(tmp_path / f"notexec-{engine}")]
+    return _capabilities_spawn(tmp_path, engine, mode)[:-1]
+
+
+def _matrix_failure(tmp_path: Path, engine: str, mode: str) -> str:
+    """一个引擎定位到而不可用时那一次失败的说明（以非零退出时不含两种常见成因那一句）。照现文手写，拉起命令按假 worker 的路径拼出，
+    起不来时操作系统给的错误取本机的那一句。"""
+    launch = " ".join(_matrix_launch(tmp_path, engine, mode))
+    other = "midscene" if engine == "novaact" else "novaact"
+    return {
+        "unstartable": (f"引擎 {engine} 的 worker 起不来（[Errno {errno.EACCES}] {os.strerror(errno.EACCES)}: '{launch}'）——用的是"
+                        f"「env GHERKAI_WORKER_{engine.upper()}_CMD」，该命令不可执行或工作目录不可用？"),
+        "nonzero": f"引擎 {engine} 的能力自述失败（退出码 3）：unrecognized arguments: --capabilities",
+        "steps_broken": f"引擎 {engine} 的能力自述失败（退出码 1）：SyntaxError: steps/broken.py 加载失败",
+        "notjson": f"引擎 {engine} 的能力自述输出非 JSON：「hello, not json」",
+        "nonobject": f"引擎 {engine} 的 worker 的能力自述输出不是 JSON 对象，读不出它的 worker 协议版本",
+        "noschema": f"引擎 {engine} 的 worker 的能力自述里的 schema_version 缺席，读不出它的 worker 协议版本",
+        "strschema": f"引擎 {engine} 的 worker 的能力自述里的 schema_version 不是整数，读不出它的 worker 协议版本",
+        "mismatch": f"引擎 {engine} 的 worker（{launch}）报出的 worker 协议版本是 1，本机 gherkai 1.5.0 是 2",
+        "badkeys": f"引擎 {engine} 的 worker 的能力自述不合 worker 协议版本 2 的约定：缺 targets（支持的测试目标）",
+        "wrongengine": f"要问的是引擎 {engine} 的 worker，回答的却自称 '{other}'——这个引擎的 worker 路径指错了？（检查 GHERKAI_WORKER_*_CMD）",
+        "timeout_bad": _UNAVAILABLE_REASONS["timeout_bad"],
+    }[mode]
+
+
+def _matrix_reason(tmp_path: Path, engine: str, mode: str) -> str:
+    """定位到而不可用的引擎的原因：list-engines --json 的 reason，也是 doctor 的引擎行在定位结果与「；」之后的那一句。以非零退出时两种
+    常见成因紧接在 worker 的报错之后，同在一行。"""
+    causes = _CAUSES_LINE if mode in _FAKE_WORKER_ERRORS else ""
+    return _matrix_failure(tmp_path, engine, mode) + causes
+
+
+def _matrix_refusal(tmp_path: Path, engine: str, mode: str) -> str:
+    """run 的执行前预检拒绝这个引擎时，计划的进度行之后的整段标准错误：没有定位到的写「引擎运行时缺失」接指引；取不到自述的写「worker
+    自述失败」接那一次失败的说明，以非零退出时两种常见成因另起一行；取到了而不合约定的原样写那一句，协议版本不同与别的不合约定之后接
+    「没有用它执行。」（前者另接固定话），自称别的引擎的不接。"""
+    if mode == "missing":
+        return f"引擎运行时缺失，拒绝运行：{_NOT_FOUND_HINTS[engine]}\n"
+    if mode == "override":
+        return f"引擎运行时缺失，拒绝运行：{_override_unparsable(engine)}\n"
+    failure = _matrix_failure(tmp_path, engine, mode)
+    if mode in _FAKE_WORKER_ERRORS:
+        return f"引擎 {engine} 的 worker 自述失败，拒绝运行：{failure}\n{_CAUSES_LINE}\n"
+    if mode in ("unstartable", "notjson", "timeout_bad"):
+        return f"引擎 {engine} 的 worker 自述失败，拒绝运行：{failure}\n"
+    if mode == "mismatch":
+        return f"{failure}，没有用它执行。数据版本相同的两方才能一起使用。\n"
+    if mode == "wrongengine":
+        return f"{failure}\n"
+    return f"{failure}。没有用它执行。\n"
+
+
+def _matrix_doctor(tmp_path: Path, nova: str, mid: str, steps: str) -> tuple[int, list, list[str]]:
+    """`_CASES` 的一格下查本机的 doctor 应得的（退出码, 各行, 人读形态在检查表之后的各句）（各行的写法见 `_doctor_rows`）。引擎行按
+    `_expected` 的四种结果写：没有定位到的是定位链的指引，未查的是定位结果接未查那一句，可用的是定位结果，不可用的是定位结果接原因；
+    模型、目标与加载三行只对可用的引擎出；聚合项由引擎行推出。以退出码 0 结束时，检查表与总评一行之间点名定位到却不可用的与显式覆写解析
+    不了的引擎（点名的引擎、指向的引擎行，以及被拒绝的只是本机执行）。"""
+    modes = {"midscene": mid, "novaact": nova}
+    results = {e: _expected(mode, steps) for e, mode in modes.items()}
+
+    def engine_row(engine: str) -> tuple:
+        mode, key = modes[engine], f"engines.{engine}"
+        if mode == "missing":
+            return ("-", key, False, _NOT_FOUND_HINTS[engine])
+        if mode == "override":
+            return ("-", key, False, _override_unparsable(engine))
+        located = f"{' '.join(_matrix_launch(tmp_path, engine, mode))}（env GHERKAI_WORKER_{engine.upper()}_CMD）"
+        if results[engine] == "unchecked":
+            return ("·", key, False, f"{located}；{_UNCHECKED}")
+        if results[engine] == "available":
+            return ("✓", key, False, located)
+        return ("-", key, False, f"{located}；{_matrix_reason(tmp_path, engine, mode)}")
+
+    usable = [e for e in ("midscene", "novaact") if results[e] == "available"]
+    unchecked = "unchecked" in results.values()
+    if usable:
+        any_row = _ANY_ENGINE_USABLE_ROW
+    elif unchecked:
+        any_row = ("·", "engines.any", False, _UNCHECKED)
+    else:
+        any_row = _NO_ENGINE_USABLE_ROW
+    steps_row = {"none": _NO_STEPS_DIR_ROW, "ok": ("✓", "steps.dir", False, str((tmp_path / "proj-steps").resolve())),
+                 "bad": ("✗", "steps.dir", True, f"--steps-dir='{tmp_path / 'nope'}' {_STEPS_DIR_NOT_A_DIRECTORY}")}[steps]
+    load = "2 条确定性 step（含内建）" if steps == "ok" else "1 条确定性 step（含内建）；无 steps/ 目录，仅内建"
+    rows = [*_DOCTOR_LEADING_ROWS, engine_row("midscene"), engine_row("novaact"), any_row,
+            *[("✓", f"engines.model.{e}", False, f"模型 model-{e}（本机 worker 自报）") for e in usable],
+            *[("✓", f"engines.targets.{e}", False, "支持的测试目标：桌面网页（本机 worker 自报）") for e in usable],
+            steps_row, *[("✓", f"steps.load.{e}", False, load) for e in usable], _REGION_ROW]
+    code = 2 if steps == "bad" or not usable else 0
+    named = [e for e in ("midscene", "novaact") if results[e] == "unavailable" or modes[e] == "override"]
+    if code == 0:
+        tail = [f"不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{e}' for e in named)} 一行），"
+                f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝"] if named else []
+        tail.append(_DOCTOR_PASSED)
+    elif unchecked:
+        tail = ["自检有失败项（✗ 为必修；- 为可选能力缺失；· 为未查，原因见说明列）"]
+    else:
+        tail = ["自检有失败项（✗ 为必修；- 为可选能力缺失）"]
+    return code, rows, tail
+
+
+def _matrix_listed(tmp_path: Path, engine: str, mode: str, steps: str) -> dict:
+    """`_CASES` 的一格下 list-engines --json 里这个引擎的一项：没有定位到的写指引，定位到的写拉起命令与来源，不可用的另写原因。"""
+    result = _expected(mode, steps)
+    if result == "not_found":
+        return {"engine": engine, "available": False, "cmd": None, "cwd": None, "source": None,
+                "hint": _NOT_FOUND_HINTS[engine] if mode == "missing" else _override_unparsable(engine), "reason": None}
+    return {"engine": engine, "available": result == "available", "cmd": _matrix_launch(tmp_path, engine, mode), "cwd": None,
+            "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None,
+            "reason": None if result == "available" else _matrix_reason(tmp_path, engine, mode)}
+
+
 @pytest.mark.parametrize("nova, mid, steps", _CASES)
-def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova, mid, steps, tmp_path, monkeypatch, capsys,
-                                                                            worker_env):
+def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova, mid, steps, tmp_path, monkeypatch, worker_env):
+    """`_CASES` 的每一格：doctor（--json 与人读）、list-engines --json 与 run 的执行前预检对同一个引擎得出同一个结论。各出口都整份比对，
+    期望按 `_expected` 的四种结果与各状态照现文手写（`_matrix_doctor`、`_matrix_listed`、`_matrix_refusal`）：不为区分「没有定位到」与
+    「定位到而不可用」加键（要区分的调用方读 list-engines --json），原因只陈述事实，停下的入口另说的「没有用它执行。」与固定话不出现在
+    doctor 与 list-engines 的输出里；doctor 判为可用的引擎 run 不在执行前预检这一步拒绝，判为不可用的同样拒绝；steps 目录有误时
+    list-engines 与 run 在入口结束。问能力自述的调用边界上记下每一次询问：定位到的引擎各问一次、带着这次解析到的 steps 目录，没有定位到的
+    不问，steps 目录有误时都不问。run 的标识由用例固定。"""
     worker_env("novaact", nova)
     worker_env("midscene", mid)
     monkeypatch.chdir(tmp_path)  # 当前目录下没有 steps/：「没有 steps 目录」的情形由此成立
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
     steps_args = []
     if steps == "ok":
         (tmp_path / "proj-steps").mkdir()
@@ -226,7 +325,6 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
         steps_args = ["--steps-dir", str(tmp_path / "nope")]
     modes = {"novaact": nova, "midscene": mid}
     expected = {e: _expected(mode, steps) for e, mode in modes.items()}
-    # 在问能力自述的调用边界上记录每一次询问：定位到的引擎各问一次、带着这次解析到的 steps 目录；没有定位到的不问；steps 目录有误时都不问
     asked: list[tuple[str, object]] = []
     real_query = compose.query_capabilities
 
@@ -236,128 +334,29 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
 
     monkeypatch.setattr(compose, "query_capabilities", recording_query)
     resolved_steps = str((tmp_path / "proj-steps").resolve()) if steps == "ok" else None
-    want_asked = [] if steps == "bad" else sorted((e, resolved_steps) for e, want in expected.items() if want != "not_found")
+    want_asked = [] if steps == "bad" else [(e, resolved_steps) for e in ("midscene", "novaact") if expected[e] != "not_found"]
+    steps_refused = f"--steps-dir='{tmp_path / 'nope'}' {_STEPS_DIR_NOT_A_DIRECTORY}\n"
+    code, rows, tail = _matrix_doctor(tmp_path, nova, mid, steps)
 
     # ---- doctor --json ----
-    rc = m.main(["doctor", "--json", *steps_args])
-    doctor_json = capsys.readouterr()
-    doc = json.loads(doctor_json.out)
-    # 不为区分「没有定位到」与「定位到而不可用」加键（要区分的调用方读 list-engines --json）：顶层只有这两个键，每一行（引擎行、
-    # engines.any 与其余各行，三种结果都一样）只带契约页写的六个公共键
-    assert set(doc) == {"ok", "checks"}
-    assert [c for c in doc["checks"] if set(c) != {"section", "name", "ok", "required", "skipped", "detail"}] == []
-    by = {(c["section"], c["name"]): c for c in doc["checks"]}
-    assert sorted(asked) == want_asked
+    got = cli_exit(["doctor", "--json", *steps_args])
+    assert (got.code, json_doc(got.out), got.err, asked) == (code, _doc(rows, code == 0), "", want_asked)
     asked.clear()
-    # ---- list-engines --json ----
-    le_rc, le_out, le_err = cli_exit(["list-engines", "--json", *steps_args])
-    assert sorted(asked) == want_asked
-
+    # ---- list-engines --json：steps 目录有误时在入口以退出码 2 结束，不出文档，标准错误是点名传入的完整路径的一句说明 ----
+    got = cli_exit(["list-engines", "--json", *steps_args])
     if steps == "bad":
-        # list-engines 在入口以退出码 2 结束：不出文档，标准错误是点名传入的完整路径的一句说明
-        assert (le_rc, le_out, le_err) == (2, "", f"--steps-dir='{tmp_path / 'nope'}' {_STEPS_DIR_NOT_A_DIRECTORY}\n")
-        le = None
+        assert (got, asked) == (Exit(2, "", steps_refused), want_asked)
     else:
-        assert le_rc == 0
-        le = {r["engine"]: r for r in json.loads(le_out)}
-        assert set(le) == {"novaact", "midscene"}
-    # 原因只陈述事实：停下的入口另说的「没有用它执行。」与固定话不出现在 doctor 与 list-engines 的整份输出里（不只是原因那一个字段）
-    for text in (doctor_json.out + doctor_json.err, le_out + le_err):
-        assert "没有用它执行" not in text and "数据版本相同的两方才能一起使用" not in text
+        listed = [_matrix_listed(tmp_path, "midscene", mid, steps), _matrix_listed(tmp_path, "novaact", nova, steps)]
+        assert (got.code, json_doc(got.out), got.err, asked) == (0, listed, "", want_asked)
 
-    for engine, want in expected.items():
-        row = by[("engines", engine)]
-        state = (row["ok"], row["required"], row["skipped"])
-        if want == "not_found":
-            # 两个出口的指引各与照现文手写的整句相等：四级全 miss 是安装的命令与显式指向的办法，覆写解析不了是修正或取消它
-            hint = _NOT_FOUND_HINTS[engine] if modes[engine] == "missing" else _override_unparsable(engine)
-            assert (state, row["detail"]) == ((False, False, False), hint), engine
-            if le is not None:
-                r = le[engine]
-                assert (r["available"], r["cmd"], r["cwd"], r["source"], r["hint"], r["reason"]) == (
-                    False, None, None, None, hint, None), engine
-            continue
-        located = row["detail"].split("；", 1)[0]
-        assert located.startswith(sys.executable if modes[engine] != "unstartable" else str(tmp_path / f"notexec-{engine}")), engine
-        assert located.endswith(f"（env GHERKAI_WORKER_{engine.upper()}_CMD）"), engine
-        if want == "unchecked":
-            assert state == (True, False, True), engine
-            assert row["detail"] == f"{located}；未查：steps 目录有误（见 steps.dir 一行），没有问能力自述", engine
-        elif want == "available":
-            assert state == (True, False, False) and row["detail"] == located, engine
-            r = le[engine]
-            assert (r["available"], r["hint"], r["reason"]) == (True, None, None), engine
-            assert (r["cwd"], r["source"]) == (None, f"env GHERKAI_WORKER_{engine.upper()}_CMD") and r["cmd"][0] == sys.executable
-        else:
-            assert state == (False, False, False), engine
-            r = le[engine]
-            assert (r["available"], r["hint"]) == (False, None), engine
-            assert r["cmd"] is not None and r["source"] == f"env GHERKAI_WORKER_{engine.upper()}_CMD", engine
-            reason = r["reason"]
-            # doctor 的引擎行在定位结果之后写的是同一句
-            assert row["detail"] == f"{located}；{reason}", engine
-            assert f"引擎 {engine} " in reason or modes[engine] == "timeout_bad", engine
-            for fact in _REASON_FACTS[modes[engine]]:
-                assert fact in reason, (engine, fact)
-            if modes[engine] == "unstartable":
-                # 开头点明是这个引擎的 worker 起不来；操作系统给的错误点名那个不可执行的文件
-                assert reason.startswith(f"引擎 {engine} 的 worker 起不来"), engine
-                assert str(tmp_path / f"notexec-{engine}") in reason, engine
-            if modes[engine] in _FAKE_WORKER_ERRORS:
-                # 以非零退出时，原因整句是退出码与 worker 的报错（以换行结尾）去掉末尾的换行，紧接两种常见成因，是一行
-                code = {"nonzero": 3, "steps_broken": 1}[modes[engine]]
-                assert reason == f"引擎 {engine} 的能力自述失败（退出码 {code}）：{_FAKE_WORKER_ERRORS[modes[engine]]}{_CAUSES_LINE}", engine
-        # 模型、目标与加载三行只对可用的引擎出，都是可选的展示项
-        for name in (("engines", f"model.{engine}"), ("engines", f"targets.{engine}"), ("steps", f"load.{engine}")):
-            if want == "available":
-                assert (by[name]["ok"], by[name]["required"], by[name]["skipped"]) == (True, False, False), name
-            else:
-                assert name not in by, name
-        if want == "available":
-            assert by[("engines", f"model.{engine}")]["detail"] == f"模型 model-{engine}（本机 worker 自报）"
-            assert by[("steps", f"load.{engine}")]["detail"] == (
-                "2 条确定性 step（含内建）" if steps == "ok" else "1 条确定性 step（含内建）；无 steps/ 目录，仅内建")
-
-    # 聚合项由引擎行推出，恒必修
-    any_row = by[("engines", "any")]
-    wants = set(expected.values())
-    if "available" in wants:
-        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (True, True, False)
-    elif "unchecked" in wants:
-        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (True, False, True)
-    else:
-        assert (any_row["ok"], any_row["required"], any_row["skipped"]) == (False, True, False)
-        # 指向两个引擎行；被拒绝的只说本机执行（云端后端的 submit 不查本机 worker）；末尾那一句指向查云端的 doctor
-        assert any_row["detail"] == ("两个引擎都不可用（见上两行），用到它们的 run 与本机后端的 submit 在执行之前同样会被拒绝："
-                                     "本机后端一个 job 也起不来；只用云端后端时，用 gherkai doctor --backend cloud --prefix <前缀> "
-                                     "--region us-east-1 查云端")
-    steps_row = by[("steps", "dir")]
-    assert (steps_row["ok"], steps_row["required"]) == ((False, True) if steps == "bad" else (True, False))
-    want_rc = 2 if steps == "bad" or "available" not in wants else 0
-    assert rc == want_rc
-
-    # ---- 人读形态：检查表之后的各句与整个标准错误。以退出码 0 结束时，检查表与总评一行之间点名定位到却不可用的与显式覆写解析不了的
-    # 引擎；_NAMING_HUMAN_STATES 里的几个状态另由 test_local_doctor_names_unusable_engines_after_the_table_only_in_a_passing_human_check
-    # 比对整份标准输出，这里不重复 ----
+    # ---- 人读形态：_NAMING_HUMAN_STATES 里的几个状态另由 test_local_doctor_names_unusable_engines_after_the_table_only_in_a_passing_human_check
+    # 比对，这里不重复 ----
     if (nova, mid, steps) not in _NAMING_HUMAN_STATES:
-        human = cli_exit(["doctor", *steps_args])
-        assert "没有用它执行" not in human.out + human.err and "数据版本相同的两方才能一起使用" not in human.out + human.err
-        named = [e for e in ("midscene", "novaact") if expected[e] == "unavailable" or modes[e] == "override"]
-        tail = []
-        if want_rc == 0 and named:
-            # 点名的引擎、指向的引擎行，以及被拒绝的只是本机执行（云端的 submit 不查本机 worker）
-            tail += ["", f"不可用的引擎：{'、'.join(named)}（原因见 {'、'.join(f'engines.{e}' for e in named)} 一行），"
-                         f"用到{'它' if len(named) == 1 else '它们'}的 run 与本机后端的 submit 会在执行之前被拒绝"]
-        if want_rc == 0:
-            tail += ["", "自检通过"]
-        elif "unchecked" in wants:
-            tail += ["", "自检有失败项（✗ 为必修；- 为可选能力缺失；· 为未查，原因见说明列）"]
-        else:
-            tail += ["", "自检有失败项（✗ 为必修；- 为可选能力缺失）"]
-        parsed = parse_output(human.out)
-        assert (human.code, [type(item) for item in parsed[:1]], parsed[1:], human.err) == (want_rc, [Table], tail, "")
+        got = cli_exit(["doctor", *steps_args])
+        assert (got.code, parse_output(got.out), got.err) == (code, _human(rows, *tail), "")
 
-    # ---- run 的执行前预检：doctor 判为可用的引擎不在这一步被拒，判为不可用的同样被拒 ----
+    # ---- run 的执行前预检：doctor 判为可用的引擎不在这一步被拒，判为不可用的同样被拒；steps 目录有误时在解析它时就结束 ----
     scheduled: list[str] = []
 
     def fake_schedule(run_meta, engines, sink, opts=None, on_job_complete=None, on_event=None):
@@ -369,14 +368,17 @@ def test_doctor_list_engines_and_run_preflight_agree_on_every_engine_state(nova,
     for engine in ("novaact", "midscene"):
         feat = tmp_path / f"{engine}.feature"
         feat.write_text(f'@engine:{engine}\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-        run_rc = m.main(["run", str(feat), "--no-report", *steps_args])
-        capsys.readouterr()
+        progress = f"plan: 1 job(s)  (default_engine=novaact)\n  - scope='{feat}:3' engine={engine} target=desktop/web scenarios=1\n"
         if steps == "bad":
-            assert run_rc == 2 and engine not in scheduled  # 在解析 steps 目录时就结束，没有走到执行前预检
+            want = (2, [], progress + steps_refused, [])
         elif expected[engine] == "available":
-            assert run_rc == 0 and engine in scheduled, engine
+            want = (0, ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, f"job '{feat}:3': passed")])],
+                    progress + _RUN_STARTED, [engine])
         else:
-            assert run_rc == 2 and engine not in scheduled, engine
+            want = (2, [], progress + _matrix_refusal(tmp_path, engine, modes[engine]), [])
+        got = cli_exit(["run", str(feat), "--no-report", *steps_args])
+        assert (got.code, parse_output(got.out), got.err, scheduled) == want, engine
+        scheduled.clear()
 
 
 def _midscene_not_listed() -> dict:
@@ -525,11 +527,12 @@ def _no_background_process(spawn: Spawn) -> str | None:
     return "执行前预检拒绝时不应起后台推进进程" if background_entry(spawn.args) is not None else None
 
 
-def _plan_tree(step: str) -> list[Tree]:
-    """n.feature（带 @engine:novaact，一个场景 s，只有一步）的 plan 人读标准输出解析出的整份内容：一棵树，step 是那一步的节点文字。"""
+def _plan_tree(step: str, feature: str = "n.feature") -> list[Tree]:
+    """feature（带 @engine:novaact，一个场景 s 在第 3 行，只有一步；缺省是当前目录下以相对路径给出的 n.feature）的 plan 人读标准输出解析
+    出的整份内容：一棵树，step 是那一步的节点文字。"""
     return [Tree([(0, "plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact"),
-                  (1, "job scope='n.feature:3' (name='s') engine=novaact target=desktop/web"),
-                  (2, "scenario 'n.feature:3'  (1 step)"), (3, step)])]
+                  (1, f"job scope='{feature}:3' (name='s') engine=novaact target=desktop/web"),
+                  (2, f"scenario '{feature}:3'  (1 step)"), (3, step)])]
 
 
 @pytest.mark.parametrize("state", ["missing", "unstartable", "notjson", "nonzero", "steps_broken", "mismatch", "wrongengine"])
@@ -726,7 +729,7 @@ def relaying_worker(tmp_path: Path, monkeypatch):
         def calls() -> list[list[str]]:
             if not log.exists():
                 return []
-            seen = json_lines(log.read_text(encoding="utf-8"))
+            seen = json_lines(log.read_bytes().decode("utf-8"))
             log.unlink()
             return seen
 
@@ -1209,19 +1212,6 @@ def test_self_description_with_a_non_json_constant_is_unavailable_at_every_entry
     assert compose._CAPABILITIES_CACHE == {}
 
 
-def _plan_tree_nodes(out: str) -> list[str]:
-    """plan 人读输出的整棵树逐个节点的内容：去掉每行开头的树形符号与缩进，不比排版。"""
-    return [ln.lstrip("│├└─ ") for ln in out.splitlines()]
-
-
-def _plan_nodes_of_the_one_step(feat) -> list[str]:
-    """`n.feature` 里那一条 scenario 的 plan 整棵树（那一步不带确定性标注）。"""
-    return ["plan（用例预检，未执行）  1 job(scope)  ·  1 scenario  ·  远程访问会话 0  ·  default_engine=novaact",
-            f"job scope='{feat}:3' (name='s') engine=novaact target=desktop/web",
-            f"scenario '{feat}:3'  (1 step)",
-            '[0] When "做点啥"']
-
-
 # 读不成的几份短自述（假 worker 的 CAPS_TEXTS）与取不到的那一句：caps_long_integer 那一份长于 200 个字节，括号里是它的前 200 个字节；另两份
 # 不长于 200 个字节，括号里是整份
 _P_TEXT = str(WORKER_PROTOCOL_VERSION)
@@ -1240,8 +1230,7 @@ _UNREADABLE_CAPS = {
 
 
 @pytest.mark.parametrize("state", list(_UNREADABLE_CAPS))
-def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_every_entry(state, tmp_path, monkeypatch, capsys,
-                                                                                          worker_env):
+def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_every_entry(state, tmp_path, monkeypatch, worker_env):
     """能力自述里有位数超出可读范围的整数，或有按双精度读成无穷的数字（已知的数值键 min_grace_s，或一条确定性 step 里不认识的键；ADR 0036
     「4.」「回答的读法」条）：读不成、与 NaN 一类字面量同归取不到，说明照实写是哪一种、不说成非 JSON，不带解释器的原话。list-deterministic
     （人读与 --json）、run 与本机 submit 以退出码 2 结束、不起 job，--json 的标准输出为空；plan 降级、以 0 结束，标准错误只有降级那一句；
@@ -1254,37 +1243,29 @@ def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_ev
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
     with spawns(refuse=_no_background_process):
         reason = _UNREADABLE_CAPS[state]
-
-        def outcome(argv):
-            rc = m.main(argv)
-            cap = capsys.readouterr()
-            return rc, cap.out, cap.err
-
         for flags in ((), ("--json",)):
-            assert outcome(["list-deterministic", "--engine", "novaact", *flags]) == (2, "", f"list-deterministic 失败：{reason}\n"), flags
+            assert cli_exit(["list-deterministic", "--engine", "novaact", *flags]) == Exit(
+                2, "", f"list-deterministic 失败：{reason}\n"), flags
         # run 与 submit 先打出本次的 job 数（run 另逐个列出），再打拒绝运行的那一句
         planned = "plan: 1 job(s)  (default_engine=novaact)\n"
         refused = f"引擎 novaact 的 worker 自述失败，拒绝运行：{reason}\n"
-        assert outcome(["run", str(feat), "--no-report"]) == (
+        assert cli_exit(["run", str(feat), "--no-report"]) == Exit(
             2, "", f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n{refused}")
-        assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (2, "", f"{planned}{refused}")
-        rc, out, err = outcome(["plan", str(feat)])
-        assert (rc, err) == (0, "（标注降级）引擎 novaact 的能力自述取不到，命中的确定性 step 不按 scope 目标核对、一律标为确定性："
-                                f"{reason}\n")
-        assert _plan_tree_nodes(out) == _plan_nodes_of_the_one_step(feat)
-        rc, out, err = outcome(["list-engines", "--json"])
-        assert (rc, err) == (0, "")
+        assert cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == Exit(2, "", f"{planned}{refused}")
+        got = cli_exit(["plan", str(feat)])
+        assert (got.code, parse_output(got.out), got.err) == (
+            0, _plan_tree('[0] When "做点啥"', str(feat)), f"{_TARGET_CHECK_DEGRADED}{reason}\n")  # 那一步不带标注
         script = str(tmp_path / "fake_worker.py")
-        assert json_doc(out) == [
+        got = cli_exit(["list-engines", "--json"])
+        assert (got.code, json_doc(got.out), got.err) == (0, [
             {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
              "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
             {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
-             "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}]
-        rc, out, err = outcome(["doctor", "--json"])
-        assert (rc, err) == (0, "")
-        row = {(c["section"], c["name"]): c for c in json.loads(out)["checks"]}[("engines", "novaact")]
+             "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}], "")
+        got = cli_exit(["doctor", "--json"])
         launch = " ".join([sys.executable, script, state, "novaact"])
-        assert (row["ok"], row["detail"]) == (False, f"{launch}（env GHERKAI_WORKER_NOVAACT_CMD）；{reason}")
+        assert (got.code, json_doc(got.out), got.err) == (0, _doc(_rows_with_midscene_available(tmp_path, (
+            "-", "engines.novaact", False, f"{launch}（env GHERKAI_WORKER_NOVAACT_CMD）；{reason}")), True), "")
         assert [engine for engine, _ in compose._CAPABILITIES_CACHE] == ["midscene"]
 
 
@@ -1292,11 +1273,10 @@ def test_self_description_with_a_number_that_cannot_be_read_is_unavailable_at_ev
 _ASTRAL_PATTERN = "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$"
 
 
-def test_self_description_whose_pattern_has_lone_surrogates_is_used_at_every_entry(tmp_path, monkeypatch, capsys, worker_env,
-                                                                                   inline_children):
+def test_self_description_whose_pattern_has_lone_surrogates_is_used_at_every_entry(tmp_path, monkeypatch, worker_env, inline_children):
     """能力自述合约定，唯一一条确定性 step 的模式里有不成对的代理项（ADR 0036「4.」「回答的读法」条：照常读出，不归取不到）：run 与本机
     submit 的执行前预检通过（run 交给调度、submit 走到启动后台推进进程那一步），plan 照出这条 step 的确定性标注，list-engines 把这个引擎
-    记为可用，list-deterministic --json 读回的模式与自述里的相同。整份出口比对。"""
+    记为可用，list-deterministic --json 读回的模式与自述里的相同。整份出口比对；run 的标识由用例固定。"""
     worker_env("novaact", "caps_astral_pattern")
     worker_env("midscene", "available")
     monkeypatch.chdir(tmp_path)
@@ -1310,39 +1290,28 @@ def test_self_description_whose_pattern_has_lone_surrogates_is_used_at_every_ent
                          stopped_by=None, duration_ms=0.0)
 
     monkeypatch.setattr(m, "schedule", fake_schedule)
+    monkeypatch.setattr(compose, "new_run_id", lambda at=None: _FIXED_RUN_ID)
     inline_children.popen_error = OSError("测试里不启动后台进程")
-
-    def outcome(argv):
-        rc = m.main(argv)
-        cap = capsys.readouterr()
-        return rc, cap.out, cap.err
-
     planned = "plan: 1 job(s)  (default_engine=novaact)\n"
-    rc, out, err = outcome(["run", str(feat), "--no-report"])
-    assert (rc, scheduled) == (0, [f"{feat}:3"]), err
-    run_id = re.search(r"run_id=(\S+)", err)[1]  # 每次执行新生成
-    assert err == (f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n"
-                   f"run_id={run_id}  开始运行：启动 worker 建立AgentCore 云端浏览器会话（将产生 AWS 费用）  max_concurrency=4 "
-                   "default_job_timeout=按目标缺省 ...\n")
-    assert out == f"\n运行结果  总状态: passed\n├── 总墙钟时长: 0.0s\n└── job '{feat}:3': passed\n"
-    assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (
+    got = cli_exit(["run", str(feat), "--no-report"])
+    assert (got.code, parse_output(got.out), got.err, scheduled) == (
+        0, ["", Tree([(0, "运行结果  总状态: passed"), (1, "总墙钟时长: 0.0s"), (1, f"job '{feat}:3': passed")])],
+        f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n{_RUN_STARTED}", [f"{feat}:3"])
+    assert cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == Exit(
         2, "", f"{planned}无法启动后台推进进程：测试里不启动后台进程。没有提交。\n")
-    rc, out, err = outcome(["plan", str(feat)])
-    assert (rc, err) == (0, "")
-    assert _plan_tree_nodes(out) == [*_plan_nodes_of_the_one_step(feat)[:3], "[0] When 输入表情 x  ← 确定性: 输入一个表情"]
-    rc, out, err = outcome(["list-engines", "--json"])
-    assert (rc, err) == (0, "")
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (0, _plan_tree("[0] When 输入表情 x  ← 确定性: 输入一个表情", str(feat)), "")
     script = str(tmp_path / "fake_worker.py")
-    assert json_doc(out) == [
+    got = cli_exit(["list-engines", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, [
         {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
          "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
         {"engine": "novaact", "available": True, "cmd": [sys.executable, script, "caps_astral_pattern", "novaact"], "cwd": None,
-         "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": None}]
-    rc, out, err = outcome(["list-deterministic", "--engine", "novaact", "--json"])
-    assert (rc, err) == (0, "")
-    assert json_doc(out) == {"engine": "novaact", "deterministic_steps": [
+         "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": None}], "")
+    got = cli_exit(["list-deterministic", "--engine", "novaact", "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, {"engine": "novaact", "deterministic_steps": [
         {"pattern": _ASTRAL_PATTERN, "description": "输入一个表情", "example": "When 输入表情 x",
-         "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}
+         "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}, "")
 
 
 # 确定性 step 条目形态不对的几份自述（假 worker 的 ENTRIES）：唯一一条条目哪个键、不合哪一条
@@ -1354,7 +1323,7 @@ _ENTRY_PROBLEMS = {
 
 
 @pytest.mark.parametrize("state", list(_ENTRY_PROBLEMS))
-def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state, tmp_path, monkeypatch, capsys, worker_env):
+def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state, tmp_path, monkeypatch, worker_env):
     """能力自述里一条确定性 step 缺 pattern、pattern 或 description 不是字符串（ADR 0036「5.」`deterministic_steps` 一条）：取到了而不合
     约定、不归取不到，说明点名第几条的哪个键。run、本机 submit、plan（人读与 --json）、list-deterministic（人读与 --json）都以退出码 2
     结束、标准输出为空、不起 job，没有解释器的回溯；list-engines --json 把这个引擎记为不可用、原因是同一句；这份自述不进缓存。"""
@@ -1365,29 +1334,22 @@ def test_self_description_whose_step_entry_is_malformed_is_out_of_contract(state
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     monkeypatch.setattr(m, "schedule", lambda *a, **k: pytest.fail("执行前预检拒绝时不应起 job"))
     with spawns(refuse=_no_background_process):
-        reason = f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的约定：{_ENTRY_PROBLEMS[state]}"
+        reason = f"引擎 novaact 的 worker 的能力自述不合 worker 协议版本 2 的约定：{_ENTRY_PROBLEMS[state]}"
         stopped = f"{reason}。没有用它执行。\n"
-
-        def outcome(argv):
-            rc = m.main(argv)
-            cap = capsys.readouterr()
-            return rc, cap.out, cap.err
-
         planned = "plan: 1 job(s)  (default_engine=novaact)\n"
-        assert outcome(["run", str(feat), "--no-report"]) == (
+        assert cli_exit(["run", str(feat), "--no-report"]) == Exit(
             2, "", f"{planned}  - scope='{feat}:3' engine=novaact target=desktop/web scenarios=1\n{stopped}")
-        assert outcome(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == (2, "", f"{planned}{stopped}")
+        assert cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == Exit(2, "", f"{planned}{stopped}")
         for flags in ((), ("--json",)):
-            assert outcome(["plan", str(feat), *flags]) == (2, "", stopped), flags
-            assert outcome(["list-deterministic", "--engine", "novaact", *flags]) == (2, "", stopped), flags
-        rc, out, err = outcome(["list-engines", "--json"])
-        assert (rc, err) == (0, "")
+            assert cli_exit(["plan", str(feat), *flags]) == Exit(2, "", stopped), flags
+            assert cli_exit(["list-deterministic", "--engine", "novaact", *flags]) == Exit(2, "", stopped), flags
         script = str(tmp_path / "fake_worker.py")
-        assert json_doc(out) == [
+        got = cli_exit(["list-engines", "--json"])
+        assert (got.code, json_doc(got.out), got.err) == (0, [
             {"engine": "midscene", "available": True, "cmd": [sys.executable, script, "ok", "midscene"], "cwd": None,
              "source": "env GHERKAI_WORKER_MIDSCENE_CMD", "hint": None, "reason": None},
             {"engine": "novaact", "available": False, "cmd": [sys.executable, script, state, "novaact"], "cwd": None,
-             "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}]
+             "source": "env GHERKAI_WORKER_NOVAACT_CMD", "hint": None, "reason": reason}], "")
         assert [engine for engine, _ in compose._CAPABILITIES_CACHE] == ["midscene"]
 
 
@@ -1465,36 +1427,38 @@ def test_step_file_with_a_registration_missing_its_metadata_stops_the_entry_with
     ("match_long_integer", "有位数超出可读范围的整数：「[" + "1" * 199 + "」"),
     ("match_overflowing_number", "有超出双精度浮点数范围的数字：「[1e400]」"),
 ])
-def test_match_answer_with_a_number_that_cannot_be_read_degrades_plan(state, said, tmp_path, monkeypatch, capsys, worker_env):
+def test_match_answer_with_a_number_that_cannot_be_read_degrades_plan(state, said, tmp_path, monkeypatch, worker_env):
     """能力自述合约定，匹配查询的回答里有位数超出可读范围的整数，或有按双精度读成无穷的数字（ADR 0036「4.」「回答的读法」）：读不成，与 NaN
     一类字面量同归取不到，plan 以 0 结束、这个引擎的 step 没有标注，标准错误恰是那一句降级警告、照实写是哪一种，不说成非 JSON。"""
     worker_env("novaact", state)
     monkeypatch.chdir(tmp_path)
     feat = tmp_path / "n.feature"
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-    rc = m.main(["plan", str(feat)])
-    cap = capsys.readouterr()
-    assert (rc, cap.err) == (0, "（标注降级）引擎 novaact 的确定性命中查询失败，该引擎 step 无派发标注：引擎 novaact 的确定性 step 查询输出里"
-                                f"{said}\n")
-    assert _plan_tree_nodes(cap.out) == _plan_nodes_of_the_one_step(feat)  # 那一步不带标注
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (  # 那一步不带标注
+        0, _plan_tree('[0] When "做点啥"', str(feat)), f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出里{said}\n")
 
 
-def test_match_answer_whose_description_has_a_lone_surrogate_is_annotated(tmp_path, monkeypatch, capsys, worker_env):
+def _plan_document(feat: Path, deterministic: dict) -> dict:
+    """feat（带 @engine:novaact，一个场景 s 在第 3 行，只有一步 When "做点啥"）的 plan --json 的整份文档，那一步带确定性命中 deterministic。"""
+    return {"default_engine": "novaact", "job_count": 1, "scenario_count": 1, "device_session_count": 0, "devices": {}, "jobs": [
+        {"scope_id": f"{feat}:3", "scope_name": "s", "engine": "novaact", "scenarios": [
+            {"id": f"{feat}:3", "name": "s", "steps": [
+                {"index": 0, "keyword": "When", "text": '"做点啥"', "deterministic": deterministic}]}],
+         "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]}
+
+
+def test_match_answer_whose_description_has_a_lone_surrogate_is_annotated(tmp_path, monkeypatch, worker_env):
     """匹配查询的回答里命中的 description 有不成对的代理项（ADR 0036「4.」「回答的读法」：照常读出）：plan 以 0 结束、照出这一步的确定性
     标注，那个字符写成 `\\udc00` 这样的转义（ADR 0041 决策三「写不出的字符」条）；--json 的输出读回的 description 与回答里的相同。"""
     worker_env("novaact", "match_lone_surrogate")
     monkeypatch.chdir(tmp_path)
     feat = tmp_path / "n.feature"
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-    assert m.main(["plan", str(feat)]) == 0
-    cap = capsys.readouterr()
-    assert cap.err == ""
-    assert _plan_tree_nodes(cap.out) == [*_plan_nodes_of_the_one_step(feat)[:3], '[0] When "做点啥"  ← 确定性: \\udc00 结尾']
-    assert m.main(["plan", str(feat), "--json"]) == 0
-    cap = capsys.readouterr()
-    assert cap.err == ""
-    step = json.loads(cap.out)["jobs"][0]["scenarios"][0]["steps"][0]
-    assert step["deterministic"] == {"pattern": "^x$", "description": "\udc00 结尾"}
+    got = cli_exit(["plan", str(feat)])
+    assert (got.code, parse_output(got.out), got.err) == (0, _plan_tree('[0] When "做点啥"  ← 确定性: \\udc00 结尾', str(feat)), "")
+    got = cli_exit(["plan", str(feat), "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (0, _plan_document(feat, {"pattern": "^x$", "description": "\udc00 结尾"}), "")
 
 
 @pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
@@ -1565,7 +1529,7 @@ def test_worker_output_that_is_not_utf8_is_said_to_be_not_utf8_text(answering, e
                                   f"{_MATCH_DEGRADED}引擎 novaact 的确定性 step 查询输出不是 UTF-8 编码的文本：「\ufffd\ufffd not utf-8」\n",
                                   caps_then_match),
     }[(answering, entry)]
-    out = json.loads(got.out) if entry == "list-engines --json" else parse_output(got.out)
+    out = json_doc(got.out) if entry == "list-engines --json" else parse_output(got.out)
     assert (got.code, out, got.err, asked()) == expected
 
 
@@ -1601,7 +1565,7 @@ def test_match_answer_out_of_contract_ends_plan_with_exit_2(state, problem, as_j
 
 
 @pytest.mark.parametrize("as_json", [False, True], ids=["text", "json"])
-def test_plan_takes_only_the_keys_of_a_hit_from_the_match_answer(as_json, tmp_path, monkeypatch, capsys, worker_env):
+def test_plan_takes_only_the_keys_of_a_hit_from_the_match_answer(as_json, tmp_path, monkeypatch, worker_env):
     """一条命中的回答里多出的键不带进 plan 的结果（不认识的键忽略，ADR 0036「4.」「回答的读法」）：worker 多给了 `requires`（这个键由
     命令行工具按 scope 的目标补上，不取自回答）与一个不认识的键，plan 照常以退出码 0 结束；--json 里这条 step 的 deterministic 只有
     命中的两个键，人读形态的标注不带运行期前提的半句。"""
@@ -1609,15 +1573,11 @@ def test_plan_takes_only_the_keys_of_a_hit_from_the_match_answer(as_json, tmp_pa
     monkeypatch.chdir(tmp_path)
     feat = tmp_path / "n.feature"
     feat.write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-    assert m.main(["plan", str(feat), *(["--json"] if as_json else [])]) == 0
-    cap = capsys.readouterr()
-    assert cap.err == ""
+    got = cli_exit(["plan", str(feat), *(["--json"] if as_json else [])])
     if as_json:
-        step = json.loads(cap.out)["jobs"][0]["scenarios"][0]["steps"][0]
-        assert step["deterministic"] == {"pattern": "^x$", "description": "d"}
+        assert (got.code, json_doc(got.out), got.err) == (0, _plan_document(feat, {"pattern": "^x$", "description": "d"}), "")
     else:
-        marked = [line for line in cap.out.splitlines() if "← 确定性" in line]
-        assert len(marked) == 1 and marked[0].endswith("← 确定性: d"), cap.out
+        assert (got.code, parse_output(got.out), got.err) == (0, _plan_tree('[0] When "做点啥"  ← 确定性: d', str(feat)), "")
 
 
 def test_plan_relays_the_match_query_refusal_without_a_trailing_blank_line(tmp_path, monkeypatch, worker_env):
@@ -1627,8 +1587,8 @@ def test_plan_relays_the_match_query_refusal_without_a_trailing_blank_line(tmp_p
     monkeypatch.chdir(tmp_path)
     (tmp_path / "n.feature").write_text('@engine:novaact\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
     got = cli_exit(["plan", "n.feature"])
-    # 假 worker 写的那一句里的协议版本取命令行工具的常量（现为 2，core/tests/test_wire.py 另核它与字面量 2 相等），转述照它原样
-    sentence = f"worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 {WORKER_PROTOCOL_VERSION} 的形态，没有回答。"
+    # 假 worker 写的那一句里的协议版本取命令行工具的常量（现为 2），转述照它原样
+    sentence = "worker: 匹配查询的输入不合这个 worker 的 worker 协议版本 2 的形态，没有回答。"
     assert got == Exit(2, "", "向引擎 worker 查询确定性 step 失败，plan 拒绝出结果（否则标注静默缺失，即定制 step 被悄悄换成 AI）："
                               f"引擎 novaact 的确定性 step 查询失败（退出码 2）：{sentence}\n")
 
@@ -1801,8 +1761,13 @@ def test_install_command_in_the_hint_is_parsed_as_an_install_where_it_is_pasted(
     设定的选项只有 global。各步的退出码、标准输出与标准错误都整份比对。本机没有 zsh、uv 或 npm，或者本机 npm 的安装目录里找不到它自带的
     命令行解析器时，这一格跳过。"""
     monkeypatch.chdir(tmp_path)
-    table = parse_output(cli_exit(["list-engines"]).out)[1]
-    command = {row[0]: row[4] for row in table.rows}[engine].partition("装法：")[2].partition("（")[0]
+    listing = cli_exit(["list-engines"])
+    parsed = parse_output(listing.out)
+    assert (listing.code, parsed, listing.err) == (0, [_LISTING_HEAD, Table(_LISTING_COLUMNS, [
+        ["midscene", "未定位到", "-", "-", _NOT_FOUND_HINTS["midscene"]],
+        ["novaact", "未定位到", "-", "-", _NOT_FOUND_HINTS["novaact"]]])], "")
+    # 从整份比过的那张表里取说明格中「装法：」之后、全角括号之前的那条命令
+    command = {row[0]: row[4] for row in parsed[1].rows}[engine].partition("装法：")[2].partition("（")[0]
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path)}
     if parser in ("sh", "zsh"):
         shell = ["/bin/sh"] if parser == "sh" else [_which("zsh"), "-f"]
@@ -1811,21 +1776,22 @@ def test_install_command_in_the_hint_is_parsed_as_an_install_where_it_is_pasted(
         got = process_exit([*shell, "-c", _PRINT_WORDS + command], env=env, cwd=tmp_path)
         assert got == WorkerExit(0, "".join(f"{word}\n" for word in _INSTALL_WORDS[engine]), "")
         return
-    words = process_exit(["/bin/sh", "-c", _PRINT_WORDS + command], env=env, cwd=tmp_path).out.splitlines()
+    words = _INSTALL_WORDS[engine]
+    assert process_exit(["/bin/sh", "-c", _PRINT_WORDS + command], env=env, cwd=tmp_path) == WorkerExit(
+        0, "".join(f"{word}\n" for word in words), "")
     if parser == "uv":
         uv = _which("uv")
         if uv is None:
             pytest.skip("本机没有 uv，这一格不执行")
         env.update(UV_OFFLINE="1", UV_NO_CONFIG="1")
+        # 对照是这台机器上的 uv 对 tool install --help 的回答：帮助文字随 uv 的版本而变，只核它以 0 结束、标准错误为空（有这个子命令）
         want = process_exit([uv, "tool", "install", "--help"], env=env, cwd=tmp_path)
-        assert (want.code, want.err) == (0, "")  # 这台机器上的 uv 有 tool install 子命令
-        got = process_exit([uv, *words[1:], "--help"], env=env, cwd=tmp_path) if words[:1] == ["uv"] else None
-        assert (words[:1], got) == (["uv"], want)
+        assert (want.code, want.err) == (0, "")
+        assert process_exit([uv, *words[1:], "--help"], env=env, cwd=tmp_path) == want
         return
     npm, node = _which("npm"), _which("node")
     if npm is None or node is None:
         pytest.skip("本机没有 npm，这一格不执行")
-    assert words[:1] == ["npm"]
     script = tmp_path / "npm_parse.cjs"
     script.write_text(_NPM_PARSE, encoding="utf-8")
     npm_root = Path(os.path.realpath(npm)).parents[1]  # <npm 的安装目录>/bin/npm-cli.js
@@ -2105,7 +2071,7 @@ def test_doctor_rejects_a_steps_dir_that_is_an_existing_regular_file(given, tmp_
         assert (got.code, json_doc(got.out), got.err, _launched(spawned)) == (2, _doc(rows, False), "", [])
 
 
-def test_install_hint_on_every_exit_is_the_install_command(tmp_path, monkeypatch, capsys, worker_env):
+def test_install_hint_on_every_exit_is_the_install_command(tmp_path, monkeypatch, worker_env):
     """两个引擎四级全 miss：doctor、run 与本机 submit 各自从真实的定位结果给出安装指引，每一处都是照现文手写的那一整句。list-engines 两种
     形态的整份输出见 test_list_engines_human_table_shows_each_state_with_its_reason_or_hint，指引里的命令照抄时怎样解析见
     test_install_command_in_the_hint_is_parsed_as_an_install_where_it_is_pasted。"""
@@ -2113,22 +2079,18 @@ def test_install_hint_on_every_exit_is_the_install_command(tmp_path, monkeypatch
     scheduled: list[object] = []
     monkeypatch.setattr(m, "schedule", lambda *a, **k: scheduled.append(a))
     with spawns(refuse=_no_background_process):
-        hints: dict[tuple[str, str], str] = {}
-        assert m.main(["doctor", "--json"]) == 2
-        by = {(c["section"], c["name"]): c for c in json.loads(capsys.readouterr().out)["checks"]}
+        got = cli_exit(["doctor", "--json"])
+        assert (got.code, json_doc(got.out), got.err) == (2, _doc([
+            *_DOCTOR_LEADING_ROWS, ("-", "engines.midscene", False, _NOT_FOUND_HINTS["midscene"]),
+            ("-", "engines.novaact", False, _NOT_FOUND_HINTS["novaact"]), _NO_ENGINE_USABLE_ROW, _NO_STEPS_DIR_ROW, _REGION_ROW], False), "")
         for engine in ("novaact", "midscene"):
-            hints[("doctor", engine)] = by[("engines", engine)]["detail"]
             feat = tmp_path / f"{engine}.feature"
             feat.write_text(f'@engine:{engine}\nFeature: f\n  Scenario: s\n    When "做点啥"\n', encoding="utf-8")
-            for name, argv in (("run", ["run", str(feat), "--no-report"]),
-                               ("submit", ["submit", str(feat), "--report-dir", str(tmp_path / "r")])):
-                assert m.main(argv) == 2, (name, engine)
-                last = capsys.readouterr().err.splitlines()[-1]
-                prefix = "引擎运行时缺失，拒绝运行："
-                assert last.startswith(prefix), (name, engine, last)
-                hints[(name, engine)] = last.removeprefix(prefix)
-        assert hints == {(exit_name, engine): _NOT_FOUND_HINTS[engine] for exit_name in ("doctor", "run", "submit")
-                         for engine in ("novaact", "midscene")}
+            planned = "plan: 1 job(s)  (default_engine=novaact)\n"
+            refused = f"引擎运行时缺失，拒绝运行：{_NOT_FOUND_HINTS[engine]}\n"
+            assert cli_exit(["run", str(feat), "--no-report"]) == Exit(
+                2, "", f"{planned}  - scope='{feat}:3' engine={engine} target=desktop/web scenarios=1\n{refused}"), engine
+            assert cli_exit(["submit", str(feat), "--report-dir", str(tmp_path / "r")]) == Exit(2, "", f"{planned}{refused}"), engine
         assert scheduled == []
 
 

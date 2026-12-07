@@ -6,14 +6,24 @@
 """
 from __future__ import annotations
 
+import sys
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 import pytest
 
 from gherkai_runtime import names
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
+
 PROJECT_ID = "8f2c1a7e-3b4d-4c5e-9f60-7a8b9c0d1e2f"
 ARN = f"arn:aws:devicefarm:us-west-2:111122223333:project:{PROJECT_ID}"
+
+
+def _malformed(arn: str) -> Raised:
+    """形态不对的项目 ARN 得到的异常：点名收到的值、给出应有的形态。"""
+    return Raised(ValueError, f"Device Farm 项目 ARN 形态不对：须形如 arn:aws:devicefarm:us-west-2:<12 位账号>:project:<项目 id>，现在是 {arn!r}")
 
 
 # ---- 项目名与区域 ----
@@ -35,11 +45,7 @@ def test_ssm_key_lives_under_backend_prefix():
 def test_pending_placeholder_is_plainly_not_an_arn():
     """占位值经 cdk 的 `-c device_farm_project=<值>` 传给 stack：必须一眼看出不是 ARN、过不了形态校验，且不含空白与 `=`。"""
     value = names.DEVICE_FARM_PROJECT_PENDING
-    assert isinstance(value, str) and value
-    assert not value.startswith("arn:")
-    assert not any(c.isspace() for c in value) and "=" not in value
-    with pytest.raises(ValueError):
-        names.validate_device_farm_project_arn(value)
+    assert (value, outcome(names.validate_device_farm_project_arn, value)) == ("pending", _malformed("pending"))
 
 
 # ---- 项目 ARN 形态校验 ----
@@ -72,11 +78,7 @@ def test_validate_accepts_project_arn_in_device_farm_region(arn):
     "",
 ])
 def test_validate_rejects_other_shapes(arn):
-    with pytest.raises(ValueError) as e:
-        names.validate_device_farm_project_arn(arn)
-    msg = str(e.value)
-    assert repr(arn) in msg                                     # 点名收到的值
-    assert "arn:aws:devicefarm:us-west-2:" in msg               # 给出应有的形态
+    assert outcome(names.validate_device_farm_project_arn, arn) == _malformed(arn)
 
 
 # ---- 会话前缀 ----
@@ -108,8 +110,7 @@ def test_session_prefix_covers_own_sessions_only():
 ])
 def test_derivations_refuse_malformed_arn(fn, bad):
     """形态不对时抛 ValueError、不拼出半对的结果：错的会话前缀只会在运行期表现为 AccessDenied。"""
-    with pytest.raises(ValueError):
-        fn(bad)
+    assert outcome(fn, bad) == _malformed(bad)
 
 
 def test_interactive_endpoint_resource_is_the_fixed_literal_in_the_project_account():

@@ -29,12 +29,13 @@ from tests.conftest import jobs_objects_for
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import AwsRequest, Raised, aws_requests, outcome, typed  # noqa: E402
+from _exits import AwsRequest, Raised, aws_requests, matching_text, outcome, typed  # noqa: E402
 
 _T0 = "2026-11-25T00:00:00Z"
 _CLAIMED = "2026-11-25T00:01:00Z"
 _ENDED = "2026-11-25T02:00:00Z"
 _REASON = DEFINITION_CONTRACT_REASON  # 样本：四句原因里的一句；写法与截断在 test_run_status.py
+_TASK_DEF = "arn:aws:ecs:us-east-1:111122223333:task-definition/w:1"
 
 
 def _meta(run_id: str, scope_ids: tuple[str, ...]) -> RunMeta:
@@ -44,7 +45,7 @@ def _meta(run_id: str, scope_ids: tuple[str, ...]) -> RunMeta:
         for s in scope_ids)
     return RunMeta(run_id=run_id, created_at=_T0, jobs=jobs, deadline_at="2026-11-25T01:00:00+00:00",
                    worker_protocol_version=WORKER_PROTOCOL_VERSION,
-                   worker_task_defs={"novaact": "arn:aws:ecs:us-east-1:111122223333:task-definition/w:1"})
+                   worker_task_defs={"novaact": _TASK_DEF})
 
 
 def _create(store, scope_ids=("a", "b", "c"), *, run_id="run-1") -> None:
@@ -135,25 +136,30 @@ def test_unfinished_entries_become_error_and_everything_else_is_copied(table, st
     # job 级说明属运行态的公共部分，别的格式写出的执行中条目可能带它；本版本经端口写不出，只能直接改库
     _set(table, "SET jobs.a.future_note = :f, jobs.b.future_note = :f, jobs.c.future_note = :f, launcher = :l, jobs.b.#m = :m",
          {":f": {"origin": "future-writer", "n": 3}, ":l": {"pid": 4242}, ":m": "别的写方写下的说明"}, {"#m": "message"})
-    assert _raw(table)["jobs"]["b"]["message"] == "别的写方写下的说明", "前提：执行中的 b 带一句说明"
+    note = {"origin": "future-writer", "n": Decimal(3)}
+    c_entry = {"status": "passed", "session_id": "sess-c", "claimed_at": _CLAIMED, "result_id": "0123456789abcdef", "future_note": note}
+    common = {"run_id": "run-1", "item_type": "STATE", "started_at": _T0, "launcher": {"pid": Decimal(4242)}, "claim_count": Decimal(2),
+              "high_water_mark": Decimal(3), "worker_task_def_arns": [_TASK_DEF]}
     before = _raw(table)
-    assert len(before["jobs"]["b"]["claim_token"]) == 16 and "claim_token" not in before["jobs"]["c"], \
-        "前提：执行中的 b 带认领写下的认领标记，已结束的 c 不带"
+    # 前提：执行中的 b 带认领写下的认领标记（认领时随机生成的 16 位十六进制，用例固定不了，按要素比）与一句说明，已结束的 c 不带认领标记
+    assert typed(before) == typed({
+        **common, "status": "running", "status_group": "live", "write_seq": Decimal(4),
+        "jobs": {"a": {"status": "pending", "future_note": note},
+                 "b": {"status": "running", "session_id": "sess-b", "claimed_at": _CLAIMED, "claim_token": matching_text("[0-9a-f]{16}"),
+                       "message": "别的写方写下的说明", "future_note": note},
+                 "c": c_entry}})
     log = _record(table, monkeypatch)
 
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
 
     assert log == ["read", "write-ok"]
-    after = _raw(table)
-    note = {"origin": "future-writer", "n": Decimal(3)}
-    assert after["jobs"]["a"] == {"status": "error", "message": _REASON, "future_note": note}
-    assert after["jobs"]["b"] == {"status": "error", "message": _REASON, "session_id": "sess-b", "claimed_at": _CLAIMED,
-                                  "claim_token": before["jobs"]["b"]["claim_token"], "future_note": note}
-    assert after["jobs"]["c"] == before["jobs"]["c"]
-    assert (after["status"], after["status_group"], after["ended_at"], after["message"]) == ("error", "error", _ENDED, _REASON)
-    assert after["write_seq"] == before["write_seq"] + 1
-    changed = {k for k in before.keys() | after.keys() if before.get(k) != after.get(k)}
-    assert changed == {"jobs", "status", "status_group", "ended_at", "message", "write_seq"}
+    # b 的认领标记原样留下：期望里取前提里已经整份比过的那一个
+    assert typed(_raw(table)) == typed({
+        **common, "status": "error", "status_group": "error", "ended_at": _ENDED, "message": _REASON, "write_seq": Decimal(5),
+        "jobs": {"a": {"status": "error", "message": _REASON, "future_note": note},
+                 "b": {"status": "error", "message": _REASON, "session_id": "sess-b", "claimed_at": _CLAIMED,
+                       "claim_token": before["jobs"]["b"]["claim_token"], "future_note": note},
+                 "c": c_entry}})
 
 
 def test_attributes_the_model_cannot_read_do_not_stop_it(table, store):
@@ -161,14 +167,15 @@ def test_attributes_the_model_cannot_read_do_not_stop_it(table, store):
     这正是它能结束别的格式写出的 run 的前提。"""
     _create(store, ("a",))
     _set(table, "SET claim_count = :c, high_water_mark = :h", {":c": "many", ":h": "x"})
-    with pytest.raises(ValueError):
-        store.load_run_state("run-1")  # 前提：按本格式的模型读不了
+    # 前提：按本格式的模型读不了
+    assert outcome(store.load_run_state, "run-1") == Raised(ValueError, "运行态的 high_water_mark 须为整数")
 
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
 
-    after = _raw(table)
-    assert (after["status"], after["jobs"]["a"]["status"]) == ("error", "error")
-    assert (after["claim_count"], after["high_water_mark"]) == ("many", "x")
+    assert typed(_raw(table)) == typed({
+        "run_id": "run-1", "item_type": "STATE", "status": "error", "status_group": "error", "started_at": _T0, "ended_at": _ENDED,
+        "message": _REASON, "jobs": {"a": {"status": "error", "message": _REASON}}, "claim_count": "many", "high_water_mark": "x",
+        "worker_task_def_arns": [_TASK_DEF], "write_seq": Decimal(1)})
 
 
 def test_a_record_without_status_group_or_write_seq_is_still_ended(table, store):
@@ -180,8 +187,10 @@ def test_a_record_without_status_group_or_write_seq_is_still_ended(table, store)
 
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
 
-    after = _raw(table)
-    assert (after["status"], after["status_group"], after["write_seq"]) == ("error", "error", 1)
+    assert typed(_raw(table)) == typed({
+        "run_id": "run-1", "item_type": "STATE", "status": "error", "status_group": "error", "started_at": _T0, "ended_at": _ENDED,
+        "message": _REASON, "jobs": {"a": {"status": "error", "message": _REASON}}, "high_water_mark": Decimal(3),
+        "claim_count": Decimal(0), "worker_task_def_arns": [_TASK_DEF], "write_seq": Decimal(1)})
 
 
 def test_it_reads_the_common_part_in_the_one_place_shared_with_the_gate_and_the_listings(table, store, monkeypatch):
@@ -195,8 +204,11 @@ def test_it_reads_the_common_part_in_the_one_place_shared_with_the_gate_and_the_
     real = serialize.common_run_status
     monkeypatch.setattr(ddb, "common_run_status", lambda raw, *, cloud: seen.append((raw, cloud)) or real(raw, cloud=cloud))
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is True
-    [(raw, cloud)] = seen
-    assert cloud is True and raw["run_id"] == "run-1" and raw["jobs"]["a"]["status"] == "pending"
+    assert typed(seen) == typed([(
+        {"run_id": "run-1", "item_type": "STATE", "status": "pending", "status_group": "live", "started_at": _T0,
+         "jobs": {"a": {"status": "pending"}}, "high_water_mark": Decimal(3), "claim_count": Decimal(0),
+         "worker_task_def_arns": [_TASK_DEF], "write_seq": Decimal(0)},
+        True)])
 
 
 # ---------- 返回与读不出 ----------
@@ -205,8 +217,7 @@ def test_a_missing_state_returns_false_and_writes_nothing(table, store, monkeypa
     """STATE 不存在：返回 False，只读一次、不发写，什么都没有建出。"""
     log = _record(table, monkeypatch)
     assert store.end_run_as_error("nope", _REASON, ended_at=_ENDED) is False
-    assert log == ["read"]
-    assert "Item" not in table.get_item(Key=_key("nope"), ConsistentRead=True)
+    assert (log, typed(table.scan(ConsistentRead=True)["Items"])) == (["read"], typed([]))
 
 
 @pytest.mark.parametrize("ended_by", ["commit", "end_run", "end_run_as_error"])
@@ -246,7 +257,7 @@ def test_an_ended_run_with_an_unreadable_remainder_returns_false_and_keeps_its_r
 
     got = outcome(store.end_run_as_error, "run-1", _REASON, ended_at=_ENDED)
 
-    assert (got is False, list(requests)) == (True, [_state_read()]), got
+    assert typed((got, list(requests))) == typed((False, [_state_read()]))
     assert typed(_raw(table)) == typed(before)
 
 
@@ -287,12 +298,11 @@ def test_an_unreadable_common_part_raises_without_writing(table, store, monkeypa
     before = _raw(table)
     requests = aws_requests(monkeypatch)
 
-    with pytest.raises(Exception) as raised:
-        store.end_run_as_error("run-1", _REASON, ended_at=_ENDED)
+    got = outcome(store.end_run_as_error, "run-1", _REASON, ended_at=_ENDED)
 
-    got = (Raised(type(raised.value), str(raised.value)), getattr(raised.value, "run_id", None), list(requests))
-    assert got == (Raised(RunStateUnreadable, f"读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现{what}，记录读不出，"
-                                              f"这次没有改写它。"), "run-1", [_state_read()])
+    assert (got, got.error.run_id, list(requests)) == (
+        Raised(RunStateUnreadable, f"读取运行状态表 gherkai-runs 里 run run-1 的状态记录时发现{what}，记录读不出，这次没有改写它。"),
+        "run-1", [_state_read()])
     assert issubclass(RunStateUnreadable, UNREADABLE_RECORD_ERRORS)
     assert typed(_raw(table)) == typed(before)
 
@@ -309,8 +319,12 @@ def test_a_claim_between_its_read_and_write_is_reread_and_the_claimed_job_ends_a
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
     got = store.load_run_state("run-1")
-    assert got.jobs["b"] == JobState("b", Status.ERROR, claimed_at=_CLAIMED, message=_REASON)
-    assert (got.status, got.claim_count) == (Status.ERROR, 1)
+    # 期望里的运行态经同一个构造函数：run 级状态、b 的状态与认领时刻、认领计数另与字面量比
+    assert typed((got, (got.status, got.jobs["b"].status, got.jobs["b"].claimed_at, got.claim_count))) == typed((RunState(
+        run_id="run-1", status=Status.ERROR,
+        jobs={"a": JobState(scope_id="a", status=Status.ERROR, session_id=None, claimed_at=None, result_id=None, message=_REASON),
+              "b": JobState(scope_id="b", status=Status.ERROR, session_id=None, claimed_at=_CLAIMED, result_id=None, message=_REASON)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=3, message=_REASON, claim_count=1), (Status.ERROR, Status.ERROR, _CLAIMED, 1)))
 
 
 def test_a_commit_between_its_read_and_write_keeps_its_terminal_job(table, store, other, monkeypatch):
@@ -318,7 +332,8 @@ def test_a_commit_between_its_read_and_write_keeps_its_terminal_job(table, store
     点名，只有仍未结束的 b 记 error（ADR 0037 决策 7「与别的写方的先后」）。"""
     _create(store, ("a", "b"))
     assert store.try_claim_job("run-1", "a", claimed_at=_CLAIMED) is True
-    committed = JobState("a", Status.PASSED, session_id="sess-a", claimed_at=_CLAIMED, result_id="0123456789abcdef")
+    committed = JobState(scope_id="a", status=Status.PASSED, session_id="sess-a", claimed_at=_CLAIMED, result_id="0123456789abcdef",
+                         message=None)
     log = _record(table, monkeypatch, before_write=[
         lambda: other.commit_job_states("run-1", [committed], ended_at="t-other")])
 
@@ -326,9 +341,14 @@ def test_a_commit_between_its_read_and_write_keeps_its_terminal_job(table, store
 
     assert log == ["read", "other", "write-rejected", "read", "write-ok"]
     got = store.load_run_state("run-1")
-    assert got.jobs["a"] == committed
-    assert got.jobs["b"] == JobState("b", Status.ERROR, message=_REASON)
-    assert (got.status, got.ended_at, got.message) == (Status.ERROR, _ENDED, _REASON)
+    # 期望里的运行态经同一个构造函数：两个 job 的状态与 run 级的状态、结束时刻、说明另与字面量比
+    assert typed((got, (got.jobs["a"].status, got.jobs["b"].status, got.status, got.ended_at, got.message))) == typed((RunState(
+        run_id="run-1", status=Status.ERROR,
+        jobs={"a": JobState(scope_id="a", status=Status.PASSED, session_id="sess-a", claimed_at=_CLAIMED, result_id="0123456789abcdef",
+                            message=None),
+              "b": JobState(scope_id="b", status=Status.ERROR, session_id=None, claimed_at=None, result_id=None, message=_REASON)},
+        started_at=_T0, ended_at=_ENDED, high_water_mark=3, message=_REASON, claim_count=1),
+        (Status.PASSED, Status.ERROR, Status.ERROR, _ENDED, _REASON)))
 
 
 def test_a_run_ended_between_its_read_and_write_is_left_as_the_other_side_wrote_it(table, store, other, monkeypatch):
@@ -345,8 +365,16 @@ def test_a_run_ended_between_its_read_and_write_is_left_as_the_other_side_wrote_
     assert store.end_run_as_error("run-1", _REASON, ended_at=_ENDED) is False
 
     assert log == ["read", "other", "write-rejected", "read"]
-    assert other.load_run_state("run-1") == ended[0]
-    assert (ended[0].status, ended[0].message) == (Status.ABORTED, RUN_ENDINGS["settle-past-deadline"].run_message)
+    skipped = "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）"
+    settled = RunState(
+        run_id="run-1", status=Status.ABORTED,
+        jobs={sid: JobState(scope_id=sid, status=Status.SKIPPED, session_id=None, claimed_at=None, result_id=None, message=skipped)
+              for sid in ("a", "b")},
+        started_at=_T0, ended_at="t-settle", high_water_mark=3, message="已超过允许运行的时间（已记为已结束）", claim_count=0)
+    # 对方的结束写刚写成时读到的，与 error 变体返回之后读到的，都是对方写下的那一份；期望经同一个构造函数，run 级的状态与说明另与字面量比
+    after = other.load_run_state("run-1")
+    assert typed((ended, after, (after.status, after.message))) == typed((
+        [settled], settled, (Status.ABORTED, "已超过允许运行的时间（已记为已结束）")))
 
 
 def test_an_unchanged_projection_between_its_read_and_write_does_not_make_it_reread(table, store, other, monkeypatch):

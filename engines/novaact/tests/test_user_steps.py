@@ -11,22 +11,18 @@
 末尾的真子进程测试跨了「进程 + argv + env」这条边（`-m gherkai_worker_novaact --capabilities` 自述对象里的
 `deterministic_steps` 清单、非 0 退出码、诊断行有无），in-process 断言覆盖不到。
 """
-import json
-import subprocess
+import errno
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 from gherkai_worker_novaact import deterministic as d
-from gherkai_worker_novaact.user_steps import (
-    EX_STEPS_LOAD,
-    UserStepsError,
-    load_user_steps,
-)
+from gherkai_worker_novaact.user_steps import UserStepsError, load_user_steps
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
-from _exits import WorkerExit, json_lines, novaact_worker_exit, worker_env  # noqa: E402
+from _exits import Raised, WorkerExit, json_lines, novaact_worker_exit, outcome, worker_env  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -37,6 +33,41 @@ def _isolate():
     d._REGISTRY[:] = saved
     for name in [n for n in sys.modules if n == "gherkai_user_steps" or n.startswith("gherkai_user_steps.")]:
         del sys.modules[name]
+
+
+# 内建导航那一条在注册表自述里的样子（与 test_capabilities 写的是同一个值）
+_BUILTIN_NAVIGATION = {
+    "pattern": (r'^[ \t\r\n\f\v\u00a0\u3000]*'
+                r'(?![^" \t\r\n\f\v\u00a0\u3000]*[.,;:!?)\]}。，、；：！？）】」』〉》］｝〕．…”’〗][ \t\r\n\f\v\u00a0\u3000]*$)'
+                r'(?P<q1>"?)(?P<url>[A-Za-z][A-Za-z0-9+.\-]*://[^" \t\r\n\f\v\u00a0\u3000]+)(?P<q2>")?'
+                r'[ \t\r\n\f\v\u00a0\u3000]*$'),
+    "description": "内建导航：整句只是一个地址时直接打开它（网页目标只接受 http(s) 地址）",
+    "example": 'Given "https://www.wikipedia.org/"',
+    "keywords": ["Given", "When"],
+    "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+}
+
+
+def _listed(pattern: str) -> dict:
+    """`_step_file` 写出的那条注册在注册表自述里的样子：没有写 keywords，三个关键字都认；只有 playwright 句柄，目标是桌面网页。"""
+    return {"pattern": pattern, "description": "d", "example": "e", "keywords": ["Given", "When", "Then"],
+            "targets": [{"device": "desktop", "ui_kinds": ["web"]}]}
+
+
+def _self_description(*entries: dict) -> dict:
+    """`--capabilities` 写出的自述对象：不注入配置项时的缺省取值，确定性清单是内建导航接上 entries。"""
+    return {"schema_version": 2, "engine": "novaact", "min_grace_s": 150, "targets": [{"device": "desktop", "ui_kinds": ["web"]}],
+            "deterministic_steps": [_BUILTIN_NAVIGATION, *entries], "model_id": "nova-act-v1.0", "session_warmup": True}
+
+
+def _syntax_error(source: str, path: Path) -> str:
+    """解释器编译 source 时报的那一句（SyntaxError 之后的部分）。措辞随解释器的版本而变，所以取执行测试的这个解释器的说法：加载 steps
+    目录的是同一个解释器（worker 子进程用的也是 sys.executable）。"""
+    try:
+        compile(source, str(path), "exec")
+    except SyntaxError as e:
+        return str(e)
+    raise AssertionError(f"{source!r} 应编译不过")
 
 
 def _step_file(path, pattern: str) -> None:
@@ -57,23 +88,24 @@ def test_loads_recursively_in_sorted_order_and_registers(tmp_path):
     _step_file(tmp_path / "a_first.py", "P-a")
     _step_file(tmp_path / "sub" / "nested.py", "P-nested")
 
+    root = tmp_path.resolve()
     before = len(d._REGISTRY)
     loaded = load_user_steps(str(tmp_path))
 
-    assert [f.name for f in loaded] == ["a_first.py", "b_second.py", "nested.py"]  # 排序（子目录名 'sub' 在后）
-    added = [e.raw for e in d._REGISTRY[before:]]
-    assert added == ["P-a", "P-b", "P-nested"]  # 注册进同一张表、顺序即加载顺序
-    # 自述入口看到的即这张表（ADR 0036 真值单一）
-    assert "P-nested" in [e["pattern"] for e in d.list_registry()]
+    # 返回加载的文件、按相对路径排序（子目录名 'sub' 在后）；注册进同一张表、顺序即加载顺序，自述入口看到的即这张表（ADR 0036 真值单一）
+    assert (loaded, d.list_registry()[before:]) == (
+        [root / "a_first.py", root / "b_second.py", root / "sub" / "nested.py"], [_listed("P-a"), _listed("P-b"), _listed("P-nested")])
 
 
 def test_same_basename_in_different_dirs_both_load(tmp_path):
     """不同子目录的同名文件都要加载（合成模块名用相对路径、不是 basename，否则后者覆盖前者）。"""
     _step_file(tmp_path / "a" / "login.py", "P-a-login")
     _step_file(tmp_path / "b" / "login.py", "P-b-login")
+    root = tmp_path.resolve()
     before = len(d._REGISTRY)
-    load_user_steps(str(tmp_path))
-    assert sorted(e.raw for e in d._REGISTRY[before:]) == ["P-a-login", "P-b-login"]
+    loaded = load_user_steps(str(tmp_path))
+    assert (loaded, d.list_registry()[before:]) == (
+        [root / "a" / "login.py", root / "b" / "login.py"], [_listed("P-a-login"), _listed("P-b-login")])
 
 
 def test_symlink_to_file_loads_its_target(tmp_path):
@@ -87,8 +119,8 @@ def test_symlink_to_file_loads_its_target(tmp_path):
     before = len(d._REGISTRY)
     loaded = load_user_steps(str(steps))
 
-    assert [f.name for f in loaded] == ["login.py"]
-    assert [e.raw for e in d._REGISTRY[before:]] == ["P-linked"]
+    # 返回的是 steps 目录里那个名字（链接本身），注册的是目标文件里的那一条
+    assert (loaded, d.list_registry()[before:]) == ([steps.resolve() / "login.py"], [_listed("P-linked")])
 
 
 def test_symlink_to_dir_with_step_name_fails_loud(tmp_path):
@@ -99,9 +131,10 @@ def test_symlink_to_dir_with_step_name_fails_loud(tmp_path):
     _step_file(tmp_path / "shared" / "inner.py", "P-inner")
     (steps / "odd.py").symlink_to(tmp_path / "shared", target_is_directory=True)
 
-    with pytest.raises(UserStepsError) as ei:
-        load_user_steps(str(steps))
-    assert "odd.py" in str(ei.value)
+    odd = steps.resolve() / "odd.py"
+    # 打开目录时的错误号与说明随平台而变，取本机的值
+    assert outcome(load_user_steps, str(steps)) == Raised(
+        UserStepsError, f"steps 文件加载失败：{odd}：IsADirectoryError: [Errno {errno.EISDIR}] {os.strerror(errno.EISDIR)}: {str(odd)!r}")
 
 
 # ---- (b) 排除规则 ----
@@ -114,8 +147,7 @@ def test_excludes_underscore_and_test_prefixed_files(tmp_path):
     before = len(d._REGISTRY)
     loaded = load_user_steps(str(tmp_path))
 
-    assert [f.name for f in loaded] == ["real.py"]
-    assert [e.raw for e in d._REGISTRY[before:]] == ["P-real"]
+    assert (loaded, d.list_registry()[before:]) == ([tmp_path.resolve() / "real.py"], [_listed("P-real")])
 
 
 def test_excludes_files_under_underscore_dirs(tmp_path):
@@ -128,8 +160,7 @@ def test_excludes_files_under_underscore_dirs(tmp_path):
     before = len(d._REGISTRY)
     loaded = load_user_steps(str(tmp_path))
 
-    assert [f.name for f in loaded] == ["real.py"]
-    assert [e.raw for e in d._REGISTRY[before:]] == ["P-real"]
+    assert (loaded, d.list_registry()[before:]) == ([tmp_path.resolve() / "real.py"], [_listed("P-real")])
 
 
 def test_underscore_dir_still_importable_relatively(tmp_path):
@@ -145,8 +176,8 @@ def test_underscore_dir_still_importable_relatively(tmp_path):
         encoding="utf-8",
     )
     before = len(d._REGISTRY)
-    load_user_steps(str(tmp_path))
-    assert [e.raw for e in d._REGISTRY[before:]] == ["P-from-page-object"]
+    loaded = load_user_steps(str(tmp_path))
+    assert (loaded, d.list_registry()[before:]) == ([tmp_path.resolve() / "uses_page_object.py"], [_listed("P-from-page-object")])
 
 
 def test_underscore_helper_still_importable_relatively(tmp_path):
@@ -161,44 +192,44 @@ def test_underscore_helper_still_importable_relatively(tmp_path):
         encoding="utf-8",
     )
     before = len(d._REGISTRY)
-    load_user_steps(str(tmp_path))
-    assert [e.raw for e in d._REGISTRY[before:]] == ["P-from-helper"]
+    loaded = load_user_steps(str(tmp_path))
+    assert (loaded, d.list_registry()[before:]) == ([tmp_path.resolve() / "uses_helper.py"], [_listed("P-from-helper")])
 
 
 # ---- (c) fail-loud ----
 def test_syntax_error_fails_loud_naming_the_file(tmp_path):
-    (tmp_path / "broken.py").write_text("def h(:\n", encoding="utf-8")
-    with pytest.raises(UserStepsError) as ei:
-        load_user_steps(str(tmp_path))
-    assert "broken.py" in str(ei.value) and "SyntaxError" in str(ei.value)
+    source = "def h(:\n"
+    (tmp_path / "broken.py").write_text(source, encoding="utf-8")
+    broken = tmp_path.resolve() / "broken.py"
+    assert outcome(load_user_steps, str(tmp_path)) == Raised(
+        UserStepsError, f"steps 文件加载失败：{broken}：SyntaxError: {_syntax_error(source, broken)}")
 
 
 def test_import_error_fails_loud_naming_the_file(tmp_path):
     (tmp_path / "bad_import.py").write_text("import definitely_not_a_real_module_xyz\n", encoding="utf-8")
-    with pytest.raises(UserStepsError) as ei:
-        load_user_steps(str(tmp_path))
-    assert "bad_import.py" in str(ei.value) and "ModuleNotFoundError" in str(ei.value)
+    assert outcome(load_user_steps, str(tmp_path)) == Raised(
+        UserStepsError, f"steps 文件加载失败：{tmp_path.resolve() / 'bad_import.py'}：ModuleNotFoundError: "
+                        "No module named 'definitely_not_a_real_module_xyz'")
 
 
 def test_broken_file_does_not_leave_half_module_in_sys_modules(tmp_path):
     (tmp_path / "broken.py").write_text("raise RuntimeError('boom')\n", encoding="utf-8")
-    with pytest.raises(UserStepsError):
-        load_user_steps(str(tmp_path))
-    assert "gherkai_user_steps.broken" not in sys.modules  # 半成品模块不留在表里骗后续 import
+    got = outcome(load_user_steps, str(tmp_path))
+    # 半成品模块不留在表里骗后续 import
+    assert (got, "gherkai_user_steps.broken" in sys.modules) == (
+        Raised(UserStepsError, f"steps 文件加载失败：{tmp_path.resolve() / 'broken.py'}：RuntimeError: boom"), False)
 
 
 def test_missing_dir_fails_loud(tmp_path):
     """给了目录但不存在就是配置错，不是「没定制」——必须响亮（否则确定性 step 全静默变 AI）。"""
-    with pytest.raises(UserStepsError) as ei:
-        load_user_steps(str(tmp_path / "nope"))
-    assert "nope" in str(ei.value)
+    assert outcome(load_user_steps, str(tmp_path / "nope")) == Raised(
+        UserStepsError, f"steps 目录不存在或不是目录：{tmp_path / 'nope'}（GHERKAI_STEPS_DIR 指向它）")
 
 
 def test_file_instead_of_dir_fails_loud(tmp_path):
     f = tmp_path / "steps.py"
     f.write_text("", encoding="utf-8")
-    with pytest.raises(UserStepsError):
-        load_user_steps(str(f))
+    assert outcome(load_user_steps, str(f)) == Raised(UserStepsError, f"steps 目录不存在或不是目录：{f}（GHERKAI_STEPS_DIR 指向它）")
 
 
 @pytest.mark.parametrize("root", [None, "", "   "])
@@ -240,34 +271,26 @@ def test_capabilities_subprocess_includes_user_steps(tmp_path):
     跨了「进程 + env + argv」这条边（in-process 断言只证 registry，证不到自述入口先加载了 steps）。
     """
     _step_file(tmp_path / "mine.py", "P-user-visible")
-    proc = subprocess.run(
-        [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-        capture_output=True, timeout=60, env={**_clean_env(), "GHERKAI_STEPS_DIR": str(tmp_path)},
-    )
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    caps = json.loads(proc.stdout.decode("utf-8"))
-    patterns = [e["pattern"] for e in caps["deterministic_steps"]]  # 清单是自述对象的一个键（ADR 0036「5.」）
-    assert "P-user-visible" in patterns
-    from gherkai_worker_novaact.deterministic_steps import ADDRESS_PATTERN
-    assert ADDRESS_PATTERN in patterns  # 内建导航条目仍在（叠加、不是替换，ADR 0020 第 3 条）
+    got = novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path)))
+    # 清单是自述对象的一个键（ADR 0036「5.」）；内建导航条目仍在、使用方的接在后面（叠加、不是替换，ADR 0020 第 3 条）
+    assert (got.code, json_lines(got.out), got.err) == (
+        0, [_self_description(_listed("P-user-visible"))], f"worker: 已加载使用方 steps 1 个文件（{tmp_path}）\n")
 
 
 def test_broken_steps_dir_makes_capabilities_exit_nonzero(tmp_path):
     """fail-loud 到进程边界：坏 step 文件 → 自述入口也非 0 退出、stderr 指名文件（不静默给出残缺清单）。"""
-    (tmp_path / "broken.py").write_text("def h(:\n", encoding="utf-8")
-    proc = subprocess.run(
-        [sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-        capture_output=True, timeout=60, env={**_clean_env(), "GHERKAI_STEPS_DIR": str(tmp_path)},
-    )
-    assert proc.returncode == EX_STEPS_LOAD, (proc.returncode, proc.stderr.decode()[-500:])
-    assert "broken.py" in proc.stderr.decode("utf-8")
-    assert proc.stdout.decode("utf-8").strip() == ""  # 没吐半份清单
+    source = "def h(:\n"
+    (tmp_path / "broken.py").write_text(source, encoding="utf-8")
+    broken = tmp_path.resolve() / "broken.py"
+    # 退出码 2、标准输出为空（没吐半份清单）、标准错误恰是点名文件的那一行
+    assert novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path))) == WorkerExit(
+        2, "", f"worker: steps 文件加载失败：{broken}：SyntaxError: {_syntax_error(source, broken)}\n")
 
 
 def test_loaded_count_line_on_stderr_subprocess(tmp_path):
     """加载成功也留一行 stderr（文件数 + 目录）：使用方据它分清「目录没被读到」与「pattern 没命中」。steps 目录里有 mine.py 与
     sub/other.py 两个文件（各注册一条）时，两个非 job 入口的标准错误都恰是这一行：--match-steps 对 P-x 与 nothing 两步以 0 退出、
-    标准输出恰是逐条的回答；--capabilities 以 0 退出、标准输出是一个 JSON 对象（其中的清单见上面含使用方 step 的那条用例）。"""
+    标准输出恰是逐条的回答；--capabilities 以 0 退出、标准输出恰是一个自述对象，清单是内建导航之后接 P-x 与 P-y 两条。"""
     _step_file(tmp_path / "mine.py", "P-x")
     _step_file(tmp_path / "sub" / "other.py", "P-y")
     env = worker_env(GHERKAI_STEPS_DIR=str(tmp_path))
@@ -276,21 +299,7 @@ def test_loaded_count_line_on_stderr_subprocess(tmp_path):
     assert novaact_worker_exit("--match-steps", stdin=query, env=env) == WorkerExit(
         0, '[{"pattern": "P-x", "description": "d"}, null]\n', loaded)
     got = novaact_worker_exit("--capabilities", env=env)
-    assert (got.code, len(json_lines(got.out)), got.err) == (0, 1, loaded)
-
-
-def test_no_loaded_line_when_nothing_injected(tmp_path):
-    """未注入目录表示使用方没定制，正常路径不打这行（诊断行不许变成人人都看见的噪声）：--capabilities 以 0 退出，标准错误为空。"""
-    got = novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=None))
-    assert (got.code, got.err) == (0, "")
-
-
-def _clean_env() -> dict:
-    """子进程 env：保留 PATH/PYTHONPATH 等运行必需项，剥掉可能干扰的 GHERKAI_* / AWS 落点。"""
-    import os
-
-    keep = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
-    return {k: v for k, v in os.environ.items() if k in keep}
+    assert (got.code, json_lines(got.out), got.err) == (0, [_self_description(_listed("P-x"), _listed("P-y"))], loaded)
 
 
 def test_capabilities_subprocess_reports_targets_of_multi_handle_registration(tmp_path):
@@ -303,15 +312,13 @@ def test_capabilities_subprocess_reports_targets_of_multi_handle_registration(tm
         "              'webdriver': [{'ui_kinds': ['web'], 'requires': ['web_context'], 'handler': on_device}]},\n"
         "              description='d', example='Then 页面地址匹配 \"/x\"', keywords=('Then',))\n",
         encoding="utf-8")
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-                          capture_output=True, timeout=60, env={**_clean_env(), "GHERKAI_STEPS_DIR": str(tmp_path)})
-    assert proc.returncode == 0, proc.stderr.decode()[-500:]
-    caps = json.loads(proc.stdout.decode("utf-8"))
-    entry = next(e for e in caps["deterministic_steps"] if e["pattern"] == r'页面地址匹配 "(?P<pattern>[^"]+)"')
-    assert entry["targets"] == [{"device": "desktop", "ui_kinds": ["web"]},
-                                {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]},
-                                {"device": "ios", "ui_kinds": ["web"], "requires": ["web_context"]}]
-    assert entry["keywords"] == ["Then"]
+    got = novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path)))
+    multi = {"pattern": r'页面地址匹配 "(?P<pattern>[^"]+)"', "description": "d", "example": 'Then 页面地址匹配 "/x"', "keywords": ["Then"],
+             "targets": [{"device": "desktop", "ui_kinds": ["web"]},
+                         {"device": "android", "ui_kinds": ["web"], "requires": ["web_context"]},
+                         {"device": "ios", "ui_kinds": ["web"], "requires": ["web_context"]}]}
+    assert (got.code, json_lines(got.out), got.err) == (
+        0, [_self_description(multi)], f"worker: 已加载使用方 steps 1 个文件（{tmp_path}）\n")
 
 
 def test_registration_validation_failure_makes_loader_exit_nonzero_naming_file(tmp_path):
@@ -321,12 +328,9 @@ def test_registration_validation_failure_makes_loader_exit_nonzero_naming_file(t
         "def h(ctx):\n    pass\n"
         "deterministic('重叠', {'webdriver': [{'devices': ['android'], 'handler': h}, {'ui_kinds': ['web'], 'devices': ['android'], 'handler': h}]},\n"
         "              description='d', example='When 重叠')\n", encoding="utf-8")
-    proc = subprocess.run([sys.executable, "-m", "gherkai_worker_novaact", "--capabilities"],
-                          capture_output=True, timeout=60, env={**_clean_env(), "GHERKAI_STEPS_DIR": str(tmp_path)})
-    assert proc.returncode == EX_STEPS_LOAD, (proc.returncode, proc.stderr.decode()[-500:])
-    err = proc.stderr.decode("utf-8")
-    assert "overlap.py" in err and "覆盖同一个" in err
-    assert proc.stdout.decode("utf-8").strip() == ""
+    assert novaact_worker_exit("--capabilities", env=worker_env(GHERKAI_STEPS_DIR=str(tmp_path))) == WorkerExit(
+        2, "", f"worker: steps 文件加载失败：{tmp_path.resolve() / 'overlap.py'}：ValueError: deterministic('重叠') 的两个 webdriver "
+               "条目覆盖同一个（设备, 界面类型）组合 android/web：一个 step 在一个目标上只能有一份实现，不论 requires 是否相同\n")
 
 
 # 使用方 step 文件里一条注册的写法，与 worker 加载这个文件时报出的那一句（ValueError 之后的部分）。类型不对的几种（ADR 0036「边界与

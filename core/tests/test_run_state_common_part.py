@@ -32,19 +32,16 @@ from gherkai_core.serialize import (
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, aws_requests, file_ops, typed  # noqa: E402
+from _exits import Raised, aws_requests, file_ops, outcome, typed  # noqa: E402
 
 
 def _exit(call, *args, **kwargs):
-    """调用一次，给出整份出口，按确切类型与期望相比（`typed`）：返回值；抛出时是确切类型与整句（`Raised`），公共部分读不出的另带它的
-    `what`。"""
-    try:
-        value = call(*args, **kwargs)
-    except CommonPartUnreadable as exc:
-        return typed((Raised(type(exc), str(exc)), exc.what))
-    except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
-        return typed(Raised(type(exc), str(exc)))
-    return typed(value)
+    """调用一次（`outcome`），给出整份出口，按确切类型与期望相比（`typed`）：返回值；抛出时是确切类型与整句（`Raised`），公共部分读不出
+    的另带它的 `what`。"""
+    got = outcome(call, *args, **kwargs)
+    if isinstance(got, Raised) and isinstance(got.error, CommonPartUnreadable):
+        return typed((got, got.error.what))
+    return typed(got)
 
 
 def _unreadable(what: str) -> tuple:
@@ -258,10 +255,8 @@ def test_both_run_stores_read_the_counters_alike(tmp_path: Path, ddb_run_store, 
     else:
         [key] = attrs
         for store in stores:
-            with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-                store.load_run_state("r")
-            assert type(raised.value) is ValueError  # 两端同一类，只按约定捕获 ValueError 的调用方两端都接得住
-            assert str(raised.value) == f"运行态的 {key} 须为整数"  # 两端同一句，不写读到的值
+            # 两端同一类，只按约定捕获 ValueError 的调用方两端都接得住；两端同一句，不写读到的值
+            assert _exit(store.load_run_state, "r") == Raised(ValueError, f"运行态的 {key} 须为整数"), type(store).__name__
 
 
 @pytest.mark.parametrize("cloud", [False, True], ids=["local", "cloud"])
@@ -412,9 +407,8 @@ def test_an_unfinished_run_whose_common_part_cannot_be_read_raises_the_common_pa
     for store, what in ((LocalRunStore(tmp_path), "job 清单缺失或形态不对"), (ddb_run_store, "写入序号不是整数")):
         assert _exit(store.load_run_state, "r") == _unreadable(what)
         read = store.load_run_state_unless_finished("r")
-        error = read.error
-        assert (read.status, read.state, Raised(type(error), str(error)), getattr(error, "what", None)) == (
-            None, None, *_unreadable(what))
+        assert (read.status, read.state) == (None, None)
+        assert _exit(_raise, read.error) == _unreadable(what)
 
 
 def test_a_finished_run_whose_rest_parses_is_read_whole_without_checking_the_write_seq(ddb_run_store):
@@ -479,24 +473,23 @@ def test_a_wrongly_typed_field_makes_the_whole_state_unreadable_on_both_run_stor
         else:
             ddb_run_store._table.put_item(Item={**raw, "item_type": "STATE"})
             store = ddb_run_store
-        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-            store.load_run_state("r")
-        if (backend, status, key) == ("local", "running", "scope_id"):
-            assert (type(raised.value), str(raised.value), raised.value.what) == (
-                CommonPartUnreadable, "job 清单缺失或形态不对", "job 清单缺失或形态不对")
+        common_unreadable = (backend, status, key) == ("local", "running", "scope_id")
+        if common_unreadable:
+            expected = _unreadable("job 清单缺失或形态不对")
         else:
             # 整句逐字比：只点名字段与所属的 job（本机条目的 scope_id 不是字符串时那个 job 没有可点的名字）；只比结尾照不出插在前面的
             # 类型名
             owner = "运行态的" if where == "run" else ("运行态里 job 条目的" if key == "scope_id" else "运行态里 job a 的")
-            assert type(raised.value) is ValueError and str(raised.value) == f"{owner} {key} 须为字符串", (backend, raised.value)
+            expected = Raised(ValueError, f"{owner} {key} 须为字符串")
+        assert _exit(store.load_run_state, "r") == expected, backend
         read = store.load_run_state_unless_finished("r")
         if status == "failed":
-            assert (read.finished, read.unreadable, read.status) == (True, False, Status.FAILED), backend
+            assert (read.finished, read.unreadable, read.status, read.state, read.error) == (True, False, Status.FAILED, None, None), \
+                backend
         else:
-            common_unreadable = isinstance(raised.value, CommonPartUnreadable)
-            assert (read.finished, read.unreadable) == (False, True), backend
-            assert read.status == (None if common_unreadable else Status.RUNNING)
-            assert type(read.error) is type(raised.value) and str(read.error) == str(raised.value)
+            assert (read.finished, read.unreadable, read.status, read.state) == (
+                False, True, None if common_unreadable else Status.RUNNING, None), backend
+            assert _exit(_raise, read.error) == expected, backend
 
 
 @pytest.mark.parametrize("status", ["failed", "running"], ids=["finished", "unfinished"])
@@ -542,10 +535,7 @@ def test_jobs_missing_or_not_well_formed_in_a_finished_run_say_the_common_part_s
     异常，说明与公共部分对 jobs 读不出说的是同一句，不带解释器的报错原文（这一句经 `status`、`explain` 到使用方终端）。两个 run store
     一样，抛的都是 ValueError。"""
     for store in _write_both(tmp_path, ddb_run_store, "failed", _JOBS_NOT_WELL_FORMED[damage]):
-        with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-            store.load_run_state("r")
-        assert type(raised.value) is ValueError, (type(store).__name__, raised.value)
-        assert str(raised.value) == "job 清单缺失或形态不对", (type(store).__name__, raised.value)
+        assert _exit(store.load_run_state, "r") == Raised(ValueError, "job 清单缺失或形态不对"), type(store).__name__
 
 
 def test_cloud_jobs_that_are_a_list_in_a_finished_run_are_unreadable_with_a_value_error(ddb_run_store):
@@ -553,10 +543,7 @@ def test_cloud_jobs_that_are_a_list_in_a_finished_run_are_unreadable_with_a_valu
     那一句。"""
     ddb_run_store._table.put_item(Item={"run_id": "r", "item_type": "STATE", "status": "failed", "write_seq": 4,
                                         "jobs": [{"scope_id": "a", "status": "failed"}]})
-    with pytest.raises(UNREADABLE_RECORD_ERRORS) as raised:
-        ddb_run_store.load_run_state("r")
-    assert type(raised.value) is ValueError
-    assert str(raised.value) == "job 清单缺失或形态不对"
+    assert _exit(ddb_run_store.load_run_state, "r") == Raised(ValueError, "job 清单缺失或形态不对")
 
 
 @pytest.mark.parametrize("status", ["failed", "running"], ids=["finished", "unfinished"])
@@ -569,10 +556,8 @@ def test_local_jobs_that_are_an_empty_map_or_an_empty_string_are_not_read_as_no_
     (tmp_path / "r").mkdir()
     (tmp_path / "r" / "run_state.json").write_text(json.dumps({"run_id": "r", "status": status, "jobs": jobs}),
                                                     encoding="utf-8")
-    with pytest.raises(ValueError) as raised:
-        LocalRunStore(tmp_path).load_run_state("r")
-    assert type(raised.value) is (ValueError if status == "failed" else CommonPartUnreadable)
-    assert str(raised.value) == "job 清单缺失或形态不对"
+    assert _exit(LocalRunStore(tmp_path).load_run_state, "r") == (
+        Raised(ValueError, "job 清单缺失或形态不对") if status == "failed" else _unreadable("job 清单缺失或形态不对"))
 
 
 @pytest.mark.parametrize("status, read_status", [("failed", Status.FAILED), ("running", Status.RUNNING)],
@@ -604,10 +589,7 @@ def test_a_job_status_that_cannot_be_read_in_a_finished_run_names_the_job_on_bot
     ValueError，说明点名这个 job 与读不出的是它的状态，不带解释器或枚举的报错原文（这一句经 `status`、`explain` 到使用方终端）。两个
     run store 同一句。"""
     for store in _write_both(tmp_path, ddb_run_store, "failed", _JOB_STATUS_UNREADABLE[damage]):
-        with pytest.raises(ValueError) as raised:
-            store.load_run_state("r")
-        assert (type(raised.value), str(raised.value)) == (ValueError, "运行态里 job a 的状态缺失或不是认得的状态值"), (
-            type(store).__name__, raised.value)
+        assert _exit(store.load_run_state, "r") == Raised(ValueError, "运行态里 job a 的状态缺失或不是认得的状态值"), type(store).__name__
 
 
 def test_a_full_parse_given_an_unreadable_run_status_says_the_common_part_sentence():

@@ -6,22 +6,26 @@ moto 抓不到的真 DDB Stream 触发 / EventBridge / 真 Fargate 是真实运�
 """
 from __future__ import annotations
 
-import json
+import sys
 import weakref
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from gherkai_core.adapters.event_log import DdbEventLog
 from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
 from gherkai_core.adapters.fargate_engine import EXIT_SK, events_pk
-from gherkai_core.errors import EventProtocolViolation
 from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.project import project
 from gherkai_core.serialize import instant_to_iso
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 from tests.conftest import jobs_objects_for
 from tests.fake_engine import FAR_DEADLINE
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, json_lines, matching, outcome, process_exit, worker_env  # noqa: E402
 
 
 def _job(sid: str, timeout_s: float = 7200.0) -> Job:
@@ -116,7 +120,7 @@ def test_ddb_has_exit_single_scope(events_table):
     log.record_exit("a", 0)
     assert log.has_exit("a") is True
     assert log.has_exit("b") is False  # 同 run 别的 scope 不串扰
-    assert sent == [{"TableName": _EVENTS_TABLE, "Key": {"pk": {"S": events_pk("run-1", sid)}, "seq": {"N": str(EXIT_SK)}},
+    assert sent == [{"TableName": "gherkai-events", "Key": {"pk": {"S": f"run-1#{sid}"}, "seq": {"N": "1000000000000000000"}},
                      "ConsistentRead": True} for sid in ("a", "a", "b")]
 
 
@@ -373,8 +377,8 @@ def test_numbers_are_judged_by_value_and_the_upper_bound_of_expires_at_is_accept
     _put_raw("a", _raw_item("1.0", '{"type":"scope_started","scopeId":"a"}', expires_at=str(2 ** 53)))
     _put_raw("a", _raw_item("2", _step_body(0), expires_at="1E+3"))
     recs = _log(["a"]).records()
-    assert [(r.kind, r.seq, r.emit_ts) for r in recs] == [("event", 1, float(2 ** 53 - EVENTS_TTL_S)),
-                                                         ("event", 2, float(1000 - EVENTS_TTL_S))]
+    assert [(r.kind, r.seq, r.emit_ts) for r in recs] == [("event", 1, float(2 ** 53 - 7 * 24 * 3600)),
+                                                         ("event", 2, float(1000 - 7 * 24 * 3600))]
 
 
 def test_an_underflowing_number_in_an_extra_attribute_is_not_read(events_table):
@@ -394,8 +398,8 @@ def test_an_underflowing_number_in_an_extra_attribute_is_not_read(events_table):
     assert [(r.scope_id, r.kind, r.seq) for r in recs] == [
         ("a", "event", 1), ("a", "event", 2), ("a", "event", 3), ("b", "event", 1), ("b", "truncated", 2)]
     assert recs[-1].reason == f"worker 异常：{_EXPIRES_RULE}，实际类型为 N"
-    with pytest.raises(Underflow):
-        events_table.query(KeyConditionExpression=Key("pk").eq(events_pk("run-1", "a")))
+    assert outcome(events_table.query, KeyConditionExpression=Key("pk").eq(events_pk("run-1", "a"))) == Raised(
+        Underflow, "[<class 'decimal.Underflow'>, <class 'decimal.Inexact'>, <class 'decimal.Rounded'>]")
 
 
 def test_a_truncation_on_the_first_page_keeps_the_exit_record_on_the_next_page():
@@ -533,10 +537,6 @@ def test_rereading_the_same_entries_gives_the_same_records(events_table):
 def test_the_sentence_for_a_string_set_does_not_depend_on_the_hash_seed(tmp_path):
     """字符串集合的成员在 Python 的集合里的先后随解释器的哈希种子变（ADR 0024「条目形态」条的依据）：违约句只写类型标记，几个不同的
     哈希种子之下逐字相同。替身交出的集合成员取自集合，各个种子下的成员先后确实不同，断言才不空转。"""
-    import os
-    import subprocess
-    import sys
-
     script = tmp_path / "probe.py"
     script.write_text(
         "import json\n"
@@ -547,13 +547,15 @@ def test_the_sentence_for_a_string_set_does_not_depend_on_the_hash_seed(tmp_path
         "        return {'Items': [{'pk': {'S': 'r#a'}, 'seq': {'N': '1'}, 'body': {'SS': members}, 'expires_at': {'N': '1'}}]}\n"
         "[cut] = DdbEventLog(Client(), 't', 'r', ['a']).records()\n"
         "print(json.dumps([cut.reason, members]))\n", encoding="utf-8")
+    names = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
     seen = []
     for seed in ("1", "2", "3", "4", "5", "6"):
-        out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True,
-                             env={**os.environ, "PYTHONHASHSEED": seed}).stdout
-        seen.append(json.loads(out))
-    assert {reason for reason, _ in seen} == {f"worker 异常：{_BODY_RULE}，实际类型为 SS"}
-    assert len({tuple(members) for _, members in seen}) > 1
+        got = process_exit([sys.executable, str(script)], env=worker_env(PYTHONHASHSEED=seed))
+        # 成员的先后随种子变，用例固定不了：按要素比（恰是这几个成员的一种排列），句子逐字比
+        assert (got.code, json_lines(got.out), got.err) == (
+            0, [[f"worker 异常：{_BODY_RULE}，实际类型为 SS", matching("这几个成员的一种排列", lambda m: sorted(m) == names)]], ""), seed
+        seen.append(tuple(json_lines(got.out)[0].value[1]))
+    assert len(set(seen)) > 1
 
 
 def test_only_the_reserved_key_holds_the_exit_record(events_table):
@@ -583,16 +585,15 @@ def test_the_exit_record_is_decoded_from_its_raw_attributes(events_table):
     [exit_rec] = [r.exited for r in log.records() if r.scope_id == "a"]
     assert (exit_rec.exit_code, exit_rec.timed_out, exit_rec.reason, exit_rec.exited_at) == (137, True, "TaskFailedToStart: x", at)
     stored = events_table.get_item(Key={"pk": events_pk("run-1", "a"), "seq": EXIT_SK})["Item"]
-    assert stored == {"pk": events_pk("run-1", "a"), "seq": EXIT_SK, "item_type": "exit", "exit_code": 137, "timed_out": True,
+    assert stored == {"pk": "run-1#a", "seq": 10 ** 18, "item_type": "exit", "exit_code": 137, "timed_out": True,
                       "reason": "TaskFailedToStart: x", "exited_at": "2026-11-08T10:05:01+00:00"}
     # timed_out 显式写成假时解出假（平台写退出记录时省掉值为假的这一项，这里守住写了的情形）
     _put_raw("b", {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}, "timed_out": {"BOOL": False}})
     [exit_b] = [r.exited for r in log.records() if r.scope_id == "b"]
     assert (exit_b.exit_code, exit_b.timed_out) == (0, False) and exit_b.timed_out is False
     _put_raw("b", {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": {"N": "0"}, "exited_at": {"S": "不是时刻"}})
-    with pytest.raises(ValueError) as exc:
-        log.records()
-    assert not isinstance(exc.value, EventProtocolViolation)  # 违约类型是 ValueError 的子类，这里要的是原样抛出的那一种
+    # 确切类型是 ValueError，不是违约类型（EventProtocolViolation 是 ValueError 的子类）：解析时刻的错误原样抛出
+    assert outcome(log.records) == Raised(ValueError, "Invalid isoformat string: '不是时刻'")
 
 
 def test_the_exit_code_is_read_by_its_integer_value(events_table):
@@ -607,10 +608,8 @@ def test_the_exit_code_is_read_by_its_integer_value(events_table):
     for scope, value, tag in (("fraction", {"N": "1.5"}, "N"), ("beyond_float", {"N": "100.00000000000000000000000000000000001"}, "N"),
                               ("string", {"S": "100"}, "S")):
         _put_raw(scope, {"seq": {"N": str(EXIT_SK)}, "item_type": {"S": "exit"}, "exit_code": value})
-        with pytest.raises(ValueError) as exc:
-            _log([scope]).records()
-        assert not isinstance(exc.value, EventProtocolViolation)
-        assert str(exc.value) == f"退出记录的 exit_code 属性须为整数，实际类型为 {tag}"
+        # 确切类型是 ValueError，不是违约类型（EventProtocolViolation 是 ValueError 的子类）
+        assert outcome(_log([scope]).records) == Raised(ValueError, f"退出记录的 exit_code 属性须为整数，实际类型为 {tag}")
 
 
 def test_the_timed_out_exit_record_reads_back_whole_as_written(events_table):
@@ -695,21 +694,30 @@ class _FakeStartEngine:
     def start_scope(self, job): self.started.append(job.scope_id)
 
 
-def test_cloud_launcher_arms_timeout_watch():
+def _launched(caplog, launcher, job):
+    """launch 一次：返回（返回值或 `Raised`，这一次记下的全部日志）。日志每条是（logger 名, 级别名, 消息, 带着的异常的 `Raised` 或
+    None）；cloud_launcher 的 logger 的级别在这一次里放到 DEBUG，它各级别的记录都收得到。"""
+    import logging
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="gherkai_core.adapters.cloud_launcher"):
+        got = outcome(launcher.launch, job, cutoff_at=_CUTOFF)
+    return got, [(r.name, r.levelname, r.getMessage(), Raised.of(r.exc_info[1]) if r.exc_info else None) for r in caplog.records]
+
+
+def test_cloud_launcher_arms_timeout_watch(caplog):
     """每个 job 都有截止时刻 → launch 后 arm(run_id, scope_id, at)（ADR 0034「job timeout」节的云端后端一侧）：at 就是 tick 算出的
-    截止时刻，原样转交，launcher 不再由预算推算，到点时刻也不按 arm 时刻。"""
+    截止时刻，原样转交，launcher 不再由预算推算，到点时刻也不按 arm 时刻。不记日志。"""
     from gherkai_core.adapters.cloud_launcher import CloudLauncher
 
     eng, watch = _FakeStartEngine(), _RecorderWatch()
-    CloudLauncher(lambda name: eng, run_id="run-1", timeout_watch=watch).launch(
-        _job("a", timeout_s=60.0), cutoff_at=_CUTOFF)
-    assert eng.started == ["a"]
-    assert watch.armed == [("run-1", "a", _CUTOFF)]
+    got = _launched(caplog, CloudLauncher(lambda name: eng, run_id="run-1", timeout_watch=watch), _job("a", timeout_s=60.0))
+    assert (got, eng.started, watch.armed) == ((None, []), ["a"], [("run-1", "a", _CUTOFF)])
 
 
-def test_cloud_launcher_arms_before_start_scope():
+def test_cloud_launcher_arms_before_start_scope(caplog):
     """武装先于起 task（ADR 0034「job timeout」节 best-effort 边界）：launch 与其失败补偿双失败时，
-    先建的 schedule 到点仍收敛——顺序倒过来（先 start 后 arm）双失败会失去最后兜底。"""
+    先建的 schedule 到点仍收敛——顺序倒过来（先 start 后 arm）双失败会失去最后兜底。不记日志。"""
     from gherkai_core.adapters.cloud_launcher import CloudLauncher
 
     order = []
@@ -720,15 +728,14 @@ def test_cloud_launcher_arms_before_start_scope():
     class OrderEngine:
         def start_scope(self, job): order.append("start")
 
-    CloudLauncher(lambda name: OrderEngine(), run_id="run-1", timeout_watch=OrderWatch()).launch(
-        _job("a", timeout_s=60.0), cutoff_at=_CUTOFF)
-    assert order == ["arm", "start"]
+    got = _launched(caplog, CloudLauncher(lambda name: OrderEngine(), run_id="run-1", timeout_watch=OrderWatch()),
+                    _job("a", timeout_s=60.0))
+    assert (got, order) == ((None, []), ["arm", "start"])
 
 
-def test_cloud_launcher_launch_failure_still_armed_and_raises():
+def test_cloud_launcher_launch_failure_still_armed_and_raises(caplog):
     """start_scope 抛异常：arm 已先行（schedule 在，双失败兜底生效）、异常照常冒泡（tick 靠它触发
-    launch 失败补偿——不许被吞）。"""
-    import pytest
+    launch 失败补偿——不许被吞）。不记日志。"""
     from gherkai_core.adapters.cloud_launcher import CloudLauncher
 
     watch = _RecorderWatch()
@@ -736,37 +743,39 @@ def test_cloud_launcher_launch_failure_still_armed_and_raises():
     class BoomEngine:
         def start_scope(self, job): raise RuntimeError("RunTask placement failure")
 
-    with pytest.raises(RuntimeError, match="placement"):
-        CloudLauncher(lambda name: BoomEngine(), run_id="run-1", timeout_watch=watch).launch(
-            _job("a", timeout_s=60.0), cutoff_at=_CUTOFF)
-    assert watch.armed == [("run-1", "a", _CUTOFF)]  # 武装已完成、不随 launch 失败丢失
+    launcher = CloudLauncher(lambda name: BoomEngine(), run_id="run-1", timeout_watch=watch)
+    # 武装已完成、不随 launch 失败丢失
+    assert (_launched(caplog, launcher, _job("a", timeout_s=60.0)), watch.armed) == (
+        (Raised(RuntimeError, "RunTask placement failure"), []), [("run-1", "a", _CUTOFF)])
 
 
-def test_cloud_launcher_arm_failure_does_not_block_launch():
-    """武装失败 best-effort（ADR 0034「job timeout」节边界）：不抛、task 已起——降级 tick 防御扫。"""
+def test_cloud_launcher_arm_failure_does_not_block_launch(caplog):
+    """武装失败 best-effort（ADR 0034「job timeout」节边界）：不抛、task 已起——降级 tick 防御扫，记一条带着那个异常的警告。"""
     from gherkai_core.adapters.cloud_launcher import CloudLauncher
 
     eng = _FakeStartEngine()
-    CloudLauncher(lambda name: eng, run_id="run-1",
-                  timeout_watch=_RecorderWatch(raise_on_arm=True)).launch(_job("a", timeout_s=60.0),
-                                                                          cutoff_at=_CUTOFF)
-    assert eng.started == ["a"]  # launch 完成、异常被兜（日志降级）
+    got = _launched(caplog, CloudLauncher(lambda name: eng, run_id="run-1", timeout_watch=_RecorderWatch(raise_on_arm=True)),
+                    _job("a", timeout_s=60.0))
+    assert (got, eng.started) == ((None, [(
+        "gherkai_core.adapters.cloud_launcher", "WARNING",
+        "这个 job 的超时看护没能设置好（不影响本次启动）：run=run-1 scope=a——超时改由后台巡检兜底收敛；若反复出现，按日志中的错误信息检查"
+        "后端配置（常见原因是定时权限不足）",
+        Raised(RuntimeError, "scheduler down"))]), ["a"])
 
 
 def test_cloud_launcher_requires_run_id_and_warns_only_for_missing_watch(caplog):
     """run_id 是必给参数（漏传在构造时就报 TypeError）；「没有超时看护」的降级日志只对应 timeout_watch 为 None
     （推进 Lambda 的环境里缺建定时触发所需的配置）这一种情形，task 照常起。"""
-    import logging
-    import pytest
     from gherkai_core.adapters.cloud_launcher import CloudLauncher
 
-    with pytest.raises(TypeError, match="run_id"):
-        CloudLauncher(lambda name: _FakeStartEngine())
+    assert outcome(CloudLauncher, lambda name: _FakeStartEngine()) == Raised(
+        TypeError, "CloudLauncher.__init__() missing 1 required keyword-only argument: 'run_id'")
     eng = _FakeStartEngine()
-    with caplog.at_level(logging.WARNING, logger="gherkai_core.adapters.cloud_launcher"):
-        CloudLauncher(lambda name: eng, run_id="run-1").launch(_job("a", timeout_s=60.0), cutoff_at=_CUTOFF)
-    assert eng.started == ["a"]
-    assert any("没有配置建定时触发所需的目标函数与执行角色" in r.getMessage() for r in caplog.records), caplog.records
+    got = _launched(caplog, CloudLauncher(lambda name: eng, run_id="run-1"), _job("a", timeout_s=60.0))
+    assert (got, eng.started) == ((None, [(
+        "gherkai_core.adapters.cloud_launcher", "WARNING",
+        "这个 job 没有超时看护：后端没有配置建定时触发所需的目标函数与执行角色（重新部署后端即可补上）——scope=a 截止时刻 "
+        "2026-11-08T10:05:00.250000+00:00；超时仍由后台巡检兜底收敛，只是不如到点准时", None)]), ["a"])
 
 
 # ---------- reconcile.tick 用 DDB 后端（与 local 对拍）----------

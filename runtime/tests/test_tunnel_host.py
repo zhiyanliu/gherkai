@@ -7,8 +7,9 @@
 """
 from __future__ import annotations
 
+import fcntl
 import os
-import subprocess
+import re
 import sys
 import tempfile
 import threading
@@ -24,9 +25,11 @@ from gherkai_runtime import compose, handoff, tunnel_host
 from gherkai_runtime import tunnel as gtunnel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import spawns  # noqa: E402
+from _exits import CallExit, Raised, WorkerExit, call_exit, matching_text, outcome, process_exit, spawns, typed  # noqa: E402
 
 ORIGIN = "http://localhost:3000"
+# 不是 origin 的 `--expose-local` 取值得到的那一句的后半：怎样写对
+_ORIGIN_HINT = "请只写到端口为止，例如 http://localhost:3000，路径写在 feature 的 step 里。"
 PUBLIC = "https://t.ngrok-free.app"
 TOKEN = "a" * 32
 WARMUP = gtunnel.warmup_url_for(PUBLIC, TOKEN)
@@ -148,8 +151,8 @@ def test_map_jobs_to_tunnel_maps_text_and_gives_a_fresh_header_dict():
 
 
 def test_map_jobs_to_tunnel_rejects_a_value_that_is_not_an_origin():
-    with pytest.raises(gtunnel.TunnelError, match="不是 origin"):
-        tunnel_host.map_jobs_to_tunnel([_job("s1")], local_origin=f"{ORIGIN}/app", public_url=PUBLIC)
+    assert outcome(tunnel_host.map_jobs_to_tunnel, [_job("s1")], local_origin=f"{ORIGIN}/app", public_url=PUBLIC) == Raised(
+        gtunnel.TunnelError, f"--expose-local 的取值 'http://localhost:3000/app' 不是 origin：含有路径、查询串或片段 '/app'。{_ORIGIN_HINT}")
 
 
 def test_start_tunnel_for_jobs_starts_with_closes_at_then_maps(world):
@@ -173,19 +176,20 @@ def test_start_tunnel_for_jobs_passes_timeout_through(world):
 def test_start_tunnel_for_jobs_propagates_tunnel_error(world):
     """起不来即 TunnelError 原样冒给调用方（前端归「没开始执行就被拒」、退出码 2），没有会话要关闭。"""
     world.provider.error = gtunnel.TunnelError("隧道没有建成：x（ERR_NGROK_105）。")
-    with pytest.raises(gtunnel.TunnelError, match="ERR_NGROK_105"):
-        tunnel_host.start_tunnel_for_jobs([_job("s1")], local_origin=ORIGIN, provider="fake", closes_at=CLOSES_AT)
-    assert world.provider.closes == 0
-    with pytest.raises(gtunnel.TunnelError, match="未知隧道 provider"):
-        tunnel_host.start_tunnel_for_jobs([_job("s1")], local_origin=ORIGIN, provider="nope", closes_at=CLOSES_AT)
+    failed = outcome(tunnel_host.start_tunnel_for_jobs, [_job("s1")], local_origin=ORIGIN, provider="fake", closes_at=CLOSES_AT)
+    assert (failed, world.provider.closes) == (Raised(gtunnel.TunnelError, "隧道没有建成：x（ERR_NGROK_105）。"), 0)
+    # 登记的隧道服务是用例换上的假 provider 与生产的 ngrok
+    assert outcome(tunnel_host.start_tunnel_for_jobs, [_job("s1")], local_origin=ORIGIN, provider="nope",
+                   closes_at=CLOSES_AT) == Raised(gtunnel.TunnelError, "未知隧道 provider：'nope'（可用：['fake', 'ngrok']）")
 
 
 def test_start_tunnel_for_jobs_closes_the_session_when_mapping_fails(world):
     """隧道建成之后映射失败：调用方拿不到 TunnelInfo，会话在抛出之前关闭。假 provider 不校验取值，映射那一步才拒绝。"""
-    with pytest.raises(gtunnel.TunnelError, match="不是 origin"):
-        tunnel_host.start_tunnel_for_jobs([_job("s1")], local_origin="localhost:3000", provider="fake",
-                                          closes_at=CLOSES_AT)
-    assert len(world.provider.starts) == 1 and world.provider.closes == 1
+    got = outcome(tunnel_host.start_tunnel_for_jobs, [_job("s1")], local_origin="localhost:3000", provider="fake",
+                  closes_at=CLOSES_AT)
+    assert (got, world.provider.starts, world.provider.closes) == (
+        Raised(gtunnel.TunnelError, f"--expose-local 的取值 'localhost:3000' 不是 origin：缺少 http:// 或 https:// 开头。{_ORIGIN_HINT}"),
+        [{"local_origin": "localhost:3000", "closes_at": CLOSES_AT, "timeout_s": gtunnel.START_TIMEOUT_S}], 1)
 
 
 # ---- watch_cloud_run：按墙钟与终态结束，按种类记一句（决策 3「云端 submit」）----
@@ -471,9 +475,7 @@ def test_watch_abandoned_read_does_not_keep_the_process_alive():
         "    closes_at=now() + timedelta(seconds=0.2), on_note=print, clock=now, poll_interval_s=0.05,\n"
         "    open_store=Stuck)\n"
         "print(end.reason)\n")
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30,
-                          stdin=subprocess.DEVNULL)
-    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "past_closes_at\n", "")
+    assert process_exit([sys.executable, "-c", code], timeout=30) == WorkerExit(0, "past_closes_at\n", "")
 
 
 # ---- hold_tunnel_for_cloud_run：云端守护进程的主体（真实管道与线程）----
@@ -486,7 +488,7 @@ class _World:
         self.provider = _FakeProvider(self.events)
         monkeypatch.setitem(gtunnel.PROVIDERS, "fake", lambda: self.provider)
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-        self.redirected: list[os.stat_result] = []
+        self.redirected: list[tuple[os.stat_result, int]] = []
         self.clock = _Clock(T0)
         self.store = _Store([_state(Status.PASSED)])
 
@@ -498,10 +500,16 @@ class _World:
         self.events.append(("note", s))
 
     def redirect(self, fd: int) -> None:
-        # 不做 dup2（会破坏测试进程的标准输出）：记下交来的是哪个文件，再像真实实现一样关闭它
+        # 不做 dup2（会破坏测试进程的标准输出）：记下交来的是哪个文件与它的读写方式（真实实现把它接到标准输出与标准错误上，只读的
+        # 描述符在第一次写字时就失败），再像真实实现一样关闭它
         self.events.append("redirect")
-        self.redirected.append(os.fstat(fd))
+        self.redirected.append((os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE))
         os.close(fd)
+
+    def redirected_to(self, path: str | os.PathLike) -> list[tuple[bool, int]]:
+        """每次交来的描述符是不是 path 那个文件，与它的读写方式。"""
+        target = os.stat(path)
+        return [(os.path.samestat(st, target), mode) for st, mode in self.redirected]
 
     def kw(self, **over) -> dict:
         kw = dict(note=self.note, redirect_output=self.redirect, clock=self.clock, sleep=self.clock.sleep,
@@ -520,42 +528,30 @@ def _input(provider: str = "fake") -> handoff.WatchInput:
                               runs_table="tbl", region="us-east-1", profile=None)
 
 
-class _Daemon:
-    """在线程里执行守护进程的主体。标准输入与回报管道是真实的 os.pipe，`submit` 一侧的两端（标准输入写端、回报读端）留在测试手里，
-    或经 `channel` 交给生产代码的 WatchChannel。主体不关闭交给它的两个描述符，由这里在线程结束之后关闭。"""
+class _Pipes:
+    """守护进程的主体与 `submit` 一侧之间的两条真实 os.pipe：标准输入（读端 in_r 交给主体）与回报管道（写端 rep_w 交给主体）。
+    `submit` 一侧的两端（标准输入写端、回报读端）留在测试手里，或经 `channel` 交给生产代码的 WatchChannel。主体不关闭交给它的两个
+    描述符，由这里在结束时关闭。"""
 
-    def __init__(self, inp: handoff.WatchInput, **kw) -> None:
+    def __init__(self) -> None:
         self.in_r, self.in_w = os.pipe()
         self.rep_r, self.rep_w = os.pipe()
         self._owned = {self.in_r, self.in_w, self.rep_r, self.rep_w}
         self._channel: handoff.WatchChannel | None = None
-        self.outcome: dict = {}
-        self._thread = threading.Thread(target=self._body, args=(inp, kw), daemon=True)
 
-    def _body(self, inp, kw) -> None:
-        try:
-            self.outcome["rc"] = tunnel_host.hold_tunnel_for_cloud_run(
-                inp, report_fd=self.rep_w, input_fd=self.in_r, **kw)
-        except BaseException as e:  # noqa: BLE001 —— 交给用例断言
-            self.outcome["error"] = e
-
-    def __enter__(self) -> _Daemon:
-        self._thread.start()
+    def __enter__(self) -> _Pipes:
         return self
 
     def __exit__(self, *exc) -> None:
-        # 用例中途失败时让等待中的主体读到文件结束、退出；线程还活着就不关它的描述符（宁可泄漏，不让号被复用后关错）
+        self.hang_up()
+        for fd in list(self._owned):
+            self.close(fd)
+
+    def hang_up(self) -> None:
+        """`submit` 一侧关闭标准输入的写端（交给了 WatchChannel 时由它关闭两端）：还在等 run 标识的主体随之读到文件结束。"""
         if self._channel is not None:
             self._channel.release()
         self.close(self.in_w)
-        self._thread.join(5.0)
-        if not self._thread.is_alive():
-            for fd in list(self._owned):
-                self.close(fd)
-
-    @property
-    def alive(self) -> bool:
-        return self._thread.is_alive()
 
     def close(self, fd: int) -> None:
         if fd in self._owned:
@@ -575,25 +571,51 @@ class _Daemon:
                                              stdin_fd=self.in_w, report_fd=self.rep_r)
         return self._channel
 
+
+class _Daemon(_Pipes):
+    """在线程里执行守护进程的主体，`submit` 一侧留在用例的线程里。主体的结果记进 `outcome`：返回值在 "rc"，抛出的异常在 "error"。"""
+
+    def __init__(self, inp: handoff.WatchInput, **kw) -> None:
+        super().__init__()
+        self.outcome: dict = {}
+        self._thread = threading.Thread(target=self._body, args=(inp, kw), daemon=True)
+
+    def _body(self, inp, kw) -> None:
+        try:
+            self.outcome["rc"] = tunnel_host.hold_tunnel_for_cloud_run(
+                inp, report_fd=self.rep_w, input_fd=self.in_r, **kw)
+        except BaseException as e:  # noqa: BLE001 —— 交给用例断言
+            self.outcome["error"] = e
+
+    def __enter__(self) -> _Daemon:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        # 用例中途失败时让等待中的主体读到文件结束、退出；线程还活着就不关它的描述符（宁可泄漏，不让号被复用后关错）
+        self.hang_up()
+        self._thread.join(5.0)
+        if not self._thread.is_alive():
+            for fd in list(self._owned):
+                self.close(fd)
+
     def wait(self, timeout: float = 5.0) -> dict:
         self._thread.join(timeout)
         assert not self._thread.is_alive(), "守护进程主体没有在时限内返回"
         return self.outcome
 
 
-def test_hold_reports_start_failure_with_exit_code_2_and_never_closes(world, capfd):
+def test_hold_reports_start_failure_with_exit_code_2_and_never_closes(world):
     world.provider.error = gtunnel.TunnelError("隧道没有建成：bad token（ERR_NGROK_105）。")
-    with _Daemon(_input(), **world.kw()) as d:
-        report = d.report()
-        outcome = d.wait()
-    assert outcome == {"rc": 2}
-    assert report == handoff.WatchReport(public_url=None, warmup_url=None, exit_code=2,
-                                         message="隧道没有建成：bad token（ERR_NGROK_105）。")
-    assert world.provider.starts == [{"local_origin": ORIGIN, "closes_at": CLOSES_AT,
-                                      "timeout_s": gtunnel.START_TIMEOUT_S}]
-    assert world.provider.closes == 0  # 没有建成的会话不关闭
-    assert world.events == []  # 没有 note、没有改接输出
-    assert capfd.readouterr() == ("", "")  # 回报之前不往标准输出与标准错误写字
+    with _Pipes() as p:
+        got = call_exit(tunnel_host.hold_tunnel_for_cloud_run, _input(), report_fd=p.rep_w, input_fd=p.in_r, **world.kw())
+        report = p.report()   # 回报在主体返回之前已经写进管道
+    assert typed((got, report, world.provider.starts, world.provider.closes, world.events)) == (
+        CallExit(2, "", ""),  # 回报之前不往标准输出与标准错误写字
+        handoff.WatchReport(public_url=None, warmup_url=None, exit_code=2, message="隧道没有建成：bad token（ERR_NGROK_105）。"),
+        [{"local_origin": ORIGIN, "closes_at": CLOSES_AT, "timeout_s": gtunnel.START_TIMEOUT_S}],
+        0,  # 没有建成的会话不关闭
+        [])  # 没有 note、没有改接输出
 
 
 def test_hold_closes_the_session_when_the_report_cannot_be_written(world):
@@ -605,21 +627,31 @@ def test_hold_closes_the_session_when_the_report_cannot_be_written(world):
     assert world.provider.closes == 1 and world.events == ["close"]
 
 
-def test_hold_keeps_the_report_open_until_the_run_id_then_closes_on_stdin_eof(world, capfd):
+def test_hold_keeps_the_report_open_until_the_run_id_then_closes_on_stdin_eof(world):
     """回报之后、收到 run 标识之前回报写端保持打开（submit 据此判断守护进程还在）；submit 没有交出标识就关闭了标准输入：
-    守护进程关闭会话、返回 0，全程没有调用 note 与 redirect_output。"""
-    with _Daemon(_input(), **world.kw()) as d:
-        report = d.report()
-        assert report == handoff.WatchReport(public_url=PUBLIC, warmup_url=WARMUP, exit_code=0, message=None)
-        ch = d.channel(report)
-        time.sleep(0.2)  # 让主体进入等 run 标识的阶段
-        assert d.alive and ch.daemon_gone() is False
-        assert world.provider.closes == 0
-        ch.release()  # 建 run 失败的出口：关闭标准输入
-        outcome = d.wait()
-    assert outcome == {"rc": 0}
-    assert world.events == ["close"]
-    assert capfd.readouterr() == ("", "")
+    守护进程关闭会话、返回 0，全程没有调用 note 与 redirect_output。主体在用例的线程里执行，submit 一侧在辅助线程里。"""
+    returned = threading.Event()
+    seen: list = []
+    with _Pipes() as p:
+        def submit_side() -> None:
+            try:
+                report = p.report()
+                ch = p.channel(report)
+                time.sleep(0.2)  # 让主体进入等 run 标识的阶段
+                seen.append((report, returned.is_set(), ch.daemon_gone(), world.provider.closes))
+            finally:
+                p.hang_up()  # 建 run 失败的出口：关闭标准输入
+
+        helper = threading.Thread(target=submit_side, daemon=True)
+        helper.start()
+        got = call_exit(tunnel_host.hold_tunnel_for_cloud_run, _input(), report_fd=p.rep_w, input_fd=p.in_r, **world.kw())
+        returned.set()
+        helper.join(5.0)
+    assert typed((got, seen, world.events)) == (
+        CallExit(0, "", ""),
+        # 等 run 标识的阶段：主体还没有返回，回报写端开着，会话没有关闭
+        [(handoff.WatchReport(public_url=PUBLIC, warmup_url=WARMUP, exit_code=0, message=None), False, False, 0)],
+        ["close"])
 
 
 def test_hold_stops_waiting_for_the_run_id_after_closes_at(world):
@@ -648,10 +680,10 @@ def test_hold_polls_to_the_terminal_state_then_closes_and_notes(world, monkeypat
             ch = d.channel(d.report())
             assert ch.daemon_gone() is False
             assert ch.hand_over("r1") is True
-            outcome = d.wait()
-        assert outcome == {"rc": 0}
-        log = tmp_path / "gherkai-tunnel-watch-r1.log"
-        assert len(world.redirected) == 1 and os.path.samestat(world.redirected[0], os.stat(log))
+            ended = d.wait()
+        assert ended == {"rc": 0}
+        # 交来的是这个 run 的日志，按只写方式打开
+        assert world.redirected_to(tmp_path / "gherkai-tunnel-watch-r1.log") == [(True, os.O_WRONLY)]
         assert world.events == [
             "redirect",
             ("note", f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）"),
@@ -683,34 +715,38 @@ def test_hold_takes_a_run_id_already_in_the_pipe_when_past_closes_at(world, tmp_
     assert handoff.write_all(d.in_w, b"r1\n")
     with d:
         d.report()
-        outcome = d.wait()
-    assert outcome == {"rc": 0}
-    assert os.path.samestat(world.redirected[0], os.stat(tmp_path / "gherkai-tunnel-watch-r1.log"))
+        ended = d.wait()
+    assert ended == {"rc": 0}
+    assert world.redirected_to(tmp_path / "gherkai-tunnel-watch-r1.log") == [(True, os.O_WRONLY)]
     assert world.notes == [f"隧道已建立，等待 run r1 结束（最晚到 {closes} 关闭）", f"已到 {closes}，隧道已关闭（run r1）"]
     assert world.store.reads == 0
 
 
-def test_hold_keeps_the_tunnel_when_the_log_cannot_be_opened(world, monkeypatch, tmp_path):
+@pytest.mark.parametrize("local_zone", ["UTC"], indirect=True)
+def test_hold_keeps_the_tunnel_when_the_log_cannot_be_opened(world, monkeypatch, tmp_path, local_zone):
     """日志打不开时改接空设备，照常持有隧道到终态：持有隧道是守护进程唯一的职责，日志只是旁证。"""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
     with _Daemon(_input(), **world.kw()) as d:
         assert d.channel(d.report()).hand_over("r1")
-        outcome = d.wait()
-    assert outcome == {"rc": 0}
-    assert os.path.samestat(world.redirected[0], os.stat(os.devnull))
-    assert world.notes[-1] == "run r1 已结束（passed），隧道已关闭"
-    assert world.provider.closes == 1
+        ended = d.wait()
+    # 交来的是空设备，按只写方式打开：改接之后的每一句照常写得出
+    assert (ended, world.redirected_to(os.devnull), world.events, world.provider.closes) == (
+        {"rc": 0}, [(True, os.O_WRONLY)],
+        ["redirect", ("note", "隧道已建立，等待 run r1 结束（最晚到 2001-01-01 11:00:00 关闭）"), "close",
+         ("note", "run r1 已结束（passed），隧道已关闭")],
+        1)
 
 
-def test_hold_closes_the_session_when_polling_is_interrupted(world):
+@pytest.mark.parametrize("local_zone", ["UTC"], indirect=True)
+def test_hold_closes_the_session_when_polling_is_interrupted(world, local_zone):
     """轮询被非 Exception 打断（如 KeyboardInterrupt）：异常照常抛出，会话在 finally 里关闭，不记结束的那一句。"""
     world.store = _Store([_state(Status.RUNNING), KeyboardInterrupt()])
     with _Daemon(_input(), **world.kw()) as d:
         assert d.channel(d.report()).hand_over("r1")
-        outcome = d.wait()
-    assert isinstance(outcome.get("error"), KeyboardInterrupt) and "rc" not in outcome
-    assert world.provider.closes == 1
-    assert world.events[-1] == "close" and len(world.notes) == 1
+        ended = d.wait()
+    assert ({k: Raised.of(v) for k, v in ended.items()}, world.provider.closes, world.events) == (
+        {"error": Raised(KeyboardInterrupt, "")}, 1,
+        ["redirect", ("note", "隧道已建立，等待 run r1 结束（最晚到 2001-01-01 11:00:00 关闭）"), "close"])
 
 
 def test_hold_rejects_a_run_id_that_is_not_a_single_path_component(world):
@@ -719,9 +755,9 @@ def test_hold_rejects_a_run_id_that_is_not_a_single_path_component(world):
     assert handoff.write_all(d.in_w, b"../r1\n")
     with d:
         d.report()
-        outcome = d.wait()
-    assert isinstance(outcome.get("error"), ValueError)
-    assert world.events == ["close"]
+        ended = d.wait()
+    assert ({k: Raised.of(v) for k, v in ended.items()}, world.events) == (
+        {"error": Raised(ValueError, "收到的 run 标识不是单个路径分量：'../r1'")}, ["close"])
 
 
 class _FakeListener:
@@ -747,6 +783,89 @@ class _FakeSdk:
         self.disconnects.append(url)
 
 
+_AUTH_REQUIRED_PAGE = ("<!doctype html><html><head><title>gherkai-tunnel-auth-required</title></head><body style='font-size:40px'>"
+                       "<h1>GHERKAI TUNNEL AUTH REQUIRED</h1><p>This address needs a test session.</p></body></html>")
+_WARMUP_PAGE = (
+    '<!doctype html><html><head><meta charset="utf-8"><title>gherkai-tunnel-warmup</title><meta name="viewport" '
+    'content="width=device-width"></head><body style="font-size:40px"><h1 id="m">GHERKAI TUNNEL WARMUP</h1><script>'
+    "fetch('/.well-known/gherkai-tunnel-check',{credentials:'same-origin',cache:'no-store'}).then(function(r){var s=r.status;"
+    "document.title=s===200?'gherkai-tunnel-ready':s===401?'gherkai-tunnel-denied':'gherkai-tunnel-error';"
+    "document.getElementById('m').textContent=s===200?'GHERKAI TUNNEL READY':s===401?'GHERKAI TUNNEL DENIED':'GHERKAI TUNNEL ERROR '+s;})"
+    ".catch(function(e){document.title='gherkai-tunnel-error';document.getElementById('m').textContent='GHERKAI TUNNEL ERROR';});"
+    "</script></body></html>")
+
+
+def _ngrok_policy(token: str):
+    """到点时刻为 CLOSES_AT、预热令牌为 token 时交给 SDK 的整份流量策略。cookie 值每次随机生成、用例固定不了：那三处按 32 位十六进制
+    比，且须是同一个值；其余逐字比。"""
+    text = (
+        "on_http_request:\n"
+        "  - name: expired\n"
+        "    expressions:\n"
+        "      - \"timestamp(time.now) >= timestamp('2001-01-01T11:00:00Z')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 403\n"
+        "          headers:\n"
+        "            content-type: \"text/plain; charset=utf-8\"\n"
+        "            cache-control: \"no-store\"\n"
+        "          content: \"GHERKAI TUNNEL EXPIRED\"\n"
+        "  - name: warmup-ok\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-auth'\"\n"
+        "      - \"req.method == 'GET'\"\n"
+        "      - \"'gherkai_tunnel_token' in req.url.query_params\"\n"
+        f"      - \"'{token}' in req.url.query_params['gherkai_tunnel_token']\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 200\n"
+        "          headers:\n"
+        "            content-type: \"text/html; charset=utf-8\"\n"
+        "            set-cookie: \"__Host-gherkai_tunnel=@COOKIE@; Secure; HttpOnly; Path=/; SameSite=None\"\n"
+        "            cache-control: \"no-store\"\n"
+        "            referrer-policy: \"no-referrer\"\n"
+        "          content: |\n"
+        f"            {_WARMUP_PAGE}\n"
+        "  - name: warmup-reject\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-auth'\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 401\n"
+        "          headers:\n"
+        "            content-type: \"text/html; charset=utf-8\"\n"
+        "            cache-control: \"no-store\"\n"
+        f"          content: \"{_AUTH_REQUIRED_PAGE}\"\n"
+        "  - name: check-ok\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-check'\"\n"
+        "      - \"'__Host-gherkai_tunnel' in req.cookies && req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == '@COOKIE@')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 200\n"
+        "          headers:\n"
+        "            cache-control: \"no-store\"\n"
+        "          content: \"\"\n"
+        "  - name: gate\n"
+        "    expressions:\n"
+        "      - \"req.url.path == '/.well-known/gherkai-tunnel-check' || !('__Host-gherkai_tunnel' in req.cookies) || "
+        "!req.cookies['__Host-gherkai_tunnel'].exists(c, c.value == '@COOKIE@')\"\n"
+        "    actions:\n"
+        "      - type: custom-response\n"
+        "        config:\n"
+        "          status_code: 401\n"
+        "          headers:\n"
+        "            content-type: \"text/html; charset=utf-8\"\n"
+        "            cache-control: \"no-store\"\n"
+        f"          content: \"{_AUTH_REQUIRED_PAGE}\"\n")
+    first, *rest = (re.escape(part) for part in text.split("@COOKIE@"))
+    return matching_text(first + "(?P<cookie>[0-9a-f]{32})" + "(?P=cookie)".join(rest))
+
+
 def test_hold_with_the_ngrok_provider_puts_closes_at_into_the_policy_and_disconnects_once(world, monkeypatch):
     """经真实的 NgrokTunnel（假 SDK）：交给 SDK 的流量策略带交来的到点时刻与回报里预热地址的令牌，会话只关闭一次。"""
     sdk = _FakeSdk()
@@ -755,12 +874,12 @@ def test_hold_with_the_ngrok_provider_puts_closes_at_into_the_policy_and_disconn
         report = d.report()
         ch = d.channel(report)
         assert ch.hand_over("r1")
-        outcome = d.wait()
-    assert outcome == {"rc": 0}
-    assert report.public_url == PUBLIC and report.warmup_url.startswith(f"{PUBLIC}{gtunnel.WARMUP_PATH}?")
+        ended = d.wait()
+    # 预热地址里的令牌每次随机生成：按形态比，再取出它核流量策略
+    assert typed((ended, report)) == ({"rc": 0}, handoff.WatchReport(
+        public_url=PUBLIC,
+        warmup_url=matching_text(r"https://t\.ngrok-free\.app/\.well-known/gherkai-tunnel-auth\?gherkai_tunnel_token=[0-9a-f]{32}"),
+        exit_code=0, message=None))
     token = report.warmup_url.rsplit("=", 1)[1]
-    [(addr, options)] = sdk.forwards
-    assert addr == ORIGIN and options["authtoken_from_env"] is True
-    assert f"timestamp('{gtunnel.policy_instant(CLOSES_AT)}')" in options["traffic_policy"]
-    assert f"'{token}' in req.url.query_params" in options["traffic_policy"]
-    assert sdk.disconnects == [PUBLIC]
+    assert typed((sdk.forwards, sdk.disconnects)) == (
+        [(ORIGIN, {"authtoken_from_env": True, "traffic_policy": _ngrok_policy(token)})], [PUBLIC])

@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import re
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +18,22 @@ from gherkai_core.errors import NamedDetailMissing
 from gherkai_core.model import JobResult, JobState, Status
 from gherkai_core.named_details import load_named_details, new_result_id
 from tests.test_stores import _job_def
+
+# 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
+from _exits import Raised, outcome  # noqa: E402
+
+
+def _missing(scope_id: str, result_id: str) -> Raised:
+    """run r 里 scope_id 点名的 result_id 下没有明细时的那一句。"""
+    return Raised(NamedDetailMissing, f"run r 中 job {scope_id} 的判定明细读不到（标识 {result_id}）：运行记录指向的那一份不在判定明细的"
+                                      "存放处，可能已被删除")
+
+
+def _of_another_job(scope_id: str, result_id: str, found: str) -> Raised:
+    """run r 里 scope_id 点名的 result_id 下读回的那一份属于 job found 时的那一句。"""
+    return Raised(NamedDetailMissing, f"run r 中 job {scope_id} 的判定明细读不到（标识 {result_id}）：运行记录指向的那一份属于 job "
+                                      f"{found}，不是这个 job 的，运行记录或判定明细可能被改动过")
 
 
 def _jr(scope_id: str, status: Status = Status.PASSED) -> JobResult:
@@ -90,32 +108,33 @@ def test_a_named_detail_that_is_not_there_raises_named_detail_missing():
     子类（前台收尾由此落进读写记录失败的出口）。"""
     store = _CountingStore({("r", "00000000000000a1"): _jr("a")})
     jobs = [JobState("a", Status.PASSED, result_id="00000000000000a1"), JobState("b", Status.FAILED, result_id="00000000000000b1")]
-    with pytest.raises(NamedDetailMissing) as raised:
-        load_named_details("r", jobs, store)
-    e = raised.value
-    assert isinstance(e, FileNotFoundError) and isinstance(e, OSError)
-    assert (e.run_id, e.scope_id, e.result_id, e.found_scope_id) == ("r", "b", "00000000000000b1", None)
-    assert "b" in str(e) and "00000000000000b1" in str(e) and "可能已被删除" in str(e)
+    got = outcome(load_named_details, "r", jobs, store)
+    e = got.error
+    assert (got, e.run_id, e.scope_id, e.result_id, e.found_scope_id) == (
+        _missing("b", "00000000000000b1"), "r", "b", "00000000000000b1", None)
+    assert store.loads == [("r", "00000000000000a1"), ("r", "00000000000000b1")]  # 点名的各读一次，读不到的那一份也只读一次
+    assert issubclass(NamedDetailMissing, FileNotFoundError) and issubclass(NamedDetailMissing, OSError)
 
 
 def test_a_named_detail_of_another_job_raises_named_detail_missing():
     """运行态里 a 的标识指向的那一份属于 b（运行记录被改动过）：不把 b 的明细附到 a 上，抛 NamedDetailMissing，读到的 scope 为 b。"""
     store = _CountingStore({("r", "00000000000000b1"): _jr("b")})
-    with pytest.raises(NamedDetailMissing) as raised:
-        load_named_details("r", [JobState("a", Status.PASSED, result_id="00000000000000b1")], store)
-    e = raised.value
-    assert (e.scope_id, e.result_id, e.found_scope_id) == ("a", "00000000000000b1", "b")
-    assert "属于 job b" in str(e)
+    got = outcome(load_named_details, "r", [JobState("a", Status.PASSED, result_id="00000000000000b1")], store)
+    e = got.error
+    assert (got, e.run_id, e.scope_id, e.result_id, e.found_scope_id) == (
+        _of_another_job("a", "00000000000000b1", "b"), "r", "a", "00000000000000b1", "b")
+    assert store.loads == [("r", "00000000000000b1")]
 
 
-@pytest.mark.parametrize("error", [PermissionError(13, "Permission denied"), ValueError("内容损坏")],
-                         ids=["PermissionError", "ValueError"])
-def test_other_read_failures_pass_through_unchanged(error):
+@pytest.mark.parametrize("error, raised", [
+    (PermissionError(13, "Permission denied"), Raised(PermissionError, "[Errno 13] Permission denied")),
+    (ValueError("内容损坏"), Raised(ValueError, "内容损坏")),
+], ids=["PermissionError", "ValueError"])
+def test_other_read_failures_pass_through_unchanged(error, raised):
     """判定存储的别的读取失败（权限、内容损坏）原样抛出，不改写成 NamedDetailMissing。"""
     store = _CountingStore(fail_with=error)
-    with pytest.raises(type(error)) as raised:
-        load_named_details("r", [JobState("a", Status.PASSED, result_id="00000000000000a1")], store)
-    assert raised.value is error and not isinstance(raised.value, NamedDetailMissing)
+    got = outcome(load_named_details, "r", [JobState("a", Status.PASSED, result_id="00000000000000a1")], store)
+    assert (got, got.error is error, store.loads) == (raised, True, [("r", "00000000000000a1")])
 
 
 # ---------- 两个 adapter 上的读不到与读错 job ----------
@@ -143,17 +162,19 @@ def test_named_details_read_back_from_either_adapter(result_store):
 def test_a_missing_named_detail_raises_on_either_adapter(result_store):
     """两个 adapter 上：被点名的那一份不在（本机文件不存在、S3 回 NoSuchKey）都抛 NamedDetailMissing。"""
     result_store.save_job_result("r", "00000000000000a1", _jr("a"))
-    with pytest.raises(NamedDetailMissing) as raised:
-        load_named_details("r", [JobState("b", Status.PASSED, result_id="00000000000000b1")], result_store)
-    assert (raised.value.scope_id, raised.value.found_scope_id) == ("b", None)
+    got = outcome(load_named_details, "r", [JobState("b", Status.PASSED, result_id="00000000000000b1")], result_store)
+    e = got.error
+    assert (got, e.run_id, e.scope_id, e.result_id, e.found_scope_id) == (
+        _missing("b", "00000000000000b1"), "r", "b", "00000000000000b1", None)
 
 
 def test_a_named_detail_of_another_job_raises_on_either_adapter(result_store):
     """两个 adapter 上：标识指向的那一份属于别的 job 时抛 NamedDetailMissing，读到的 scope 是那一份的。"""
     result_store.save_job_result("r", "00000000000000b1", _jr("b"))
-    with pytest.raises(NamedDetailMissing) as raised:
-        load_named_details("r", [JobState("a", Status.PASSED, result_id="00000000000000b1")], result_store)
-    assert raised.value.found_scope_id == "b"
+    got = outcome(load_named_details, "r", [JobState("a", Status.PASSED, result_id="00000000000000b1")], result_store)
+    e = got.error
+    assert (got, e.run_id, e.scope_id, e.result_id, e.found_scope_id) == (
+        _of_another_job("a", "00000000000000b1", "b"), "r", "a", "00000000000000b1", "b")
 
 
 def test_a_detail_deleted_after_it_was_named_raises_on_the_local_store(tmp_path):
@@ -161,5 +182,5 @@ def test_a_detail_deleted_after_it_was_named_raises_on_the_local_store(tmp_path)
     store = LocalResultStore(tmp_path / "runs")
     store.save_job_result("r", "00000000000000a1", _jr("a"))
     (tmp_path / "runs" / "r" / "jobs" / "00000000000000a1.json").unlink()
-    with pytest.raises(NamedDetailMissing):
-        load_named_details("r", [JobState("a", Status.PASSED, result_id="00000000000000a1")], store)
+    assert outcome(load_named_details, "r", [JobState("a", Status.PASSED, result_id="00000000000000a1")], store) == _missing(
+        "a", "00000000000000a1")
