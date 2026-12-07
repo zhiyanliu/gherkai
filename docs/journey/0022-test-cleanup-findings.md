@@ -12,6 +12,13 @@
 
 ## 一、要 owner 定的
 
+owner 2026-12-07 对下面四条都已作答，照此修（修之前先把涉及的 ADR 条文改好）：
+
+- 带隧道的 submit 在那个中断窗口：补上那两行（原话「补上」）。ADR 0035 决策 3 的中断说法补这一个窗口。
+- `explain` 遇到 events 表不存在：单列「表不存在」一类，不断定原因、不叫人查网络与凭证，改 ADR 0042 决策七（原话「同意你的倾向」）。
+- 部署镜像步骤与 `push-worker` 的诊断：按缺陷改，诊断走标准错误、标准输出只放数据（原话「同意，stderr/out要用对 - 符合常规」）；`_push`、`_deploy_steps` 两个测试辅助与它们的调用随之改。
+- 读后端 stack：入口要校验 prefix 里 CloudFormation 不允许的字符（原话「入口需要校验 prefix 里 CloudFormation 不允许的字符」）。读失败时处置句怎样分，owner 问了建议，主会话的建议是：认得出是凭证、权限或网络一类的错误才给「需要 DescribeStacks 权限与可用的凭证、region」那一句，其余错误只照录 AWS 的原话、不猜原因（与 ADR 0051 决策 10 对项目记录的规则相同）——等 owner 确认。
+
 - **云端带隧道的 submit 在交出 run 标识之后、记下交成了之前被中断，说明里没有提后台进程仍持有隧道、本机需保持开机联网**
   - 输入：gherkai submit --backend cloud --expose-local <origin>；SIGINT 恰在 run 标识写进守护进程的标准输入之后、submit 记下交成了之前到达（_sigint_deferred 把它推迟到块结束时抛出）
   - 实际：退出码 130，标准输出为空，标准错误只有 plan 的两行加「run <id> 已经提交，提交命令随后被中断。查进度：gherkai status <id> --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports」；没有公网地址那一行，也没有「隧道由本机的后台进程持有（日志 …），它在 run 结束时关闭隧道。注意：本机需保持开机联网直到 run 终态……」。守护进程这时确实收到了标识，会把隧道持有到 run 结束（它的日志证实）

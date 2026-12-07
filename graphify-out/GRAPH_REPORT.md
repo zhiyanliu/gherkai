@@ -1,7 +1,7 @@
 # Graph Report - yaozhou  (2026-12-07)
 
 ## Corpus Check
-- 578 files · ~1,501,252 words
+- 578 files · ~1,501,316 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `54a22ccb`
+- Built from commit: `f0cdd57e`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -611,14 +611,14 @@
 ## Surprising Connections (you probably didn't know these)
 - `进度` --references--> `TickResult`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → core/gherkai_core/reconcile.py
-- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
-- `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
-  docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
 - `现在做不了、到时机要做的事项` --references--> `withRunDir()`  [INFERRED]
   docs/journey/0018-run-ownership-adr-writeback-plan.md → engines/midscene/src/worker/run-scope.test.mts
-- `小结` --references--> `load_named_details()`  [INFERRED]
-  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/named_details.py
+- `词表与退役词` --references--> `test_each_write_entry_keeps_top_level_extras()`  [INFERRED]
+  docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_conditional_writes.py
+- `测试` --references--> `test_create_derives_group_from_the_initial_status()`  [INFERRED]
+  docs/journey/0018-run-ownership-adr-writeback-plan.md → core/tests/test_status_group.py
+- `查看-6（mixed，S）` --references--> `check_report_dir()`  [INFERRED]
+  docs/journey/0021-run-ownership-implementation-clue-map.md → core/gherkai_core/adapters/run_store/run_dir.py
 
 ## Import Cycles
 - None detected.
@@ -2311,7 +2311,7 @@ Nodes (3): source, description, required
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `现在做不了、到时机要做的事项` connect `_Backend` to `evidence.test.mts`, `_aws_error_code`, `移动真机支持（1.5）：实施进度总纲`, `ScopeDone`, `gherkai_cli/__main__.py`, `workers.py`, `run_scope.py`, `deterministic.test.mts`, `worker-exit.mts`, `ensure_workflow_definition`, `pathlib`, `Job`, `LocalRunStore`, `_Backend`, `run-scope.test.mts`?**
-  _High betweenness centrality (0.171) - this node is a cross-community bridge._
+  _High betweenness centrality (0.160) - this node is a cross-community bridge._
 - **Are the 830 inferred relationships involving `typed()` (e.g. with `test_failed_replace_leaves_no_tmp_behind()` and `test_ddb_state_item_grows_past_400kb_on_incremental_update_real()`) actually correct?**
   _`typed()` has 830 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `ScopeSeam`, `SurfaceConfig`, `DeviceSurfaceOptions` to the rest of the system?**
@@ -2319,7 +2319,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.04895104895104895 - nodes in this community are weakly interconnected._
 - **Why does `typed()` connect `typed` to `test_tunnel_cli.py`, `test_engine_availability.py`, `test_ddb_run_store.py`, `test_schedule.py`, `ScopeDone`, `Tree`, `pytest`, `call_exit`, `test_ddb_write_seq.py`, `test_run_deadline.py`, `lambda_exit`, `test_stack.py`, `test_check_release_version.py`, `test_main.py`, `build_engines`, `pathlib`, `test_deploy_cmd.py`, `Job`, `LocalRunStore`, `test_compose.py`, `parse_output`, `typed`, `test_tunnel_host.py`, `test_ddb_error_ending.py`, `_exits.py`, `WorkerExit`, `test_status_group.py`, `ensure_workflow_definition`, `test_provider.py`, `test_exits.py`, `test_interrupt_model.py`, `Raised`, `test_render.py`, `DdbEventLog`, `test_settle_cloud.py`, `.of`, `test_subprocess_engine.py`, `json_lines`, `test_lambda_handlers.py`, `test_settle_runs.py`, `test_case_forms.py`, `parametrize`, `compose.py`, `parametrize`, `test_run_dir.py`, `test_persist.py`, `Provider`, `InlineChildren`, `test_report_dir_length_commands.py`, `test_fargate_engine.py`, `test_list_runs.py`, `test_app_upload.py`, `test_deterministic.py`, `_aws_error_code`, `assemble_local_run`, `test_subprocess_engine.py`, `test_tunnel_warmup.py`, `_done_events`, `WorkerExit`, `Status`, `test_precheck.py`, `test_job_source.py`, `run_scope.py`, `wire.py`, `ScopeStarted`, `test_evidence.py`, `test_a_run_the_user_side_settles_after_the_gate_is_swept_by_the_call_that_rereads_it`, `map_origin_in_jobs`, `outcome`, `test_settle.py`, `Path`, `test_detached_launcher.py`, `_policy`, `test_generating_the_report_raises_each_failure_as_it_is_and_logs_nothing`, `parametrize`, `_FakeSchedulerClient`, `build_cloud_event_log`, `Exit`, `test_both_run_stores_read_the_counters_alike`, `_exit`, `_unreadable`, `test_container.py`, `_named`, `test_the_first_read_of_a_round_judges_the_run_by_its_run_status_and_reads_no_event_or_writes`, `_full_detail`, `test_an_unfinished_run_whose_state_cannot_be_read_is_unreadable_on_every_conditional_write_that_reads_it`, `test_the_handler_paths_use_every_listed_grant`, `test_project.py`, `deterministic.py`, `json_doc`, `test_an_exception_whose_response_has_an_unexpected_shape_is_raised_unchanged`, `_run`, `test_run_size_caps_are_core_constants`, `test_tunnel.py`, `test_each_run_isolates_a_failing_run_and_fails_the_invocation_after_all`, `tree`, `test_product_cap_is_one_number_in_core`, `test_tunnel_cli.py`, `test_artifacts_bucket_lifecycle_rules_are_exactly_job_in_and_apps`, `_StubBackend`, `config.py`?**
-  _High betweenness centrality (0.099) - this node is a cross-community bridge._
+  _High betweenness centrality (0.093) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
