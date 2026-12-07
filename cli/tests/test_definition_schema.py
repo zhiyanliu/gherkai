@@ -31,7 +31,7 @@ from _exits import (AwsRequest, Exit, FileOp, Table, Tree, aws_requests, cli_exi
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
 from test_backend_cloud import _write_feature
 from test_main import _fake_schedule_factory, advanced  # noqa: F401 —— advanced 是夹具
-from test_settle_cloud import CLOUD, FUTURE, PAST, R5, _written_in_another_format, cloud  # noqa: F401 —— cloud 是夹具
+from test_settle_cloud import CLOUD, FUTURE, PAST, R5, _spy_settles, _written_in_another_format, cloud  # noqa: F401 —— cloud 是夹具
 
 
 def _seed_local_run(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
@@ -431,9 +431,9 @@ def _damage_the_submission_record(reports: Path, run_id: str, damage: str) -> No
     elif damage == "not-utf-8":
         path.write_bytes(b'{"schema_version": 2, "cli_version": "\xff\xfe"}')
     elif damage == "nan":
-        text = path.read_bytes().decode("utf-8")
-        assert text.endswith("}"), text
-        path.write_text(text[:-1] + ', "later_key": NaN}', encoding="utf-8")
+        # 照被测代码写记录的排版写回（缩进 2、末尾没有换行）；json.dumps 把 NaN 写成字面量
+        path.write_text(json.dumps({**_read_record(path), "later_key": float("nan")}, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
     else:
         assert damage == "a-string", damage
         _rewrite_schema(reports, run_id, "2")
@@ -592,24 +592,31 @@ def test_schema_gate_runs_before_the_state_file_is_parsed(tmp_path, monkeypatch,
 
 
 def _release_on_the_second_poll(monkeypatch, lock_holder) -> list:
-    """把等待中的轮询间隔换成不真等的函数：间隔分成的每一小段都不超过 0.2 秒，凑满一个轮询间隔记一次（记下这个间隔的长度）；第二个间隔
-    凑满时放开 seed 那次 run 留下的锁（等于执行它的进程已退出）。"""
+    """把等待中的 sleep 换成不真等的函数，并记下每次处置（`_spy_settles`）。返回按先后记下的事件：每次处置记 (run_id, dry_run)，每次
+    sleep 记它的时长；相邻两次处置之间的那几段即一个轮询间隔。sleep 的时长合计凑满第二个本机轮询间隔时放开 seed 那次 run 留下的锁
+    （等于执行它的进程已退出）。"""
     import time as _time
 
-    polls: list = []
-    slices: list = []
+    events = _spy_settles(monkeypatch)
+    slept = [0.0]
+    released: list = []
 
     def sleep(s):
-        assert 0 < s <= 0.2, s
-        slices.append(s)
-        if round(sum(slices), 6) >= m._LOCAL_WAIT_POLL_S:
-            polls.append(round(sum(slices), 6))
-            slices.clear()
-            if len(polls) == 2:
-                lock_holder.close_all()
+        events.append(s)
+        slept[0] += s
+        if round(slept[0], 6) >= 2 * m._LOCAL_WAIT_POLL_S and not released:
+            released.append(True)
+            lock_holder.close_all()
 
     monkeypatch.setattr(_time, "sleep", sleep)
-    return polls
+    return events
+
+
+def _settled_on_the_third_poll(run_id: str) -> list:
+    """本机等待中的 status --wait 在第三次轮询时写成处置的事件序列（形态见 `_release_on_the_second_poll`）：三次处置（本机不先只判定），
+    相邻两次之间是一个轮询间隔（1 秒）分成的五段、每段 0.2 秒。"""
+    polled, interval = (run_id, False), [0.2] * 5
+    return [polled, *interval, polled, *interval, polled]
 
 
 def _settled_wait(run_id: str, told: str) -> str:
@@ -646,18 +653,19 @@ def test_status_wait_settles_a_run_with_a_contract_violating_definition_and_then
         tmp_path, monkeypatch, lock_holder):
     """`status --wait` 遇到同版本下形态违约的提交记录（不是别的版本写出，这里是一个 job 少了 target 键）：期限读不出、只凭锁，说明一次
     之后接着等待；执行它的进程退出（锁放开）即处置，先说已记为已结束、报告没有生成，再按不带 --wait 的 status 的显示规则显示：显示只核
-    提交记录的头，头读得出，所以照常显示终态、以 1 结束，不打回溯（ADR 0054 决策八「等待中的 status --wait」）。等了两个轮询间隔；运行态
-    整份是处置之后的那一份，报告文件一个字节都没有变。墙钟、随机串与本机的发行版本固定（`_fixed_clock_and_tokens`）。"""
+    提交记录的头，头读得出，所以照常显示终态、以 1 结束，不打回溯（ADR 0054 决策八「等待中的 status --wait」）。等了两个轮询间隔（各分成
+    五段、每段 0.2 秒）；运行态整份是处置之后的那一份，报告文件一个字节都没有变。墙钟、随机串与本机的发行版本固定
+    （`_fixed_clock_and_tokens`）。"""
     _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _drop_a_target_key(reports, run_id)
     _as_detached_run_in_progress(reports, run_id)
     report = (reports / run_id / "index.html").read_bytes()  # seed 那次前台 run 结束时写的报告
-    polls = _release_on_the_second_poll(monkeypatch, lock_holder)
+    events = _release_on_the_second_poll(monkeypatch, lock_holder)
     got = cli_exit(["status", run_id, "--wait", "--report-dir", str(reports)])
     state = json_doc((reports / run_id / "run_state.json").read_bytes().decode("utf-8"), end="")
-    assert (_as_shown("status", got), polls, state) == (
-        _aborted_shown(tmp_path, run_id, "提交记录不完整或形态不对"), [1.0, 1.0], _aborted_state(tmp_path, run_id))
+    assert (_as_shown("status", got), events, state) == (
+        _aborted_shown(tmp_path, run_id, "提交记录不完整或形态不对"), _settled_on_the_third_poll(run_id), _aborted_state(tmp_path, run_id))
     assert (reports / run_id / "index.html").read_bytes() == report  # 运行定义读不出：处置没有生成新的报告
 
 
@@ -665,8 +673,8 @@ def test_status_wait_settles_a_run_with_a_contract_violating_definition_and_then
 def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_path, monkeypatch, lock_holder, damage, told):
     """提交记录不是合法 JSON，或已被删去：不是别的版本写出，期限读不出、只凭锁；等待中说明一次，执行它的进程退出即处置。之后显示时
     沿用不带 --wait 的 status 的规则：提交记录不完整的以 2 结束、标准输出为空、标准错误末尾是本命令不能显示它的那一句，不存在的照常显示、
-    按终态（aborted）以 1 结束。不出现读写记录失败的那一句、不打回溯，报告没有生成；运行态整份是处置之后的那一份。墙钟、随机串与本机的
-    发行版本固定（`_fixed_clock_and_tokens`）。"""
+    按终态（aborted）以 1 结束。不出现读写记录失败的那一句、不打回溯，报告没有生成；等了两个轮询间隔（各分成五段、每段 0.2 秒）；
+    运行态整份是处置之后的那一份。墙钟、随机串与本机的发行版本固定（`_fixed_clock_and_tokens`）。"""
     _fixed_clock_and_tokens(monkeypatch)
     reports, run_id = _seed_local_run(tmp_path, monkeypatch)
     _as_detached_run_in_progress(reports, run_id)
@@ -675,14 +683,16 @@ def test_status_wait_settles_a_run_whose_definition_is_unreadable_or_gone(tmp_pa
         path.write_text("{", encoding="utf-8")
     else:
         path.unlink()
-    _release_on_the_second_poll(monkeypatch, lock_holder)
+    events = _release_on_the_second_poll(monkeypatch, lock_holder)
     got = cli_exit(["status", run_id, "--wait", "--report-dir", str(reports)])
     state = json_doc((reports / run_id / "run_state.json").read_bytes().decode("utf-8"), end="")
     if damage == "deleted":
-        assert (_as_shown("status", got), state) == (_aborted_shown(tmp_path, run_id, told), _aborted_state(tmp_path, run_id))
+        assert (_as_shown("status", got), events, state) == (
+            _aborted_shown(tmp_path, run_id, told), _settled_on_the_third_poll(run_id), _aborted_state(tmp_path, run_id))
     else:
-        assert (got, state) == (Exit(2, "", f"{_settled_wait(run_id, told)}run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n"),
-                                _aborted_state(tmp_path, run_id))
+        assert (got, events, state) == (
+            Exit(2, "", f"{_settled_wait(run_id, told)}run {run_id} 的提交记录不完整或形态不对，本命令不能显示它。\n"),
+            _settled_on_the_third_poll(run_id), _aborted_state(tmp_path, run_id))
 
 @pytest.mark.parametrize("argv_head", [["status"], ["status", "--wait"], ["explain"]], ids=["status", "status-wait", "explain"])
 def test_header_stage_contract_violation_exits_2_and_leaves_the_run_untouched(tmp_path, monkeypatch, argv_head):

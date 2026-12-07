@@ -22,7 +22,7 @@ import pytest
 
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-from _exits import Table, Tree, json_doc, parse_output
+from _exits import Table, Tree, WorkerExit, json_doc, parse_output, process_exit
 
 # 假 worker：argv = <模式> <引擎> <旗标>。能力自述合约定，唯一一条确定性 step 的模式用代理项区间匹配一个基本平面之外的字符（不带 u
 # 标志的 JS 正则的写法，四个代理项各不成对），描述里也有一个不成对的代理项；匹配查询对每条 step 都答命中这一条。match_not_json 模式的
@@ -54,24 +54,49 @@ _PATTERN = "^输入表情 (?<e>[\ud800-\udbff][\udc00-\udfff])$"
 _DESCRIPTION = "说明\udc00"
 
 
-@pytest.fixture
-def cli(tmp_path):
-    """在 tmp_path 下执行 `python -m gherkai_cli <参数…>` 的函数：返回 (退出码, 标准输出的字节, 标准错误的字节)。两个引擎都指向假
-    worker；不继承宿主输出流编码的设置，输出流编码只由调用时给的 `encoding` 定（gherkai 读的环境变量已由共用的测试环境去掉）。"""
+def _fake_worker_env(tmp_path):
+    """在 tmp_path 下写好假 worker 与 n.feature，返回 (假 worker 的路径, 按输出流编码与 novaact 假 worker 的模式给出子进程环境的函数)。
+    两个引擎都指向假 worker；输出流编码只由调用时给的 `encoding` 定：`PYTHONIOENCODING` 按它设下，宿主的 `PYTHONUTF8` 不继承
+    （gherkai 读的环境变量已由共用的测试环境去掉）。"""
     script = tmp_path / "fake_worker.py"
     script.write_text(_FAKE_WORKER, encoding="utf-8")
     (tmp_path / "n.feature").write_text("@engine:novaact\nFeature: f\n  Scenario: s\n    When 输入表情 x\n", encoding="utf-8")
-    base = {k: v for k, v in os.environ.items() if k not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+    base = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
 
-    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> tuple[int, bytes, bytes]:
-        env = dict(base, PYTHONIOENCODING=encoding)
+    def env(encoding: str, novaact_mode: str) -> dict:
+        given = dict(base, PYTHONIOENCODING=encoding)
         for engine, mode in (("novaact", novaact_mode), ("midscene", "ok")):
-            env[f"GHERKAI_WORKER_{engine.upper()}_CMD"] = shlex.join([sys.executable, str(script), mode, engine])
-        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv], cwd=tmp_path, env=env, capture_output=True,
-                              stdin=subprocess.DEVNULL, timeout=120)
-        return proc.returncode, proc.stdout, proc.stderr
+            given[f"GHERKAI_WORKER_{engine.upper()}_CMD"] = shlex.join([sys.executable, str(script), mode, engine])
+        return given
+
+    return script, env
+
+
+@pytest.fixture
+def gherkai_process(tmp_path):
+    """在 tmp_path 下以真实子进程执行 `python -m gherkai_cli <参数…>` 的函数，返回整份出口（`process_exit`：两条流按 UTF-8 严格解码）。
+    写出的字节是合法 UTF-8 的用例用它，按文字整份比：UTF-8 输出流上的，以及只写出 ASCII 的（ASCII 输出流上的全部输出，latin-1 输出流上
+    带 `--json` 的标准输出）；只写出 ASCII 时，与 ASCII 的字面量相等即是。"""
+    script, env = _fake_worker_env(tmp_path)
+
+    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> WorkerExit:
+        return process_exit([sys.executable, "-P", "-m", "gherkai_cli", *argv], env=env(encoding, novaact_mode), cwd=tmp_path)
 
     run.script = str(script)
+    return run
+
+
+@pytest.fixture
+def cli(tmp_path):
+    """同上，返回 (退出码, 标准输出的字节, 标准错误的字节)。要按原始字节比的用例用它（latin-1 输出流上的人读输出与标准错误写出的
+    字节不是 UTF-8），帮助那一条也用它（同一份帮助在 UTF-8 与 ASCII 输出流上逐码点对照）。"""
+    script, env = _fake_worker_env(tmp_path)
+
+    def run(*argv: str, encoding: str = "utf-8", novaact_mode: str = "ok") -> tuple[int, bytes, bytes]:
+        proc = subprocess.run([sys.executable, "-P", "-m", "gherkai_cli", *argv], cwd=tmp_path, env=env(encoding, novaact_mode),
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        return proc.returncode, proc.stdout, proc.stderr
+
     return run
 
 
@@ -81,19 +106,19 @@ def _listed_step() -> dict:
             "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}
 
 
-def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(cli):
+def test_list_deterministic_json_writes_lone_surrogates_as_json_escapes(gherkai_process):
     """`list-deterministic --json`：以 0 结束、标准错误为空；不成对的代理项在标准输出的字节里是 `\\udc00` 这样的转义，整份输出按 UTF-8
     解码之后恰是一个标准 JSON 值加一个换行（`json_doc`），读出的值连同类型与自述里的相同。"""
-    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json")
+    got = gherkai_process("list-deterministic", "--engine", "novaact", "--json")
     # 写不出的代理项写成转义，写得出的中文照原样
-    assert (rc, out.decode("utf-8"), err) == (0, (
+    assert got == WorkerExit(0, (
         '{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
         '      "pattern": "^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$",\n'
         '      "description": "说明\\udc00",\n'
         '      "example": "When 输入表情 x",\n'
         '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n            "web"\n'
-        '          ]\n        }\n      ]\n    }\n  ]\n}\n'), b"")
-    assert json_doc(out.decode("utf-8")) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
+        '          ]\n        }\n      ]\n    }\n  ]\n}\n'), "")
+    assert json_doc(got.out) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
 # list-deterministic 的人读输出（UTF-8 输出流上逐字如此）：代理项在排版之前写成转义，列宽按转义之后的字符算，带转义的那一行与边框对齐
@@ -138,41 +163,45 @@ def _on_ascii(text: str) -> str:
     return "".join(ch if ord(ch) < 0x80 else f"\\u{ord(ch):04x}" for ch in text)
 
 
-def test_list_deterministic_table_writes_lone_surrogates_as_escapes(cli):
+def test_list_deterministic_table_writes_lone_surrogates_as_escapes(gherkai_process):
     """`list-deterministic`（人读的表）：以 0 结束、标准错误为空，表里的模式与说明里不成对的代理项写成转义，带转义的那一行与边框对齐，
     整张表解析得出。"""
-    rc, out, err = cli("list-deterministic", "--engine", "novaact")
-    assert (rc, out.decode("utf-8"), err) == (0, _TABLE, b"")
-    assert parse_output(out.decode("utf-8")) == [
+    got = gherkai_process("list-deterministic", "--engine", "novaact")
+    assert got == WorkerExit(0, _TABLE, "")
+    assert parse_output(got.out) == [
         "引擎 novaact 的确定性 step（1 条；由该引擎 worker 的注册表维护）：",
         Table(_TABLE_HEADER, [["When 输入表情 x", "说明\\udc00", "^输入表情 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$", "任意", "桌面网页"]])]
 
 
-def test_plan_writes_the_annotation_with_a_lone_surrogate_as_an_escape(cli):
+def test_plan_writes_the_annotation_with_a_lone_surrogate_as_an_escape(gherkai_process):
     """`plan`（人读）：以 0 结束、标准错误为空，那一步的确定性标注照出，描述里不成对的代理项写成转义。"""
-    rc, out, err = cli("plan", "n.feature")
-    assert (rc, out.decode("utf-8"), err) == (0, _PLAN, b"")
+    assert gherkai_process("plan", "n.feature") == WorkerExit(0, _PLAN, "")
 
 
-def test_list_engines_json_reads_back_with_both_engines_available(cli):
+def test_list_engines_json_reads_back_with_both_engines_available(gherkai_process):
     """`list-engines --json`：能力自述里有不成对的代理项的引擎照常判为可用，以 0 结束、标准错误为空，输出读得回。"""
-    rc, out, err = cli("list-engines", "--json")
-    assert (rc, json_doc(out.decode("utf-8")), err) == (0, [
-        {"engine": engine, "available": True, "cmd": [sys.executable, cli.script, "ok", engine], "cwd": None,
+    got = gherkai_process("list-engines", "--json")
+    assert (got.code, json_doc(got.out), got.err) == (0, [
+        {"engine": engine, "available": True, "cmd": [sys.executable, gherkai_process.script, "ok", engine], "cwd": None,
          "source": f"env GHERKAI_WORKER_{engine.upper()}_CMD", "hint": None, "reason": None}
-        for engine in ("midscene", "novaact")], b"")
+        for engine in ("midscene", "novaact")], "")
 
 
-def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(cli):
+def test_ascii_output_writes_chinese_as_escapes_without_a_traceback(gherkai_process):
     """输出流的编码是 ASCII（非 UTF-8 终端）：中文与不成对的代理项都写成 `\\uXXXX` 转义，不以编码错误的回溯结束。人读的表与 plan 的树
     逐字是这样写出的：框线与引导线是 ASCII 字符，表里的转义在排版之前写出、与框线对齐；`--json` 的输出全是 ASCII，恰是一个标准
     JSON 值加一个换行（`json_doc`），读出的值连同类型与自述里的相同。"""
-    rc, out, err = cli("list-deterministic", "--engine", "novaact", encoding="ascii")
-    assert (rc, out.decode("ascii"), err) == (0, _TABLE_IN_ASCII, b"")
-    rc, out, err = cli("plan", "n.feature", encoding="ascii")
-    assert (rc, out.decode("ascii"), err) == (0, _PLAN_IN_ASCII, b"")
-    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
-    assert (rc, json_doc(out.decode("ascii")), err) == (0, {"engine": "novaact", "deterministic_steps": [_listed_step()]}, b"")
+    assert gherkai_process("list-deterministic", "--engine", "novaact", encoding="ascii") == WorkerExit(0, _TABLE_IN_ASCII, "")
+    assert gherkai_process("plan", "n.feature", encoding="ascii") == WorkerExit(0, _PLAN_IN_ASCII, "")
+    got = gherkai_process("list-deterministic", "--engine", "novaact", "--json", encoding="ascii")
+    assert got == WorkerExit(0, (
+        '{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
+        '      "pattern": "^\\u8f93\\u5165\\u8868\\u60c5 (?<e>[\\ud800-\\udbff][\\udc00-\\udfff])$",\n'
+        '      "description": "\\u8bf4\\u660e\\udc00",\n'
+        '      "example": "When \\u8f93\\u5165\\u8868\\u60c5 x",\n'
+        '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n            "web"\n'
+        '          ]\n        }\n      ]\n    }\n  ]\n}\n'), "")
+    assert json_doc(got.out) == {"engine": "novaact", "deterministic_steps": [_listed_step()]}
 
 
 @pytest.mark.parametrize("argv", [("--help",), ("plan", "--help")])
@@ -187,11 +216,10 @@ def test_ascii_output_writes_help_as_escapes_without_a_traceback(cli, argv):
     assert (rc, out.decode("ascii"), err) == (0, _on_ascii(help_text), b"")
 
 
-def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cli):
+def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(gherkai_process):
     """标准错误与标准输出是同一种写法：编码是 ASCII 时，worker 输出里的拉丁字母扩展区字符与基本平面之外的字符同样写成 `\\uXXXX`（后者
     写成一对代理项的转义），不是解释器缺省的 `\\xNN` 与 `\\UNNNNNNNN`。这里是 plan 降级那一句：匹配查询的输出不是 JSON，句末引出它的开头。"""
-    rc, out, err = cli("plan", "n.feature", encoding="ascii", novaact_mode="match_not_json")
-    assert (rc, out.decode("ascii"), err.decode("ascii")) == (
+    assert gherkai_process("plan", "n.feature", encoding="ascii", novaact_mode="match_not_json") == WorkerExit(
         0, _PLAN_IN_ASCII.replace(_PLAN_ANNOTATION_IN_ASCII, ""),  # 那一步没有标注
         "\\uff08\\u6807\\u6ce8\\u964d\\u7ea7\\uff09\\u5f15\\u64ce novaact \\u7684\\u786e\\u5b9a\\u6027\\u547d\\u4e2d\\u67e5\\u8be2"
         "\\u5931\\u8d25\\uff0c\\u8be5\\u5f15\\u64ce step \\u65e0\\u6d3e\\u53d1\\u6807\\u6ce8\\uff1a\\u5f15\\u64ce novaact \\u7684"
@@ -199,7 +227,7 @@ def test_ascii_stderr_writes_json_escapes_for_every_character_it_cannot_write(cl
         "\\u4e0d\\u662f JSON\\u300d\n")
 
 
-def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_path):
+def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(gherkai_process, tmp_path):
     """证据文件里的推理带不成对的代理项（Midscene 的写法，文件里是 `\\ud83d` 这样的转义；证据只供显示，照收）：`explain` 的人读形态以 0
     结束、标准错误为空，标准输出的字节按 UTF-8 解码是整份那一棵树，那个字符写成 `\\ud83d`、中文照原样。"""
     from test_main import (_EXPLAIN_TEXT_WITH_A_LONE_SURROGATE, _evidence_with_a_lone_surrogate, _explain_run,
@@ -207,7 +235,7 @@ def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_p
 
     evidence = _with_lone_surrogates_escaped(json.dumps(_evidence_with_a_lone_surrogate(), ensure_ascii=False))
     root, run_id = _explain_run(tmp_path / "explain", evidence_text=evidence)
-    assert cli("explain", run_id, "--report-dir", str(root)) == (0, _EXPLAIN_TEXT_WITH_A_LONE_SURROGATE.encode("utf-8"), b"")
+    assert gherkai_process("explain", run_id, "--report-dir", str(root)) == WorkerExit(0, _EXPLAIN_TEXT_WITH_A_LONE_SURROGATE, "")
 
 
 # ---- 带 --json 的命令在不是 UTF-8 的输出流上只写 ASCII（ADR 0041 决策三「写不出的字符」条）----
@@ -216,31 +244,31 @@ def test_explain_writes_a_lone_surrogate_in_the_evidence_as_an_escape(cli, tmp_p
 _EMOJI_LISTING = {"engine": "novaact", "deterministic_steps": [
     {"pattern": "^输入表情 x$", "description": "表情😀 é", "example": "When 输入表情 x",
      "available_targets": [{"device": "desktop", "ui_kinds": ["web"]}]}]}
-# list-deterministic --json 在 UTF-8 输出流上的整份字节：非 ASCII 字符照原样按 UTF-8 写出
+# list-deterministic --json 在 UTF-8 输出流上的整份文字：非 ASCII 字符照原样写出
 _EMOJI_JSON_IN_UTF8 = ('{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
                        '      "pattern": "^输入表情 x$",\n'
                        '      "description": "表情😀 é",\n'
                        '      "example": "When 输入表情 x",\n'
                        '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n'
-                       '            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n').encode("utf-8")
-# 同一份文档在 latin-1 与 ASCII 输出流上的整份字节：只有 ASCII，é 与 latin-1 写不出的字符一样写成转义，😀 写成一对代理项的转义
-_EMOJI_JSON_IN_ASCII = (b'{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
-                        b'      "pattern": "^\\u8f93\\u5165\\u8868\\u60c5 x$",\n'
-                        b'      "description": "\\u8868\\u60c5\\ud83d\\ude00 \\u00e9",\n'
-                        b'      "example": "When \\u8f93\\u5165\\u8868\\u60c5 x",\n'
-                        b'      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n'
-                        b'            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n')
+                       '            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n')
+# 同一份文档在 latin-1 与 ASCII 输出流上的整份文字：只有 ASCII，é 与 latin-1 写不出的字符一样写成转义，😀 写成一对代理项的转义
+_EMOJI_JSON_IN_ASCII = ('{\n  "engine": "novaact",\n  "deterministic_steps": [\n    {\n'
+                        '      "pattern": "^\\u8f93\\u5165\\u8868\\u60c5 x$",\n'
+                        '      "description": "\\u8868\\u60c5\\ud83d\\ude00 \\u00e9",\n'
+                        '      "example": "When \\u8f93\\u5165\\u8868\\u60c5 x",\n'
+                        '      "available_targets": [\n        {\n          "device": "desktop",\n          "ui_kinds": [\n'
+                        '            "web"\n          ]\n        }\n      ]\n    }\n  ]\n}\n')
 
 
 @pytest.mark.parametrize("encoding, written", [("latin-1", _EMOJI_JSON_IN_ASCII), ("ascii", _EMOJI_JSON_IN_ASCII),
                                                ("utf-8", _EMOJI_JSON_IN_UTF8)], ids=["latin-1", "ascii", "utf-8"])
-def test_list_deterministic_json_is_utf8_text_on_every_output_encoding(cli, encoding, written):
+def test_list_deterministic_json_is_utf8_text_on_every_output_encoding(gherkai_process, encoding, written):
     """`list-deterministic --engine novaact --json`，自述里那条 step 的 description 是「表情😀 é」：以 0 结束、标准错误为空。输出编码不是
-    UTF-8（latin-1、ASCII）时标准输出只有 ASCII，latin-1 写得出的 é 同样写成转义；UTF-8 时照原样写出。三种编码下的整份字节各与字面量
-    相等，各按 UTF-8 严格解码、读回的是同一份文档。"""
-    rc, out, err = cli("list-deterministic", "--engine", "novaact", "--json", encoding=encoding, novaact_mode="emoji")
-    assert (rc, out, err) == (0, written, b"")
-    assert json_doc(out.decode("utf-8")) == _EMOJI_LISTING
+    UTF-8（latin-1、ASCII）时标准输出只有 ASCII，latin-1 写得出的 é 同样写成转义；UTF-8 时照原样写出。三种编码下的整份字节按 UTF-8
+    严格解码之后各与字面量相等，读回的是同一份文档。"""
+    got = gherkai_process("list-deterministic", "--engine", "novaact", "--json", encoding=encoding, novaact_mode="emoji")
+    assert got == WorkerExit(0, written, "")
+    assert json_doc(got.out) == _EMOJI_LISTING
 
 
 # plan 的人读输出（emoji 模式）在三种输出编码上的整份字节：人读输出沿用终端的编码，只转义写不出的字符。latin-1 写得出的 · 与 é 是
@@ -474,10 +502,9 @@ def _start_background(entry: str, env: dict) -> tuple[subprocess.Popen, int, int
 
 
 def _background_env(tmp_path) -> dict:
-    """后台进程的环境：不继承宿主的 gherkai 配置与输出流编码的设置，系统临时目录指到 tmp_path（守护进程的日志落在那里），时区固定
-    （日志里的时刻按本机时间写）。"""
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith("GHERKAI_") and k not in ("PYTHONIOENCODING", "PYTHONUTF8", "NGROK_AUTHTOKEN")}
+    """后台进程的环境：不继承宿主的 `PYTHONUTF8`（输出流编码由 `_start_background` 设下的 `PYTHONIOENCODING` 定），系统临时目录
+    指到 tmp_path（守护进程的日志落在那里），时区固定（日志里的时刻按本机时间写）。gherkai 读的环境变量已由共用的测试环境去掉。"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUTF8"}
     return dict(env, TMPDIR=str(tmp_path), TZ="Asia/Shanghai")
 
 

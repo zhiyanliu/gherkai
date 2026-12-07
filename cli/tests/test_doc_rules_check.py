@@ -1,7 +1,8 @@
 """`tools/doc_rules_check.py` 与提交闸门 `.claude/hooks/commit-gate.sh` 的单测（ADR 0046 决策三：写完即查与提交闸门）。
 
-`--uncommitted` 的扫描集合在临时 git 仓库里构造；命令行入口的退出码直接对本仓库调用；提交闸门按命令形态选哪种模式，
-用一个只记录参数的替身 `uv` 核对，不真的扫描。`--staged` 与「指定的 markdown 不存在」两项在 `test_code_comments.py`。
+`--uncommitted` 的扫描集合在临时 git 仓库里构造；命令行入口以真实子进程执行，比对整份出口，只有模式与文件路径同给的一条
+例外：那时的说明有缺陷，用例只核对退出码、标准输出为空与说明里的几个字（见用例里的注释）。提交闸门按命令形态选哪种模式，用一个
+只记录参数的替身 `uv` 核对，不真的扫描。`--staged` 与「指定的 markdown 不存在」两项在 `test_code_comments.py`。
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from _doc_rules import REPO
-from _exits import WorkerExit, json_doc, process_exit
+from _exits import WorkerExit, json_doc, matching_text, process_exit
 
 GUARD = REPO / "tools" / "doc_rules_check.py"
 HOOK = REPO / ".claude" / "hooks" / "commit-gate.sh"
@@ -23,7 +24,7 @@ HOOK = REPO / ".claude" / "hooks" / "commit-gate.sh"
 
 @pytest.fixture
 def git_repo(tmp_path, monkeypatch):
-    """带一个初始提交的临时仓库；在 git hook 里执行测试时不沿用外层仓库的 GIT_DIR 等变量。"""
+    """空的临时仓库（初始提交由用例自己做）；在 git hook 里执行测试时不沿用外层仓库的 GIT_DIR 等变量。"""
     for var in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"):
         monkeypatch.delenv(var, raising=False)
     _git(tmp_path, "init", "-q")
@@ -31,8 +32,9 @@ def git_repo(tmp_path, monkeypatch):
 
 
 def _git(cwd: Path, *args: str) -> None:
+    """布置临时仓库的一条 git 命令，失败即停。标准输出不取，标准错误照常写出（git 的提示随版本与全局配置而变，不在比较之内）。"""
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
-                    "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, check=True, capture_output=True)
+                    "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, check=True, stdout=subprocess.DEVNULL)
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -123,10 +125,10 @@ def test_unrecognized_options_exit_2(argv):
 
 def test_a_mode_given_with_paths_exits_2():
     """模式与文件路径同给时以退出码 2 结束：把模式当成路径跳过会以退出码 0 结束，hook 会把它当成检查已通过。"""
-    # 说明现在把认得的模式也称作「无法识别的参数」，与括号里的一句相矛盾，这里只核退出码与这几个字
+    # 说明现在把认得的模式也称作「无法识别的参数」，与括号里的一句相矛盾，不写成期望：这里只核对退出码、标准输出为空与这几个字
     proc = subprocess.run([sys.executable, str(GUARD), "--staged", "docs/README.md"], cwd=REPO, capture_output=True,
                           text=True)
-    assert proc.returncode == 2 and "无法识别的参数" in proc.stderr, proc.stderr
+    assert (proc.returncode, proc.stdout) == (2, "") and "无法识别的参数" in proc.stderr, proc.stderr
 
 
 def test_missing_path_exits_2_even_outside_every_scan_face():
@@ -215,11 +217,14 @@ def test_commit_gate_blocks_on_hits_and_reports_tool_failures(gate):
     assert gate("git commit -F msg", fake_rc=1, fake_out="docs/x.md:3: 符号当谓语 · 判据 = 范围\n") == (WorkerExit(2, "", (
         "提交闸门：暂存区里有措辞护栏命中（ADR 0045 决策六 / 悬空指针红线），先改再提交：\n"
         "docs/x.md:3: 符号当谓语 · 判据 = 范围\n")), "run --quiet python tools/doc_rules_check.py --staged\n")
-    # 检查工具的标准错误为空时，说明现在以冒号结尾、后面没有内容，这一次只核这几项
+    # 检查工具的标准错误为空时，说明在「措辞检查」之后以冒号结尾、后面没有内容：这一段有缺陷，不写成期望，说明只比到「措辞检查」
+    # 为止，其余整份比对
     failed, called = gate("git commit -F msg", fake_rc=2)
-    assert failed.code == 0 and called == "run --quiet python tools/doc_rules_check.py --staged\n"
-    context = json.loads(failed.out)["hookSpecificOutput"]["additionalContext"]
-    assert "没能完成检查" in context and "--staged" in context
+    assert (failed.code, json_doc(failed.out), failed.err, called) == (0, {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "additionalContext": matching_text(r"提交闸门这次没能完成检查（tools/doc_rules_check\.py --staged 退出码 2），本次提交不阻断，"
+                                           r"这次提交的内容尚未经过措辞检查(?s:.*)")}}, "",
+        "run --quiet python tools/doc_rules_check.py --staged\n")
 
 
 @pytest.mark.parametrize(("fake_err", "relayed"), [

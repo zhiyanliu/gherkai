@@ -57,13 +57,13 @@ _ACTIVE_LISTING = {"familyPrefix": "t-novaact-worker", "status": "ACTIVE"}
 
 
 @pytest.fixture(autouse=True)
-def _fake_aws_creds(monkeypatch):
-    """硬隔离：假凭证 + 固定 region，绝不误连真 AWS（同 core/tests/conftest.py 的套装）。"""
+def _fake_aws_creds(monkeypatch, _no_real_aws_credentials):
+    """硬隔离：假凭证 + 固定 region，绝不误连真 AWS（同 core/tests/conftest.py 的套装）。排在共用的凭证隔离（去掉宿主的全部 `AWS_`
+    环境变量）之后，假凭证不被它去掉。"""
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
-    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
 
 
 @pytest.fixture

@@ -2534,7 +2534,7 @@ def test_status_wait_settles_a_run_whose_advancer_was_killed_on_its_next_poll(ad
         before = tree(root / run_id)
 
         waiting = subprocess.Popen(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path, env=env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             time.sleep(2.0)
             assert waiting.poll() is None, waiting.communicate()
@@ -2542,8 +2542,8 @@ def test_status_wait_settles_a_run_whose_advancer_was_killed_on_its_next_poll(ad
             out, err = waiting.communicate(timeout=30)
         finally:
             _kill_and_reap(waiting) if waiting.poll() is None else None
-        assert (waiting.returncode, out, "Traceback" in err) == (130, "", False), err
-        assert err.splitlines()[-1] == f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。"
+        assert (waiting.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
+            130, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
         assert tree(root / run_id) == before
 
         proc.kill()
@@ -2580,7 +2580,7 @@ def test_status_wait_started_with_sigint_ignored_keeps_waiting_through_sigint(tm
     try:
         waiting = subprocess.Popen(_cli("status", run_id, "--report-dir", str(root), "--wait"), cwd=tmp_path,
                                    env=_child_env(tmp_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True)
+                                   stderr=subprocess.PIPE)
     finally:
         signal.signal(signal.SIGINT, previous)
     try:
@@ -2594,8 +2594,8 @@ def test_status_wait_started_with_sigint_ignored_keeps_waiting_through_sigint(tm
     finally:
         if waiting.poll() is None:
             _kill_and_reap(waiting)
-    assert (waiting.returncode, out, "Traceback" in err) == (143, "", False), err
-    assert err.splitlines()[-1] == f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。"
+    assert (waiting.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
+        143, "", f"已停止等待，本命令没有改动 run {run_id} 的记录；可以再执行同一条命令接着等待。\n")
     assert tree(root / run_id) == before
 
 
@@ -2691,10 +2691,10 @@ def test_a_real_sigint_during_a_settle_waits_for_that_settle(tmp_path, holders):
     proc, pause = _start_paused_settle_runs(tmp_path, root, "end_run", "--json")
     out, err = _signal_the_paused(proc, pause, "停到结束写之前")
     finished = datetime.now(timezone.utc)
-    assert (proc.returncode, "Traceback" in err) == (130, False), err
-    assert json.loads(out)["runs"] == [{"run_id": first, "outcome": "settled", "reason": "advancer_exited",
-                                        "report_written": True}]
-    assert err.splitlines() == ["已停止：上面列出的已处理完，其余的没有处理；可以再执行同一条命令。"]
+    assert (proc.returncode, json_doc(out), err) == (
+        130, _local_settle_document(root, [{"run_id": first, "outcome": "settled", "reason": "advancer_exited", "report_written": True}],
+                                    listed=True),
+        "已停止：上面列出的已处理完，其余的没有处理；可以再执行同一条命令。\n")
     # 结束时刻是子进程里真实的墙钟，固定不了：按要素比，落在这条 settle-runs 的执行期间
     assert _record(root, first) == _settled_record(first, *EXITED, ended_at=_between(launched, finished))
     assert (root / first / "index.html").is_file()
@@ -2716,14 +2716,15 @@ def test_a_real_sigint_just_before_the_output_still_prints_what_was_done(machine
     proc, pause = _start_paused_settle_runs(tmp_path, root, "output", *(["--json"] if machine else []))
     out, err = _signal_the_paused(proc, pause, "停到开始输出之前")
     finished = datetime.now(timezone.utc)
-    assert (proc.returncode, err) == (0, ""), err
     if machine:
-        doc = json.loads(out)
-        assert [(r["run_id"], r["outcome"]) for r in doc["runs"]] == [(first, "settled"), (second, "settled")]
-        assert doc["staging_dirs"] == [{"name": leftover.name, "outcome": "removed", "reason": None}]
+        settled = {"outcome": "settled", "reason": "advancer_exited", "report_written": True}
+        assert (proc.returncode, json_doc(out), err) == (0, {
+            **_local_settle_document(root, [{"run_id": first, **settled}, {"run_id": second, **settled}]),
+            "staging_dirs": [{"name": leftover.name, "outcome": "removed", "reason": None}]}, "")
     else:
-        assert _row(out, first)[1] == "已记为已结束" and _row(out, second)[1] == "已记为已结束"
-        assert _row(out, leftover.name)[1] == "已删除"
+        settled = ["已记为已结束", "执行它的 gherkai 进程已退出"]
+        assert (proc.returncode, parse_output(out), err) == (0, [
+            Table(RUN_TABLE, [[first, *settled], [second, *settled]]), Table(STAGING_TABLE, [[leftover.name, "已删除", "-"]])], "")
     # 结束时刻是子进程里真实的墙钟，固定不了：按要素比，落在这条 settle-runs 的执行期间
     ended_at = _between(launched, finished)
     assert (_record(root, first), _record(root, second)) == (_settled_record(first, *EXITED, ended_at=ended_at),

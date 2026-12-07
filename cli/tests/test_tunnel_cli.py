@@ -1975,7 +1975,6 @@ def test_background_entry_is_ended_by_the_signal_even_when_the_parent_ignores_or
     隧道）；入口设好处置之前到达的信号会被忽略或挂起，所以每 0.2 秒发一次，直到它退出或到 10 秒。"""
     report_r, report_w = os.pipe()
     stdin_r, stdin_w = os.pipe()
-    env = {k: v for k, v in os.environ.items() if k != "NGROK_AUTHTOKEN"}
     if inherited == "ignored":
         previous = signal.signal(signum, signal.SIG_IGN)
         restore = lambda: signal.signal(signum, previous)  # noqa: E731
@@ -1985,7 +1984,7 @@ def test_background_entry_is_ended_by_the_signal_even_when_the_parent_ignores_or
     try:
         proc = subprocess.Popen([sys.executable, "-P", "-m", "gherkai_cli", entry, "--report-fd", str(report_w)],
                                 stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
-                                start_new_session=True, env=env)
+                                start_new_session=True)
     finally:
         restore()
         os.close(report_w)
@@ -2844,26 +2843,40 @@ def test_a_real_ctrl_c_while_creating_the_run_is_handled_after_the_run_is_create
     上的、之后是 run 目录上的）；放行之后建 run 照常完成，启动第一个 job 之前看到中断，由这个进程自己按「使用方中断」那一行做结束写、
     生成报告，以 130 结束，标准输出为空、不打回溯，末行说这个 run 已因中断记为已结束，与记录、报告一致；没有留下暂存目录，进程退出之后
     锁随即拿得到。各种时机结果相同。"""
+    from test_settle_runs import _between
+
     reports = tmp_path / "reports"
+    feat = _write_feature(tmp_path)
+    launched = datetime.now(timezone.utc)
     proc = subprocess.Popen(
-        [sys.executable, "-P", "-c", _INTERRUPTED_CREATE_DRIVER, points, str(tmp_path),
-         str(_write_feature(tmp_path)), str(Path(__file__).parent), FIXED_RUN_ID],
-        cwd=tmp_path, env=_isolated_child_env(tmp_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, text=True)
+        [sys.executable, "-P", "-c", _INTERRUPTED_CREATE_DRIVER, points, str(tmp_path), str(feat), str(Path(__file__).parent),
+         FIXED_RUN_ID],
+        cwd=tmp_path, env=_isolated_child_env(tmp_path), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         for n, point in enumerate(points.split(","), start=1):
             _wait_for_file(tmp_path / f"ready-{n}", proc, f"停到第 {n} 个停点")
+            if n == 1:
+                first_paused = datetime.now(timezone.utc)
             [name] = os.listdir(reports)
             assert name.startswith(run_dir.STAGING_PREFIX) if point == "before-rename" else name == FIXED_RUN_ID
+            last_released = datetime.now(timezone.utc)
             _signal_while_paused(proc, reports / name, tmp_path / f"release-{n}")
         out, err = proc.communicate(timeout=60)
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.communicate()
-    assert (proc.returncode, out, "Traceback" in err) == (130, "", False), err
-    assert err.splitlines()[-1] == _ended_by_the_interrupt_line(reports)
-    _assert_ended_by_the_interrupt(reports)
+    finished = datetime.now(timezone.utc)
+    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8")) == (
+        130, "", _plan_lines(feat) + _ended_by_the_interrupt_line(reports) + "\n")
+    # 建 run 与结束写在真实子进程里取墙钟，记下的两个时刻固定不了，按要素比：建 run 读钟在进程启动之后、第一个停点之前，结束写读钟
+    # 在最后一次放行之后、进程结束之前（前一段整个在后一段之前，结束时刻因此晚于开始时刻）
+    assert _interrupt_end_written(reports) == ([FIXED_RUN_ID], {
+        "run_id": FIXED_RUN_ID, "status": "aborted", "started_at": _between(launched, first_paused),
+        "ended_at": _between(last_released, finished),
+        "message": "收到中断信号，余下的 job 不再启动", "claim_count": 0,
+        "jobs": [{"scope_id": f"{feat}:2", "status": "skipped", "session_id": None, "message": "收到中断信号，本 job 没有启动"}]},
+        True)
     assert _lock_state_of(reports / FIXED_RUN_ID) is run_dir.LockState.ACQUIRED
 
 
@@ -2891,8 +2904,12 @@ if _dir:
 def test_a_real_sigint_while_the_advancer_creates_the_run_ends_it_and_leaves_the_staging_directory(tmp_path):
     """真实进程、真实信号：本机后台推进进程（以 `-P`、新会话启动的 `_reconcile` 入口，测试一侧充当 submit：经标准输入交出输入、
     读回报管道，标准输入的写端一直开着）停在建 run 的调用里、真实的改名之前时收到 SIGINT。它对 SIGINT 取缺省处置，随即被这个信号
-    结束：标准错误没有回溯、没有 KeyboardInterrupt，没有回报，提交的一方读到的是回报管道的文件结束；报告目录里留下的是暂存目录
-    （与被 SIGKILL 结束时相同），没有以 run 标识命名的目录，暂存目录上的锁随进程退出拿得到。"""
+    结束：标准错误没有回溯、没有 KeyboardInterrupt，没有回报，提交的一方读到的是回报管道的文件结束；报告目录里只留下暂存目录
+    （与被 SIGKILL 结束时相同），里面是建 run 写下的整份运行定义与运行态，没有以 run 标识命名的目录，暂存目录上的锁随进程退出拿得到。"""
+    from importlib import metadata
+
+    from test_settle_runs import _between
+
     hook, pause, reports = tmp_path / "hook", tmp_path / "pause", tmp_path / "reports"
     hook.mkdir()
     pause.mkdir()
@@ -2907,6 +2924,7 @@ def test_a_real_sigint_while_the_advancer_creates_the_run_ends_it_and_leaves_the
         tunnel_provider="ngrok", region="us-east-1", profile=None, report_dir=str(reports)))
     report_r, report_w = os.pipe()
     stdin_r, stdin_w = os.pipe()
+    launched = datetime.now(timezone.utc)
     try:
         proc = subprocess.Popen([sys.executable, "-P", "-m", "gherkai_cli", "_reconcile", "--report-fd", str(report_w)],
                                 stdin=stdin_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=(report_w,),
@@ -2930,11 +2948,30 @@ def test_a_real_sigint_while_the_advancer_creates_the_run_ends_it_and_leaves_the
             proc.communicate()
         os.close(stdin_w)
         os.close(report_r)
-    text = err.decode("utf-8", "replace")
-    assert (proc.returncode, out, reported) == (-signal.SIGINT, b"", b""), text
-    assert "Traceback" not in text and "KeyboardInterrupt" not in text, text
-    assert os.listdir(reports) == [staging]
-    assert sorted(os.listdir(reports / staging)) == ["run_meta.json", "run_state.json"]
+    finished = datetime.now(timezone.utc)
+    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8"), reported) == (-signal.SIGINT, "", "", b"")
+    # run 标识与建 run 的时刻在后台推进进程里随机生成或取墙钟，固定不了，按要素比：run 标识按形态比，两个时刻落在这个进程的执行期间，
+    # 期限比创建时刻晚 1510 秒（这个 job 的预算 300 秒、交来的每 job 尾段 310 秒与一次性余量 900 秒）；发行版本是同一个解释器装好的
+    # 包元数据里的那一个
+    run_id = matching_text(r"\d{8}T\d{6}Z-[0-9a-f]{6}")
+    within, margin = _between(launched, finished), timedelta(seconds=1510)
+    # 报告目录的整份快照，两份记录取字节、按 UTF-8 严格解码之后读成 JSON 文档
+    written = {path: json_doc(entry.data.decode("utf-8"), end="") if type(entry) is File else entry
+               for path, entry in tree(reports).items()}
+    assert written == {
+        ".": Dir(), staging: Dir(),
+        f"{staging}/run_meta.json": {
+            "schema_version": 2, "cli_version": metadata.version("gherkai"), "worker_protocol_version": 2, "run_id": run_id,
+            "created_at": within, "deadline_at": _between(launched + margin, finished + margin),
+            "jobs": [{"scope_id": "s", "scope_name": "s", "engine": "novaact",
+                      "scenarios": [{"id": "t.feature:2", "name": "s", "steps": [{"index": 0, "keyword": "When", "text": "打开首页"}]}],
+                      "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"},
+                      "device_request": None}],
+            "extra_http_headers": None, "max_concurrency": 1, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
+            "session_warmup_url": None},
+        f"{staging}/run_state.json": {
+            "detached": True, "run_id": run_id, "status": "pending", "started_at": within, "claim_count": 0,
+            "jobs": [{"scope_id": "s", "status": "pending", "session_id": None}]}}
     assert _lock_state_of(reports / staging) is run_dir.LockState.ACQUIRED
 
 
@@ -2949,11 +2986,11 @@ def test_ctrl_c_after_the_run_id_is_written_does_not_change_the_result(backend, 
     `_submit_driver.py`（后台进程是线程替身，回报经真实管道）：它写出第一行之后停在放行描述符上，用例读到这一行、发出 SIGINT、再放行，
     信号落在标识已经写进管道、`print` 还没有返回的那一刻。本机后端的那一次在子进程里取真实的文件系统类型（`real_filesystem`）。"""
     hold_r, hold_w = os.pipe()
-    env = {k: v for k, v in os.environ.items() if k != "NGROK_AUTHTOKEN"}
+    launched = datetime.now(timezone.utc)
     try:
         proc = subprocess.Popen([sys.executable, str(_SUBMIT_DRIVER), backend, str(tmp_path), str(hold_r)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                pass_fds=(hold_r,), cwd=tmp_path, env=env)
+                                pass_fds=(hold_r,), cwd=tmp_path)
     finally:
         os.close(hold_r)
     try:
@@ -2964,10 +3001,20 @@ def test_ctrl_c_after_the_run_id_is_written_does_not_change_the_result(backend, 
     finally:
         os.close(hold_w)  # 放行：提交进程读到文件结束，从写出的那一步接着执行
     rest, err = proc.communicate(timeout=60)
-    assert (proc.returncode, first + rest) == (0, f"{FIXED_RUN_ID}\n".encode()), err.decode("utf-8", "replace")
+    finished = datetime.now(timezone.utc)
+    reports = tmp_path / "reports"
+    submitted = (f"plan: 1 job(s)  (default_engine=novaact)\n{ESTABLISHED}\n"
+                 f"已提交（本机后台推进中）。查进度：gherkai status {FIXED_RUN_ID} --backend local --report-dir {reports}\n"
+                 if backend == "local" else _cloud_submit_err_with_tunnel(tmp_path))
+    assert (proc.returncode, (first + rest).decode("utf-8"), err.decode("utf-8")) == (0, f"{FIXED_RUN_ID}\n", submitted)
     if backend == "local":
-        run = tmp_path / "reports" / FIXED_RUN_ID
-        assert (run / "run_state.json").exists()
+        from test_settle_runs import _between
+
+        run = reports / FIXED_RUN_ID
+        # 建 run 在真实子进程里取墙钟，记下的开始时刻固定不了，按要素比：落在这个进程的执行期间
+        assert json_doc((run / "run_state.json").read_bytes().decode("utf-8"), end="") == {
+            "run_id": FIXED_RUN_ID, "status": "pending", "started_at": _between(launched, finished), "claim_count": 0,
+            "detached": True, "jobs": [{"scope_id": f"{tmp_path / 't.feature'}:2", "status": "pending", "session_id": None}]}
         fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)  # 建 run 的进程已退出、被回收：它持有的锁随之释放
         try:
             assert run_dir.try_lock(fd).state is run_dir.LockState.ACQUIRED

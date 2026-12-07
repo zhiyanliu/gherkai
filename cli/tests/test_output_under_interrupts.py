@@ -13,18 +13,28 @@ import os
 import signal
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from gherkai_core.model import Status
-from test_settle_runs import _child_env, _cli, _create, _kill_and_reap, _state, _wait_until, holders  # noqa: F401 —— holders 是夹具
+from _exits import json_doc, parse_output, Table
+from test_settle_runs import EXITED, _between, _child_env, _cli, _create, _kill_and_reap, _record, _settled_record, _state, _wait_until
+from test_settle_runs import holders  # noqa: F401 —— holders 是夹具
 
 # 子进程里的 sitecustomize：GHERKAI_TEST_MARK_AT 列出的各个函数（`模块:属性`，逗号分隔）被调用时先在 GHERKAI_TEST_MARK_DIR 里放一个
 # output 文件，再照常执行，测试据此知道命令已开始输出；GHERKAI_TEST_PASSING_SCHEDULE 为 1 时把执行换成判全部 job 通过的替身（每个 job
-# 照常经 on_job_complete 写下结果）。只用 ASCII
+# 照常经 on_job_complete 写下结果）；GHERKAI_TEST_NOW 给出时墙钟（`compose.now`）固定在那个 ISO 时刻。只用 ASCII
 _MARK_OUTPUT = r"""
 import importlib, os
+
+if os.environ.get("GHERKAI_TEST_NOW"):
+    from datetime import datetime as _datetime
+    from gherkai_runtime import compose as _compose
+
+    _fixed_now = _datetime.fromisoformat(os.environ["GHERKAI_TEST_NOW"])
+    _compose.now = lambda: _fixed_now
 
 _dir = os.environ.get("GHERKAI_TEST_MARK_DIR")
 
@@ -132,17 +142,22 @@ def test_settle_runs_writes_its_whole_output_while_the_handler_is_installed(mach
     first, second = "20300102T000000Z-aaaaaa", "20300101T000000Z-aaaaaa"
     _create(root, first, holders).release()
     _create(root, second, holders).release()
+    before = datetime.now(timezone.utc)
     rc, out, err = _signal_while_writing_the_output(
         tmp_path, ["settle-runs", "--report-dir", str(root), *(["--json"] if machine else [])],
         mark_at="gherkai_cli.render:settle_runs_to_dict,gherkai_cli.render:render_settle_runs")
-    assert (rc, err) == (0, ""), err
+    after = datetime.now(timezone.utc)
     if machine:
-        doc = json.loads(out)
-        assert [(r["run_id"], r["outcome"]) for r in doc["runs"]] == [(first, "settled"), (second, "settled")]
+        settled = {"outcome": "settled", "reason": "advancer_exited", "report_written": True}
+        assert (rc, json_doc(out), err) == (0, {"backend": "local", "report_dir": str(root.resolve()), "dry_run": False,
+                                                 "runs": [{"run_id": first, **settled}, {"run_id": second, **settled}],
+                                                 "staging_dirs": []}, "")
     else:
-        rows = [ln for ln in out.splitlines() if first in ln or second in ln]
-        assert len(rows) == 2 and all("已记为已结束" in ln for ln in rows), out
-    assert _state(root, first).status is Status.ABORTED and _state(root, second).status is Status.ABORTED
+        settled = ["已记为已结束", "执行它的 gherkai 进程已退出"]
+        assert (rc, parse_output(out), err) == (0, [Table(["run_id", "处置", "原因"], [[first, *settled], [second, *settled]])], "")
+    # 处置在真实子进程里取墙钟，记下的结束时刻固定不了，按要素比：落在命令执行的那一段之内
+    assert (_record(root, first), _record(root, second)) == (_settled_record(first, *EXITED, ended_at=_between(before, after)),
+                                                             _settled_record(second, *EXITED, ended_at=_between(before, after)))
 
 
 @pytest.mark.real_filesystem
@@ -153,17 +168,28 @@ def test_status_wait_writes_its_whole_display_while_the_handler_is_installed(mac
     root = tmp_path / "reports"
     run_id = "20300101T000000Z-aaaaaa"
     _create(root, run_id, holders).release()
+    # 子进程的墙钟固定在 2030-01-01T00:10:00Z：处置写下的结束时刻与显示里的 ended_at 都由它定，两处写的是同一个时刻
     rc, out, err = _signal_while_writing_the_output(
         tmp_path, ["status", run_id, "--report-dir", str(root), "--wait", *(["--json"] if machine else [])],
-        mark_at="gherkai_cli.render:status_to_dict,gherkai_cli.render:render_run_state")
-    assert rc == 1, err
-    assert "已停止" not in err
+        mark_at="gherkai_cli.render:status_to_dict,gherkai_cli.render:render_run_state",
+        env_extra={"GHERKAI_TEST_NOW": "2030-01-01T00:10:00+00:00"})
+    uri = (root.resolve() / run_id).as_uri()
     if machine:
-        assert err == ""
-        assert (json.loads(out)["run_id"], json.loads(out)["status"]) == (run_id, "aborted")
+        assert (rc, json_doc(out), err) == (1, {
+            **_settled_record(run_id, *EXITED, ended_at="2030-01-01T00:10:00+00:00"), "deadline_at": "2100-01-01T00:00:00+00:00",
+            "artifacts": {"run_meta": f"{uri}/run_meta.json", "run_state": f"{uri}/run_state.json", "jobs_dir": f"{uri}/jobs",
+                          "report_index": f"{uri}/index.html"}}, "")
     else:
-        assert err.splitlines()[0] == f"本命令已把 run {run_id} 记为已结束：执行它的 gherkai 进程已退出。"
-        assert out.splitlines()[0] == f"run {run_id}: aborted"
+        assert (rc, parse_output(out), err) == (1, [
+            f"run {run_id}: aborted", "message=执行这个 run 的 gherkai 进程已退出（已记为已结束）",
+            Table(["scope_id", "状态", "session"], [["f.feature:0", "aborted", "-"], ["f.feature:1", "skipped", "-"]]),
+            "ended_at=2030-01-01T00:10:00+00:00"], (
+            f"本命令已把 run {run_id} 记为已结束：执行它的 gherkai 进程已退出。\n"
+            "\n"
+            f"报告: {uri}/index.html\n"
+            f"运行元信息: {uri}/run_meta.json、{uri}/run_state.json\n"
+            f"判定明细: {uri}/jobs\n"))
+    assert _record(root, run_id) == _settled_record(run_id, *EXITED, ended_at="2030-01-01T00:10:00+00:00")
 
 
 @pytest.mark.real_filesystem

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from pathlib import Path
 
@@ -24,6 +25,7 @@ import pytest
 from _doc_rules import (ARROW, COLLOQUIAL, FORBIDDEN, NUMERIC_SHORTHAND, PRESENTATIONS, REPO, RETIRED_TERMS,
                         RETIRED_TERMS_WORDS, SYMBOL_PREDICATE, TRANSCRIPT_MANIFEST_KEYS, changelog_unreleased,
                         final_transcript, prose_lines, scan, skill_markdown_files, user_docs, wording_scope)
+from _exits import WorkerExit, matching_text, process_exit, typed
 
 USER_GUIDE = REPO / "docs" / "user-guide"
 DIAGRAMS = REPO / "docs" / "diagrams"
@@ -203,9 +205,11 @@ def test_diagram_sources_and_exports_come_in_pairs():
 def test_published_interactive_html_is_tracked_and_indexed():
     """交互 HTML 只对发布到 Pages 的图入库：git 跟踪的每个 <name>.html 必须有同名图源，且在 index.html 里有链接
     （发布由 .gitignore 白名单、index 链接与 HTML 入库三件事组成，三者同 commit）。"""
-    import subprocess
-    tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "docs/diagrams/*.html"], capture_output=True, text=True, check=True).stdout.split()
-    published = {Path(t).stem for t in tracked if Path(t).name != "index.html"}
+    # 环境照搬测试进程的：git 读到的仓库、索引与配置与开发者在同一个环境里执行 git 时相同（GIT_DIR、GIT_INDEX_FILE 一类变量照样生效）
+    listed = process_exit(["git", "-C", str(REPO), "ls-files", "docs/diagrams/*.html"], env=os.environ)
+    # 列出的是随提交而变的仓库内容，标准输出按要素比：各个路径每个一行
+    assert typed(listed) == WorkerExit(0, matching_text(r"(?:[^\n]+\n)*"), "")
+    published = {Path(t).stem for t in listed.out.split("\n") if t and Path(t).name != "index.html"}
     index = (DIAGRAMS / "index.html").read_text(encoding="utf-8")
     linked = set(re.findall(r'href="\./([a-z0-9-]+)\.html"', index))
     jsons = {p.stem for p in DIAGRAMS.glob("*.json")}

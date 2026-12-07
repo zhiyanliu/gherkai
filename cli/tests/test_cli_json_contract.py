@@ -351,7 +351,7 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch):
     from gherkai_core.serialize import RUN_RECORD_FORMAT_VERSION
     from test_main import _cloud_list_runs_env, _listing, _rewrite_record_format, _seed_raw_run_state, _seed_run
 
-    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
+    installed_as(monkeypatch, "1.5.0")
     root = tmp_path / "reports"
     _seed_run(root, "20261110T080000Z-a00001", M.Status.FAILED, [M.Status.PASSED, M.Status.FAILED], cli_version="1.5.1",
               ended_at="2026-11-10T08:05:00+00:00", message="m")
@@ -368,8 +368,8 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch):
     got = cli_exit(["list-runs", "--report-dir", str(root), "--json"])
     started, deadline = "2026-11-10T08:00:00+00:00", "2026-01-01T01:00:00+00:00"
     # 条件出现的键都在其中：少一个 run，差集在缺键上直接变绿。记录格式 1 写出的 o00001 只带由运行态里各个记录格式共有的部分推出的
-    # 键与两个版本键（各种头的整份项见 test_list_runs_record_formats）
-    assert (got.code, json_doc(got.out), got.err) == (0, {
+    # 键与两个版本键（各种头的整份项见 test_list_runs_record_formats）。出口与它整份相等之后，两道契约页的对照取这份期望
+    local_listed = {
         "backend": "local", "report_dir": str(root.resolve()), "cli_version": "1.5.0", "run_record_format_version": 2, "runs": [
             {"run_id": "20261110T100000Z-c00001", "unreadable": True, "cli_version": None, "run_record_format_version": None},
             {"run_id": "20261110T093000Z-u00001", "status": "running", "started_at": "2026-11-10T09:30:00+00:00",
@@ -383,22 +383,22 @@ def test_list_runs_json_keys_are_documented(tmp_path, monkeypatch):
              "deadline_at": deadline, "detached": False, "cli_version": "1.5.0", "run_record_format_version": 2},
             {"run_id": "20261110T080000Z-a00001", "status": "failed", "started_at": started,
              "ended_at": "2026-11-10T08:05:00+00:00", "message": "m", "job_counts": {"passed": 1, "failed": 1},
-             "deadline_at": deadline, "detached": False, "cli_version": "1.5.1", "run_record_format_version": 2}]}, "")
-    doc = json_doc(got.out).value
-    _assert_documented(doc, section="list-runs")
-    _assert_list_runs_layers_documented(doc)
+             "deadline_at": deadline, "detached": False, "cli_version": "1.5.1", "run_record_format_version": 2}]}
+    assert (got.code, json_doc(got.out), got.err) == (0, local_listed, "")
+    _assert_documented(local_listed, section="list-runs")
+    _assert_list_runs_layers_documented(local_listed)
 
     _cloud_list_runs_env(monkeypatch, tmp_path, parts={("pending", "running"): [
         _listing("20261110T090000Z-b00001", M.Status.RUNNING, jobs=[M.Status.RUNNING])]})
     got = cli_exit(["list-runs", "--backend", "cloud", "--prefix", "vfy-", "--region", "us-east-1", "--json"])
-    assert (got.code, json_doc(got.out), got.err) == (0, {
+    cloud_listed = {
         "backend": "cloud", "prefix": "vfy-", "region": "us-east-1", "ddb_table": "vfy-runs", "cli_version": "1.5.0",
         "run_record_format_version": 2, "runs": [
             {"run_id": "20261110T090000Z-b00001", "status": "running", "started_at": started, "job_counts": {"running": 1},
-             "detached": True, "cli_version": "1.5.0", "run_record_format_version": 2}]}, "")
-    doc = json_doc(got.out).value
-    _assert_documented(doc, section="list-runs")
-    _assert_list_runs_layers_documented(doc)
+             "detached": True, "cli_version": "1.5.0", "run_record_format_version": 2}]}
+    assert (got.code, json_doc(got.out), got.err) == (0, cloud_listed, "")
+    _assert_documented(cloud_listed, section="list-runs")
+    _assert_list_runs_layers_documented(cloud_listed)
 
 
 def test_list_engines_and_deterministic_json_keys_are_documented(monkeypatch):

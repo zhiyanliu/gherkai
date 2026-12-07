@@ -23,7 +23,7 @@ from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, WorkerExit, json_doc, outcome, process_exit, spawns, tree, typed  # noqa: E402
+from _exits import Dir, Raised, WorkerExit, json_doc, outcome, process_exit, spawns, tree, typed  # noqa: E402
 
 
 # 命令行工具的发行版本：由调用点传给定位链与能力自述查询（ADR 0037 决策 7 开头一段），用例里取一个纯发行版本
@@ -44,7 +44,6 @@ def _host_without_owned_worker_env(monkeypatch):
 @pytest.fixture
 def midscene_env_cmd(monkeypatch):
     monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "node /fake/midscene-worker.mjs")
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CWD", raising=False)
     return "node /fake/midscene-worker.mjs"
 
 
@@ -91,7 +90,6 @@ def test_chain_level1_unparsable_env_fails_loud(monkeypatch):
 
     悄悄换用别的 worker（或报「没装」）是最难查的错：使用方明确指了一个，就该指明这一个哪儿不对。
     """
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == compose.WorkerCmd(
         cmd=[sys.executable, "-m", "gherkai_worker_novaact"], cwd=None, source="同 venv 模块 gherkai_worker_novaact")
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "'unterminated")
@@ -106,7 +104,6 @@ def test_chain_miss_kind_is_structured_not_in_the_hint_wording(monkeypatch):
     子进程也不起（没有定位到即不问能力自述）。定位链第 2 至 4 级摆成没有命中，不靠执行环境里恰好没有装 worker。"""
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CMD", raising=False)
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "'unterminated")
     assert issubclass(compose.WorkerOverrideUnparsableError, compose.WorkerNotFoundError)
     assert (outcome(compose.resolve_worker_cmd, "novaact", version=None), outcome(compose.resolve_worker_cmd, "midscene", version=None)) == (
@@ -282,7 +279,6 @@ def test_chain_all_miss_raises_with_install_hint(monkeypatch):
 
 def test_chain_novaact_miss_hint_is_python_side(monkeypatch):
     # 安装指引按引擎分（两种语言两个地盘）：novaact 指 uv tool install 'gherkai[local]'，整句比对
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CMD", raising=False)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda mod: False)
     monkeypatch.setattr(compose.shutil, "which", lambda n: None)
     assert outcome(compose.resolve_worker_cmd, "novaact", version=None) == Raised(compose.WorkerNotFoundError, _NOVAACT_NOT_FOUND)
@@ -306,10 +302,12 @@ _RUN_ID = "20261030T000000Z-abc123"
 
 def _env_change(env: dict[str, str] | None) -> tuple[dict[str, str], list[str]] | None:
     """交给 worker 的一份环境相对本进程环境的整份差量：(新加或值不同的键与它的值, 去掉的键按名排序)；env 为 None（继承本进程环境）
-    时给 None。其余的键原样继承，所以期望只写这份差量：它不随宿主环境变，比对失败时也只显示差量，不把宿主的整份环境打进日志。"""
+    时给 None。其余的键原样继承，所以期望只写这份差量：它不随宿主环境变，比对失败时也只显示差量，不把宿主的整份环境打进日志。
+    宿主没有的键一律算新加，值不是字符串（例如 None）的也照样列出。"""
     if env is None:
         return None
-    return {k: v for k, v in env.items() if os.environ.get(k) != v}, sorted(set(os.environ) - set(env))
+    return ({k: v for k, v in env.items() if k not in os.environ or os.environ[k] != v},
+            sorted(set(os.environ) - set(env)))
 
 
 def _assembled(engines: dict) -> dict:
@@ -372,8 +370,7 @@ def test_events_db_path_and_local_event_log(tmp_path: Path):
     （`SqliteEventReader`，explain 补取用），不是建表的写方。"""
     from gherkai_core.adapters.event_log import SqliteEventLog, SqliteEventReader
     assert compose.events_db_path(tmp_path, "r1") == tmp_path / "r1" / "events.db"
-    assert compose.build_local_event_log(tmp_path, "r1") is None
-    assert not (tmp_path / "r1").exists()
+    assert (compose.build_local_event_log(tmp_path, "r1"), tree(tmp_path)) == (None, {".": Dir()})
     (tmp_path / "r1").mkdir()
     SqliteEventLog(tmp_path / "r1" / "events.db")
     assert type(compose.build_local_event_log(tmp_path, "r1")) is SqliteEventReader
@@ -428,7 +425,6 @@ def test_build_cloud_event_log_reads_back_an_event_through_the_default_client(mo
 
     for k, v in (("AWS_ACCESS_KEY_ID", "testing"), ("AWS_SECRET_ACCESS_KEY", "testing"), ("AWS_DEFAULT_REGION", "us-east-1")):
         monkeypatch.setenv(k, v)
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
     with mock_aws():
         writer = boto3.client("dynamodb", region_name="us-east-1")
         writer.create_table(
@@ -562,8 +558,9 @@ def test_build_engines_nova_always_has_act_timeout(midscene_env_cmd):
     # Nova env **恒非 None**：即便无产物落点，组合根也要注入 NOVA_ACT_TIMEOUT_S（双端同源，ADR 0024 grace 硬约束）——
     # worker 读它作 act timeout、自报的 grace 下限也按同一个注入值算，消除两处独立 120 的漂移。
     # 没有设环境变量时取缺省值 120
-    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID))["novaact"] == (
-        "SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None)
+    assert _assembled(compose.build_engines(cli_version=None, run_id=_RUN_ID)) == {
+        "novaact": ("SubprocessEngine", _NOVA_DEV_CMD, None, ({"RUN_ID": _RUN_ID, "NOVA_ACT_TIMEOUT_S": "120"}, []), None),
+        "midscene": ("SubprocessEngine", _MIDSCENE_FAKE_CMD, None, ({"RUN_ID": _RUN_ID}, []), None)}
 
 
 def test_build_engines_never_injects_artifact_s3_env(tmp_path: Path, midscene_env_cmd):
@@ -620,7 +617,6 @@ def test_build_engines_region_profile_injected_without_artifact_dirs_both_legs(m
     # Midscene worker 经 fromNodeProviderChain 消费 profile 做 AgentCore/Bedrock 鉴权（真消费、非无害，ADR 0016 决策 C），
     # 少注一边，该引擎就拿不到 --profile 覆盖。
     monkeypatch.setenv("AWS_REGION", "us-east-1")
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, region="ap-southeast-1", profile="cli-prof")  # 无 dirs
     # 参数覆盖继承的 east
     assert _assembled(engines) == {
@@ -633,8 +629,7 @@ def test_build_engines_region_profile_injected_without_artifact_dirs_both_legs(m
 def test_build_engines_region_profile_none_writes_no_aws_keys_both_legs(monkeypatch, midscene_env_cmd):
     # 对称边界：region/profile 均 None 时两个引擎都不写 AWS_REGION/AWS_PROFILE（宿主也没有时 env 里就没有，
     # 留 boto 默认链与 profile config 兜底）；env 本身照常新建，带必给的 RUN_ID，Nova 另带 NOVA_ACT_TIMEOUT_S。
-    for key in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
     engines = compose.build_engines(cli_version=None, run_id=_RUN_ID, region=None, profile=None)
     # 宿主没有这几个键：差量里也没有，env 里就没有
     assert _assembled(engines) == {
@@ -663,7 +658,6 @@ def test_resolve_region_falls_back_to_profile_config(monkeypatch):
     # 关键（profile-only region 落实）：--region/env 全 miss → 回落 boto3.Session(profile).region_name 读 profile config 的 region。
     # 不落实则只配了 profile 的使用方下 worker AgentCore validate_region(None) → InvalidRegionError 崩。
     monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     captured = {}
 
     class _FakeSession:
@@ -680,7 +674,6 @@ def test_resolve_region_falls_back_to_profile_config(monkeypatch):
 def test_resolve_region_none_when_all_miss(monkeypatch):
     # 全 miss（无 --region/env、profile config 也无 region）→ 返回 None，即 fail-loud（worker 报错、不硬编码 east）。
     monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
     class _NoRegionSession:
         def __init__(self, profile_name=None):
@@ -698,7 +691,6 @@ def test_resolve_region_no_boto3_returns_none_not_crash(monkeypatch):
     # boto3 走库层 `gherkai-core[aws]` extra——CLI 发行包 gherkai 已硬依赖它（ADR 0037 决策 2c），但本不变量
     # 与安装期装没装 boto3 无关）。
     monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     import builtins
     _orig_import = builtins.__import__
 
@@ -736,7 +728,6 @@ def test_resolve_aws_identity_flag_wins_over_env(monkeypatch):
 
 def test_resolve_cloud_target_goes_through_resolve_aws_identity(monkeypatch):
     """cloud 目标解析不自写一份身份解析链——换掉唯一实现即整条链改变（单一事实源锁定）。"""
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
     monkeypatch.setattr(compose, "resolve_aws_identity", lambda r, p, **kw: ("region-x", "profile-x"))
     assert compose.resolve_cloud_target(prefix="p-") == _cloud_target("p-", "region-x", "profile-x")
 
@@ -753,9 +744,7 @@ def test_resolve_aws_identity_takes_the_profile_layers_in_order(monkeypatch, fla
     """profile 按选项、环境变量 AWS_PROFILE、项目配置文件的顺序取（ADR 0053 决策 2），三层都没有给时为 None（交给 SDK 的缺省）；
     取到的 profile 交给 region 解析。cloud 目标拿到的是同一个值，照抄的命令据它带不带 `--profile`（ADR 0041 决策六「照抄的云端命令」
     一条：解析出了就带）。"""
-    if env is None:
-        monkeypatch.delenv("AWS_PROFILE", raising=False)
-    else:
+    if env is not None:
         monkeypatch.setenv("AWS_PROFILE", env)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: f"region-of-{p}")
     assert (compose.resolve_aws_identity(None, flag, config_profile=config),
@@ -1818,13 +1807,8 @@ def test_ssm_path_contains_prefix():
 
 
 # ---- resolve_cloud_target：入口前端的 flag/env → 由前缀推出的各资源名 + region/profile（ADR 0033「命名」一节 / 0016 决策 C）----
-def _clear_aws_env(monkeypatch):
-    for k in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_RESOURCE_PREFIX"):
-        monkeypatch.delenv(k, raising=False)
-
-
 def test_resolve_cloud_target_derives_all_names_from_prefix(monkeypatch):
-    _clear_aws_env(monkeypatch)
+    monkeypatch.delenv("AWS_REGION", raising=False)
     t = compose.resolve_cloud_target(prefix="prod-", region="us-west-2")
     # 三 Lambda 名同源推导；detached_chain_lambdas 顺序即链上顺序（kicker→reconciler→exit-observer）
     assert (t, t.detached_chain_lambdas) == (compose.CloudTarget(
@@ -1836,7 +1820,6 @@ def test_resolve_cloud_target_derives_all_names_from_prefix(monkeypatch):
 def test_resolve_cloud_target_ignores_the_retired_per_resource_env_vars(monkeypatch):
     """各资源名只由 prefix 推出（ADR 0033「命名：资源名由一个前缀推出」一节）：AWS_DDB_TABLE / AWS_S3_BUCKET 设了也不起作用，
     prefix 与身份照常取自环境变量。"""
-    _clear_aws_env(monkeypatch)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "stage-")
     monkeypatch.setenv("AWS_DDB_TABLE", "env-runs")
     monkeypatch.setenv("AWS_S3_BUCKET", "env-bucket")
@@ -1846,7 +1829,6 @@ def test_resolve_cloud_target_ignores_the_retired_per_resource_env_vars(monkeypa
 
 
 def test_resolve_cloud_target_flags_win_over_env(monkeypatch):
-    _clear_aws_env(monkeypatch)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "stage-")
     monkeypatch.setenv("AWS_PROFILE", "env-prof")
     monkeypatch.setenv("AWS_REGION", "eu-west-1")
@@ -1864,7 +1846,7 @@ def test_resolve_cloud_target_takes_no_per_resource_override(override):
 
 
 def test_resolve_cloud_target_default_prefix_when_nothing_given(monkeypatch):
-    _clear_aws_env(monkeypatch)
+    monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: None)  # 不摸真 ~/.aws
     # region 与 profile 真无 → None（fail-loud，不硬编码 east）
     assert compose.resolve_cloud_target() == compose.CloudTarget(
@@ -2051,10 +2033,19 @@ def test_local_result_store_is_the_file_store_wrapped_with_save_retries(tmp_path
     store = compose.local_result_store(tmp_path)
     jr = _job_result("features/a.feature:3")
     store.save_job_result("run-1", "0123456789abcdef", jr)
-    # 报告目录下只多出这一份、文件名只由标识构成；另起的本机文件存储读得回，经它读也原样转交
-    assert (type(store), list(tree(tmp_path)), LocalResultStore(tmp_path).load_job_result("run-1", "0123456789abcdef"),
+    # 报告目录下只多出这一份、文件名只由标识构成（整份快照，明细按记录读成值）；另起的本机文件存储读得回，经它读也原样转交
+    snapshot = {name: json_doc(entry.data.decode("utf-8"), end="") if name.endswith(".json") else entry
+                for name, entry in tree(tmp_path).items()}
+    assert (type(store), snapshot, LocalResultStore(tmp_path).load_job_result("run-1", "0123456789abcdef"),
             store.load_job_result("run-1", "0123456789abcdef")) == (
-        RetryingResultStore, [".", "run-1", "run-1/jobs", "run-1/jobs/0123456789abcdef.json"], jr, jr)
+        RetryingResultStore,
+        {".": Dir(), "run-1": Dir(), "run-1/jobs": Dir(), "run-1/jobs/0123456789abcdef.json": {
+            "job": {"scope_id": "features/a.feature:3", "scope_name": "features/a.feature:3", "engine": "novaact", "scenarios": [],
+                    "assertion_votes": 1, "timeout_s": 60.0, "target": {"device": "desktop", "ui_kind": "web"},
+                    "device_request": None},
+            "status": "passed", "duration_ms": None, "total_tokens": None, "total_time_worked_s": None, "session_id": None,
+            "error_type": None, "message": None, "report_refs": [], "scenarios": []}},
+        jr, jr)
 
 
 def test_build_local_stores_takes_the_result_store_from_the_single_local_entry(tmp_path: Path, monkeypatch):
@@ -2101,15 +2092,26 @@ def test_build_local_stores_hands_the_lock_holder_to_the_run_store(tmp_path: Pat
     run_store = compose.build_local_stores(report_dir=root, detached=detached, lock_holder=lock_holder)[0]
     run_store.create_run(*_local_run("r1"))
 
-    assert os.listdir(root) == ["r1"]
+    # 报告目录的整份快照，两份记录按记录读成值：后台执行时运行态另带 detached 标记
+    assert {name: json_doc(entry.data.decode("utf-8"), end="") if name.endswith(".json") else entry
+            for name, entry in tree(root).items()} == {
+        ".": Dir(), "r1": Dir(),
+        "r1/run_meta.json": {
+            "schema_version": 2, "cli_version": None, "worker_protocol_version": WORKER_PROTOCOL_VERSION, "run_id": "r1",
+            "created_at": "t0", "deadline_at": "2999-01-01T00:00:00+00:00",
+            "jobs": [{"scope_id": "a", "scope_name": "a", "engine": "midscene",
+                      "scenarios": [{"id": "a:1", "name": "sc", "steps": [{"index": 0, "keyword": "Given", "text": "x"}]}],
+                      "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"},
+                      "device_request": None}],
+            "extra_http_headers": None, "max_concurrency": None, "steps_dir": None, "worker_variant": None,
+            "worker_task_defs": None, "session_warmup_url": None},
+        "r1/run_state.json": {
+            **({"detached": True} if detached else {}), "run_id": "r1", "status": "pending", "started_at": "t0", "claim_count": 0,
+            "jobs": [{"scope_id": "a", "status": "pending", "session_id": None}]}}
     [fd] = lock_holder.fds
     held, named = os.fstat(fd), os.stat(root / "r1")
     assert (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
     assert _try_lock_by_name(root / "r1") is run_dir.LockState.HELD
-    # 被测代码写下的运行态整份读回：后台执行时另带 detached 标记
-    assert json_doc((root / "r1" / "run_state.json").read_bytes().decode("utf-8"), end="") == {
-        **({"detached": True} if detached else {}), "run_id": "r1", "status": "pending", "started_at": "t0", "claim_count": 0,
-        "jobs": [{"scope_id": "a", "status": "pending", "session_id": None}]}
     lock_holder.close_all()
     assert _try_lock_by_name(root / "r1") is run_dir.LockState.ACQUIRED
 
@@ -2118,8 +2120,8 @@ def test_build_local_stores_without_a_lock_holder_gives_a_run_store_that_cannot_
     """查询命令的装配不传持有者：拿到的 RunStore 调 create_run 即 RuntimeError，什么都不建（报告目录也不建）；读面照常。"""
     root = tmp_path / "reports"
     run_store = compose.build_local_stores(report_dir=root)[0]
-    assert (outcome(run_store.create_run, *_local_run("r1")), os.listdir(tmp_path)) == (
-        Raised(RuntimeError, "这个 LocalRunStore 没有注入锁的持有者，不能建 run：只有推进 run 的进程构造带持有者的 store"), [])
+    assert (outcome(run_store.create_run, *_local_run("r1")), tree(tmp_path)) == (
+        Raised(RuntimeError, "这个 LocalRunStore 没有注入锁的持有者，不能建 run：只有推进 run 的进程构造带持有者的 store"), {".": Dir()})
     assert run_store.load_run_state("r1") is None
 
 
@@ -2800,8 +2802,6 @@ def novaact_env_cmd(monkeypatch):
     """定位链第一级固定一个假 novaact cmd：自述用例只验「组合根怎么拼命令/收结果」，不依赖本机装了什么。"""
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", "/fake/novaact-worker")
     monkeypatch.setenv("GHERKAI_WORKER_MIDSCENE_CMD", "/fake/midscene-worker")
-    monkeypatch.delenv("GHERKAI_WORKER_NOVAACT_CWD", raising=False)
-    monkeypatch.delenv("GHERKAI_WORKER_MIDSCENE_CWD", raising=False)
 
 
 def test_self_describe_miss_raises_worker_not_found(monkeypatch):
@@ -2921,7 +2921,6 @@ def test_fargate_stop_timeout_max_is_the_platform_cap():
 
 def test_resolve_region_config_layer_after_env_before_profile_config(monkeypatch):
     monkeypatch.delenv("AWS_REGION", raising=False)
-    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
     import boto3
 
     def _never(*a, **k):
@@ -2935,7 +2934,6 @@ def test_resolve_region_config_layer_after_env_before_profile_config(monkeypatch
 
 
 def test_resolve_aws_identity_config_profile_after_env(monkeypatch):
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: (r, p, kw.get("config_region")))
     assert compose.resolve_aws_identity(None, None, config_region="cfg-r", config_profile="cfg-p") == ((None, "cfg-p", "cfg-r"), "cfg-p")
     monkeypatch.setenv("AWS_PROFILE", "env-p")
@@ -2945,7 +2943,7 @@ def test_resolve_aws_identity_config_profile_after_env(monkeypatch):
 
 
 def test_resolve_cloud_target_config_layer_after_env_before_default(monkeypatch):
-    _clear_aws_env(monkeypatch)
+    monkeypatch.delenv("AWS_REGION", raising=False)
     monkeypatch.setattr(compose, "resolve_region", lambda r, p, **kw: None)
     assert compose.resolve_cloud_target(config_prefix="cfg-") == _cloud_target("cfg-", None, None)
     monkeypatch.setenv("AWS_RESOURCE_PREFIX", "env-")

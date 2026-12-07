@@ -66,6 +66,12 @@ def _stored(status: Status, *jobs: JobState, hwm: int | None = None, ended_at: s
                     ended_at=ended_at, high_water_mark=hwm, message=message, claim_count=claim_count)
 
 
+def _projected(status: Status, *jobs: JobState, hwm: int | None) -> RunState:
+    """期望：`project()` 交给投影写的运行态，jobs 是给出的各个条目；它不带开始与结束时刻、run 级说明与认领计数。"""
+    return RunState(run_id="run-1", status=status, jobs={j.scope_id: j for j in jobs}, started_at=None, ended_at=None,
+                    high_water_mark=hwm, message=None, claim_count=0)
+
+
 def _created(*, hwm: int | None = None) -> RunState:
     """期望：`create_run(meta, _initial(meta, hwm))` 刚写下、还没有别的写时读回的运行态（a、b 两个 job）。"""
     return _stored(Status.PENDING, _job("a", Status.PENDING), _job("b", Status.PENDING), hwm=hwm)
@@ -364,7 +370,9 @@ def test_projection_preserves_claimed_at(run_store):
     recs = [EventRecord(scope_id="a", kind="event", seq=1,
                         event=ScopeStarted(scope_id="a", session_id="sess-1"), emit_ts=0.0)]
     projected = project(meta, recs, baseline)
-    assert projected.jobs["a"].claimed_at == "2026-08-13T01:02:03Z"  # 投影经 baseline 带回
+    assert typed(projected) == typed(_projected(  # 认领时刻由投影经 baseline 带回
+        Status.RUNNING, _job("a", Status.RUNNING, session_id="sess-1", claimed_at="2026-08-13T01:02:03Z"), _job("b", Status.PENDING),
+        hwm=1))
     assert run_store.project_state("run-1", projected) is True
     # 落库后 claimed_at 仍在（整 job 覆盖没抹），血缘同机制带回
     assert typed(run_store.load_run_state("run-1")) == typed(_stored(
@@ -525,7 +533,7 @@ def test_projection_keeps_pending_while_no_job_started(run_store):
     meta = _meta()
     run_store.create_run(meta, _initial(meta, hwm=0))
     projected = project(meta, [])  # 零事件、全 job pending
-    assert projected.status == Status.PENDING
+    assert typed(projected) == typed(_projected(Status.PENDING, _job("a", Status.PENDING), _job("b", Status.PENDING), hwm=0))
     assert run_store.project_state("run-1", projected) is True
     assert typed(run_store.load_run_state("run-1")) == typed(_created(hwm=0))  # 不虚报 running
     assert run_store.commit_job_states("run-1", [JobState("a", Status.PASSED), JobState("b", Status.PASSED)],
@@ -552,8 +560,9 @@ def test_projection_clamps_the_terminal_run_status_from_project(run_store):
         recs += [EventRecord(scope_id=sid, kind="event", seq=i + 1, event=ev, emit_ts=0.0) for i, ev in enumerate(evs)]
         recs.append(EventRecord(scope_id=sid, kind="exit", exited=TaskExited(scope_id=sid, exit_code=0)))
     projected = project(meta, recs)
-    assert (projected.jobs["a"].status, projected.jobs["b"].status) == (Status.PASSED, Status.PASSED)
-    assert projected.status == Status.PASSED, "前提：全部 job 都结束，取法给出终态"
+    # 前提：全部 job 都结束，取法给出终态
+    assert typed(projected) == typed(_projected(Status.PASSED, _job("a", Status.PASSED, session_id="sess-a"),
+                                                _job("b", Status.PASSED, session_id="sess-b"), hwm=3))
     assert run_store.project_state("run-1", projected) is True
     assert typed(run_store.load_run_state("run-1")) == typed(RunState(
         run_id="run-1", status=Status.RUNNING,
@@ -580,7 +589,8 @@ def test_projection_lands_running_once_any_job_advanced(run_store):
     recs = [EventRecord(scope_id="a", kind="event", seq=1,
                         event=ScopeStarted(scope_id="a", session_id="sess-1"), emit_ts=0.0)]
     projected = project(meta, recs)  # a=RUNNING、b=PENDING
-    assert projected.jobs["a"].status == Status.RUNNING
+    assert typed(projected) == typed(_projected(Status.RUNNING, _job("a", Status.RUNNING, session_id="sess-1"), _job("b", Status.PENDING),
+                                                hwm=1))
     assert run_store.project_state("run-1", projected) is True
     assert typed(run_store.load_run_state("run-1")) == typed(
         _stored(Status.RUNNING, _job("a", Status.RUNNING, session_id="sess-1"), _job("b", Status.PENDING), hwm=1))
@@ -746,7 +756,9 @@ def test_projection_without_baseline_keeps_stored_lineage(run_store):
     recs = [EventRecord(scope_id="a", kind="event", seq=1,
                         event=ScopeStarted(scope_id="a", session_id="sess-1"), emit_ts=0.0)]
     projected = project(meta, recs)  # 无 baseline
-    assert projected.jobs["a"].claimed_at is None  # 投影自己不知道 claimed_at
+    # 投影自己不知道 claimed_at
+    assert typed(projected) == typed(_projected(Status.RUNNING, _job("a", Status.RUNNING, session_id="sess-1"), _job("b", Status.PENDING),
+                                                hwm=1))
     assert run_store.project_state("run-1", projected) is True
     assert typed(run_store.load_run_state("run-1")) == typed(_stored(
         Status.RUNNING, _job("a", Status.RUNNING, session_id="sess-1", claimed_at="2026-08-13T01:02:03Z"), _job("b", Status.PENDING),

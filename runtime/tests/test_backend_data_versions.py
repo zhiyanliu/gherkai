@@ -52,7 +52,7 @@ def _read(raw=None, *, error=None, prefix="gherkai-"):
 
 
 def _recorded(values=None) -> dv.BackendDataVersions:
-    return dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True, values=dict(values or LOCAL))
+    return dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=True, values=dict(values or LOCAL), excerpt=None)
 
 
 # ---- 判读 ----
@@ -60,8 +60,8 @@ def _recorded(values=None) -> dv.BackendDataVersions:
 def test_a_valid_value_gives_the_three_values_in_the_parameter_key_order():
     raw = json.dumps({"backend_interface": 1, "worker_protocol": 2, "run_record_format": 2})
     got = dv.parse_data_versions(raw)
-    assert got == {"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1}
-    assert tuple(got) == names.DATA_VERSIONS_FIELDS
+    assert (got, tuple(got)) == ({"run_record_format": 2, "worker_protocol": 2, "backend_interface": 1},
+                                 ("run_record_format", "worker_protocol", "backend_interface"))
 
 
 @pytest.mark.parametrize("raw", [
@@ -317,9 +317,8 @@ def _interface_differs():
     (RELEASE_FAILED, "未能读取后端记下的发行版本：AccessDenied: no"),
 ], ids=["recorded", "unknown", "not-recorded", "read-failed"])
 def test_interface_differs(release, clause):
-    i = LOCAL[names.BACKEND_INTERFACE_FIELD]
     assert dv.interface_problem_message(_interface_differs(), cli_version="1.6.0", release=release) == (
-        f"本机 gherkai 1.6.0 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：本机 {i}，后端记下的是 5"
+        "本机 gherkai 1.6.0 与这个云端后端（前缀 gherkai-，区域 us-east-1）的云端后端接口版本不同：本机 1，后端记下的是 5"
         f"（{clause}）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}")
 
 
@@ -347,7 +346,7 @@ def test_nothing_recorded_names_the_full_parameter_path_and_the_region(release, 
     compared = dv.compare_data_versions(dv.BackendDataVersions(prefix="gherkai-", region="us-east-1", found=False))
     assert dv.interface_problem_message(compared, cli_version="1.5.0", release=release) == (
         f"在区域 us-east-1 的 {DV_PATH} 读不到这个后端记下的数据版本（{clause}）。"
-        f"本机 gherkai 1.5.0 的云端后端接口版本是 {LOCAL[names.BACKEND_INTERFACE_FIELD]}。{DATA_VERSIONS_MUST_MATCH}")
+        f"本机 gherkai 1.5.0 的云端后端接口版本是 1。{DATA_VERSIONS_MUST_MATCH}")
 
 
 @pytest.mark.parametrize(("release", "clause"), [
@@ -534,8 +533,8 @@ def test_the_after_cdk_sentence_follows_the_sample_and_gives_no_rerun_hint():
     one = dv.compare_data_versions(_recorded({**LOCAL, rf: LOCAL[rf] + 1}))
     said = dv.deploy_after_cdk_message(one, cli_version="1.6.0", release=dv.BackendRelease(dv.ReleaseRecord.RECORDED,
                                                                                             value="1.7.0"))
-    assert said == (f"本次部署的 stack 已生效，后端现在记下的数据版本与本次部署的不同：run 记录格式版本 后端 {LOCAL[rf] + 1} · "
-                    f"本次 {LOCAL[rf]}（后端记下的发行版本：1.7.0，本次是 gherkai 1.6.0）。"
+    assert said == ("本次部署的 stack 已生效，后端现在记下的数据版本与本次部署的不同：run 记录格式版本 后端 3 · "
+                    "本次 2（后端记下的发行版本：1.7.0，本次是 gherkai 1.6.0）。"
                     f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}")
     wp = names.WORKER_PROTOCOL_FIELD
     two = dv.compare_data_versions(_recorded({**LOCAL, rf: LOCAL[rf] + 1, wp: LOCAL[wp] + 2}))

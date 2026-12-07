@@ -346,9 +346,19 @@ def test_config_numbers_keep_native_types_and_reasons_are_product_language():
         cfgmod.ConfigError, "配置文件 x.toml 的 [common] grace 取值 'x' 无效：应为数字（要求与命令行选项 --grace 相同）")
 
 
-def test_default_location_absent_is_not_an_error(tmp_path, monkeypatch, capsys):
+def test_default_location_absent_is_not_an_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    assert _plan_json([str(_feature(tmp_path))], capsys)["default_engine"] == "novaact"
+    feat = _feature(tmp_path)
+    got = cli_exit(["plan", str(feat), "--json"])
+    # 引擎答了确定性命中查询、没有命中，step 的派发标注是 null
+    scope = f"{feat}:2"
+    assert (got.code, json_doc(got.out), got.err) == (0, {
+        "default_engine": "novaact", "job_count": 1, "scenario_count": 1, "device_session_count": 0, "devices": {},
+        "jobs": [{"scope_id": scope, "scope_name": "a", "engine": "novaact",
+                  "scenarios": [{"id": scope, "name": "a",
+                                 "steps": [{"index": 0, "keyword": "When", "text": '"做事"', "deterministic": None}]}],
+                  "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"},
+                  "device_request": None}]}, "")
 
 
 # ---- 取值顺序（决策 2）----
@@ -1528,12 +1538,17 @@ def test_config_sourced_arn_errors_name_the_config_file(tmp_path, monkeypatch):
         "arn:aws:devicefarm:<区域>::device:<设备 id>，现在是 'arn:aws:devicefarm:us-west-2:111111111111:project:p-1'\n"))
 
 
-def test_arn_check_only_looks_at_service_and_resource_type_segments(tmp_path, monkeypatch, capsys):
+def test_arn_check_only_looks_at_service_and_resource_type_segments(tmp_path, monkeypatch):
     """只核服务与资源类型段：分区、区域、账号与资源 id 的形态不管（ADR 0053 决策 4）。"""
     monkeypatch.chdir(tmp_path)
     _android_env(monkeypatch)
     odd = "arn:aws-cn:devicefarm:cn-north-1:123:device:anything-goes"
-    assert _plan_json([str(_feature(tmp_path, DEVICE_FEATURE)), "--android-device-arn", odd], capsys)["devices"]["android"]["arn"] == odd
+    feat = _feature(tmp_path, DEVICE_FEATURE)
+    got = cli_exit(["plan", str(feat), "--android-device-arn", odd, "--json"])
+    assert (got.code, json_doc(got.out), got.err) == (
+        0, _single_device_scope_plan_doc(feat, devices={"android": {"arn": odd, "source": "--android-device-arn"}}, timeout_s=1500.0,
+                                         target={"device": "android", "ui_kind": "web"}),
+        _NOVAACT_ANNOTATION_DEGRADED)
 
 
 def test_invalid_grace_or_failed_engine_self_description_is_rejected_before_any_aws_call(tmp_path, monkeypatch):

@@ -19,6 +19,8 @@ from gherkai_core.adapters.result_store.local import LocalResultStore
 from gherkai_core.serialize import job_result_from_dict, job_result_to_dict, run_meta_from_dict, to_dict
 from gherkai_core.model import (
     STEP_ARGUMENT_KINDS,
+    AppRef,
+    DeviceFarmRequest,
     Job,
     JobResult,
     JobState,
@@ -33,6 +35,7 @@ from gherkai_core.model import (
     Status,
     Step,
     StepResult,
+    Target,
     Votes,
 )
 from gherkai_core.project import assemble_run_result
@@ -578,33 +581,34 @@ def test_validate_definition_rejects_device_request_variants(patch, message):
     assert outcome(validate_job_definition, bad) == Raised(DefinitionContractError, message)
 
 
-def test_validate_definition_rejects_desktop_with_device_request_or_app_and_web_with_app():
-    """「当且仅当」的反向分支：桌面 job 带设备请求、桌面带应用条目、网页界面带应用条目、应用界面无应用条目，都拒绝；错类型的 device 也拒绝。"""
-    import dataclasses
+_ABCDE_APP = AppRef(alias="a", app_id="b", bucket="c", key="d", sha256="e")
+_METERED_ON_15 = DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")
 
+
+@pytest.mark.parametrize("make, message", [
+    (lambda scenarios: Job(scope_id="d", scope_name="d", engine="midscene", scenarios=scenarios, device_request=_METERED_ON_15,
+                           timeout_s=300.0),
+     "job 'd'：非桌面目标当且仅当带设备请求（现为目标 desktop/web、设备请求有）"),
+    (lambda scenarios: Job(scope_id="d", scope_name="d", engine="midscene", scenarios=scenarios,
+                           target=Target(device="desktop", ui_kind="app", app=_ABCDE_APP), timeout_s=300.0),
+     "job 'd' 的测试目标 'desktop'/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
+    (lambda scenarios: Job(scope_id="d", scope_name="d", engine="midscene", scenarios=scenarios, timeout_s=900.0,
+                           target=Target(device="android", ui_kind="web", app=_ABCDE_APP), device_request=_METERED_ON_15),
+     "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 web、应用条目有）"),
+    (lambda scenarios: Job(scope_id="d", scope_name="d", engine="midscene", scenarios=scenarios, timeout_s=900.0,
+                           target=Target(device="android", ui_kind="app", app=None), device_request=_METERED_ON_15),
+     "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 app、应用条目无）"),
+    # 错类型不抛 TypeError
+    (lambda scenarios: _ios_app_job(scenarios, target=Target(device=[], ui_kind="web")),
+     "job 'ia' 的测试目标 []/'web' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
+], ids=["desktop-with-device-request", "desktop-app", "web-with-app", "app-without-app", "device-of-wrong-type"])
+def test_validate_definition_rejects_desktop_with_device_request_or_app_and_web_with_app(make, message):
+    """「当且仅当」的反向分支：桌面 job 带设备请求、桌面带应用条目、网页界面带应用条目、应用界面无应用条目，都拒绝；错类型的 device 也拒绝。"""
     from gherkai_core.errors import DefinitionContractError
-    from gherkai_core.model import AppRef, DeviceFarmRequest, Target
     from gherkai_core.target import validate_job_definition
 
     j = _job_def("s", "s", "midscene")
-    app = AppRef(alias="a", app_id="b", bucket="c", key="d", sha256="e")
-    cases = [
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED"), timeout_s=300.0),
-         "job 'd'：非桌面目标当且仅当带设备请求（现为目标 desktop/web、设备请求有）"),
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, target=Target(device="desktop", ui_kind="app", app=app), timeout_s=300.0),
-         "job 'd' 的测试目标 'desktop'/'app' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, timeout_s=900.0, target=Target(device="android", ui_kind="web", app=app),
-             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")),
-         "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 web、应用条目有）"),
-        (Job(scope_id="d", scope_name="d", engine="midscene", scenarios=j.scenarios, timeout_s=900.0, target=Target(device="android", ui_kind="app", app=None),
-             device_request=DeviceFarmRequest(project_arn="p", os_version="15", billing_method="METERED")),
-         "job 'd'：界面类型为应用时必须带应用条目，为网页时不得带（现为 app、应用条目无）"),
-        # 错类型不抛 TypeError
-        (dataclasses.replace(_ios_app_job(j.scenarios), target=Target(device=[], ui_kind="web")),
-         "job 'ia' 的测试目标 []/'web' 不是合法组合（桌面只有网页；设备可为网页或应用）"),
-    ]
-    assert [outcome(validate_job_definition, job) for job, _message in cases] == [
-        Raised(DefinitionContractError, message) for _job, message in cases]
+    assert outcome(validate_job_definition, make(j.scenarios)) == Raised(DefinitionContractError, message)
 
 
 @pytest.mark.parametrize("mutate, message", [
@@ -1679,10 +1683,15 @@ def test_run_state_keys_is_the_key_set_of_the_model_and_its_serialization():
                                                      "claim_count", "jobs"}))
     assert typed(JOB_STATE_KEYS) == typed(frozenset({"scope_id", "status", "session_id", "claimed_at", "result_id", "message"}))
     assert typed(_JOB_ITEM_KEYS) == typed(frozenset({"status", "session_id", "claimed_at", "result_id", "message"}))
-    assert set(run_state_to_dict(full)) == {f.name for f in dataclasses.fields(RunState)} == RUN_STATE_KEYS
-    assert [set(entry) for entry in run_state_to_dict(full)["jobs"]] == [JOB_STATE_KEYS]
+    written = {"run_id": "r", "status": "error", "started_at": "t0", "ended_at": "t1", "high_water_mark": 4, "message": "m",
+               "claim_count": 2, "jobs": [{"scope_id": "a", "status": "error", "session_id": "s", "claimed_at": "t",
+                                           "result_id": "0123456789abcdef", "message": "jm"}]}
+    item = {"status": "error", "session_id": "s", "claimed_at": "t", "result_id": "0123456789abcdef", "message": "jm"}
+    assert (typed(run_state_to_dict(full)), typed(_job_state_to_item(job))) == (written, item)
+    assert set(written) == {f.name for f in dataclasses.fields(RunState)} == RUN_STATE_KEYS
+    assert [set(entry) for entry in written["jobs"]] == [JOB_STATE_KEYS]
     assert {f.name for f in dataclasses.fields(JobState)} == JOB_STATE_KEYS
-    assert set(_job_state_to_item(job)) == _JOB_ITEM_KEYS == JOB_STATE_KEYS - {"scope_id"}
+    assert set(item) == _JOB_ITEM_KEYS == JOB_STATE_KEYS - {"scope_id"}
 
 
 # 运行态的键集按 run 记录格式版本列出（ADR 0037 决策 7「三个号各管什么」：它管这个 run 的整套记录）。键集变了：改这里的清单，按
@@ -1734,7 +1743,13 @@ def test_the_run_state_key_set_is_bound_to_the_schema_version(tmp_path: Path, lo
     assert {f.name for f in dataclasses.fields(JobState)} == expected["job"], changed
     job = _every_field_filled(JobState, scope_id="a", status=Status.ERROR)
     full = _every_field_filled(RunState, run_id="r", status=Status.ERROR, jobs={"a": job})
-    written = run_state_to_dict(full)
+    written = {"run_id": "r", "status": "error", "started_at": "started_at-value", "ended_at": "ended_at-value", "high_water_mark": 7,
+               "message": "message-value", "claim_count": 7,
+               "jobs": [{"scope_id": "a", "status": "error", "session_id": "session_id-value", "claimed_at": "claimed_at-value",
+                         "result_id": "result_id-value", "message": "message-value"}]}
+    assert typed(run_state_to_dict(full)) == written, (
+        "写出的运行态与 written 不同：键集变了时，先改上面的清单（按 ADR 0037 决策 7「加号的纪律」判断要不要加号），再改 written；"
+        "键集没变、只是值的写法变了时，只改 written")
     assert set(written) == expected["run"], changed
     assert [set(entry) for entry in written["jobs"]] == [expected["job"]], changed
 

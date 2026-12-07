@@ -20,10 +20,9 @@ import sys
 
 import pytest
 
-from gherkai_cli import __main__ as m
 from gherkai_runtime import compose
 
-from _exits import Table, cli_exit, json_doc, parse_output, parse_table
+from _exits import Table, cli_exit, installed_as, json_doc, parse_output
 
 # 收集期取到的真实现：conftest 的 autouse 替身在用例运行时才装上
 _REAL_QUERY_CAPABILITIES = compose.query_capabilities
@@ -60,10 +59,10 @@ def real_novaact(tmp_path, monkeypatch):
     monkeypatch.setattr(compose, "query_capabilities", _REAL_QUERY_CAPABILITIES)
     monkeypatch.setattr(compose, "_find_worker_spec", lambda module: False)
     monkeypatch.setattr(compose.shutil, "which", lambda name: None)
-    monkeypatch.setattr(compose, "_nova_act_timeout_cached", None)
-    monkeypatch.setattr(m, "_installed_version", lambda: "1.5.0")
-    for name in ("GHERKAI_WORKER_MIDSCENE_CMD", "GHERKAI_WORKER_MIDSCENE_CWD", "GHERKAI_WORKER_NOVAACT_CWD", "GHERKAI_STEPS_DIR",
-                 "NOVA_ACT_TIMEOUT_S", "NOVA_GRACE_MARGIN_S", "NOVA_MODEL_ID", "PYTHONIOENCODING", *_C_LOCALE):
+    installed_as(monkeypatch, "1.5.0")
+    # worker 子进程继承宿主的这几个变量，先去掉：两个是 worker 自己读的设置（共用的测试环境不去掉 worker 读的变量），其余是点名的
+    # 输入按需再设的编码与区域设置
+    for name in ("NOVA_GRACE_MARGIN_S", "NOVA_MODEL_ID", "PYTHONIOENCODING", *_C_LOCALE):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GHERKAI_WORKER_NOVAACT_CMD", f"{shlex.quote(sys.executable)} -m gherkai_worker_novaact")
     monkeypatch.chdir(tmp_path)  # 当前目录下没有 steps/ 与配置文件
@@ -145,7 +144,7 @@ _LONG_DESCRIPTION_STEP_FILE = ('from gherkai_worker_novaact.deterministic import
 
 def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(real_novaact, tmp_path, monkeypatch):
     """终端 80 列，list-deterministic --engine novaact --steps-dir <目录> 的人读形态，那条 step 的说明长到要在格内折行、其中带两个不成对的
-    代理项：以 0 退出、标准错误为空；说明一列折过行，折出的各行都与边框对齐，接回之后是转义之后的写法。"""
+    代理项：以 0 退出、标准错误为空；说明一列两格各折成五行，折出的各行都与边框对齐，行里是转义之后的写法（一个转义在折行处断开）。"""
     from gherkai_runtime import textui
 
     steps = tmp_path / "steps-with-a-long-description"
@@ -153,11 +152,12 @@ def test_a_folded_description_with_surrogates_stays_in_line_with_the_frame(real_
     (steps / "long.py").write_text(_LONG_DESCRIPTION_STEP_FILE, encoding="utf-8")
     monkeypatch.setattr(textui, "output_width", lambda: 80)
     got = cli_exit(["list-deterministic", "--engine", "novaact", "--steps-dir", str(steps)])
-    title, _, table = got.out.partition("\n")
-    assert (got.code, title, parse_table(table, folded=(1, 4)), got.err) == (
-        0, "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",
+    # 一格折成的各行在解析出的格里以换行相接
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        "引擎 novaact 的确定性 step（2 条；由该引擎 worker 的注册表维护）：",
         Table(["示例", "说明", "模式", "关键字", "目标"],
-              [[_BUILTIN_EXAMPLE, _BUILTIN_DESCRIPTION, _BUILTIN_PATTERN, "Given / When", "桌面网页"],
-               ["Given 打开首页", "打开首页之后等待页面加载完成\\udc80，再检查标题栏与导航栏\\ud800是否都显示出来", "^打开首页$", "任意", "桌面网页"]]),
-        "")
-    assert len(table.splitlines()) > 6, table   # 前提：说明一列确实折过行（不折时是上框、表头、分隔线、两行与下框共六行）
+              [[_BUILTIN_EXAMPLE, "内建导航：整句只\n是一个地址时直接\n打开它（网页目标\n只接受 http(s)\n地址）", _BUILTIN_PATTERN,
+                "Given / When", "桌面网页"],
+               ["Given 打开首页", "打开首页之后等待\n页面加载完成\\udc\n80，再检查标题栏\n与导航栏\\ud800是\n否都显示出来", "^打开首页$", "任意",
+                "桌面网页"]]),
+    ], "")

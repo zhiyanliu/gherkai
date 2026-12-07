@@ -10,7 +10,6 @@ import base64
 import hashlib
 import io
 import json
-import signal
 import sys
 from pathlib import Path
 
@@ -22,6 +21,7 @@ from gherkai_worker_novaact import run_scope as rs
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
 from _exits import (CallExit, Dir, Exit, File, Raised, call_exit, json_doc, json_lines, main_exit, matching, outcome,  # noqa: E402
                     tree, typed)
+from test_session_events import _stop_signal  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -307,23 +307,29 @@ def test_written_evidence_is_standard_json_with_non_finite_numbers_from_the_traj
     这份轨迹。"""
     traj_path = tmp_path / "act_0_trajectory.json"
     traj_path.write_text(json.dumps(NON_FINITE_TRAJECTORY), encoding="utf-8")
-    raw = traj_path.read_bytes().decode("utf-8")
-    # 前提：轨迹里是这几个字面量
-    assert (raw.count('"value": NaN'), "[1, Infinity]" in raw, '"x": -Infinity' in raw,
-            '"time_worked_s": Infinity' in raw) == (2, True, True, True)
+    # 前提：轨迹文件的原文里，那几处非有限数是 NaN、Infinity、-Infinity 字面量
+    assert traj_path.read_bytes().decode("utf-8") == (
+        '{"steps": [{"active_url": "https://app.example/", "program": {"calls": ['
+        '{"name": "think", "kwargs": {"value": "\\u770b\\u4e00\\u773c"}}, '
+        '{"name": "agentScroll", "kwargs": {"value": NaN, "deltas": [1, Infinity], "box": {"origin": {"x": -Infinity, "y": 2.5}}}}, '
+        '{"name": "return", "kwargs": {"value": NaN, "label": "ok"}}]}}], '
+        '"metadata": {"time_worked_s": Infinity}}')
     written = ev.write_step_evidence(
         base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="向下滚动",
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="向下滚动", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    assert json_doc(Path(written.json_path).read_bytes().decode("utf-8"), end="") == {
-        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
-        "step": {"keyword": "When", "text": "向下滚动"}, "status": "passed", "message": None,
-        "acts": [{"index": 0, "prompt": "向下滚动", "vote": None, "url": "https://app.example/",
-                  "frames": [{"url": "https://app.example/", "thought": "看一眼",
-                              "actions": [{"name": "agentScroll",
-                                           "args": {"value": None, "deltas": [1, None], "box": {"origin": {"x": None, "y": 2.5}}}}],
-                              "screenshot": None}],
-                  "result": {"value": None, "label": "ok"}, "error": None, "time_worked_s": None}]}
+    # 这一帧没有图：回传的截图清单为空，步骤目录里只有 evidence.json
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{tmp_path}/evidence/sc-1-32d3b688/step-0/evidence.json", screenshots=[])
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "When", "text": "向下滚动"}, "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "向下滚动", "vote": None, "url": "https://app.example/",
+                     "frames": [{"url": "https://app.example/", "thought": "看一眼",
+                                 "actions": [{"name": "agentScroll",
+                                              "args": {"value": None, "deltas": [1, None], "box": {"origin": {"x": None, "y": 2.5}}}}],
+                                 "screenshot": None}],
+                     "result": {"value": None, "label": "ok"}, "error": None, "time_worked_s": None}]}
+    assert typed(tree(tmp_path / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 # SDK 轨迹里不成对的代理项：推理里一处（按 UTF-16 码元截断表情时切开的半个代理对），动作参数的键名里一处。SDK 按 json 的缺省写法把它们
@@ -347,9 +353,9 @@ def test_written_evidence_writes_lone_surrogates_from_the_trajectory_as_json_esc
         base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="输入",
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="输入", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{tmp_path}/evidence/sc-1-32d3b688/step-0/evidence.json", screenshots=[])
     # 文件的原文：两个代理项写成 JSON 转义，中文与表情照原样
-    assert text == (
+    text = (
         '{\n'
         '  "schema_version": 1,\n'
         '  "engine": "novaact",\n'
@@ -392,7 +398,11 @@ def test_written_evidence_writes_lone_surrogates_from_the_trajectory_as_json_esc
         '  ]\n'
         '}'
     )
-    assert json_doc(text, end="") == {
+    snapshot = tree(tmp_path / "evidence")
+    assert typed(snapshot) == {".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(),
+                               "sc-1-32d3b688/step-0/evidence.json": File(text.encode("utf-8"))}
+    # 按 UTF-8 严格解码、按标准 JSON 读回：两个转义读出的是轨迹里那两个代理项
+    assert json_doc(snapshot["sc-1-32d3b688/step-0/evidence.json"].data.decode("utf-8"), end="") == {
         "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
         "step": {"keyword": "When", "text": "输入"}, "status": "passed", "message": None,
         "acts": [{"index": 0, "prompt": "输入", "vote": None, "url": "https://app.example/",
@@ -418,17 +428,20 @@ def test_write_step_evidence_masks_tunnel_credentials(tmp_path):
         ref_for=lambda p: f"file://{p}")
     out = f"{tmp_path}/evidence/sc-1-32d3b688/step-0"
     assert typed(written) == ev.WrittenEvidence(json_path=f"{out}/evidence.json", screenshots=[f"{out}/act-0-frame-1.jpg"])
-    assert json_doc(Path(written.json_path).read_bytes().decode("utf-8"), end="") == {
-        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
-        "step": {"keyword": "Given", "text": '打开 "https://***@h.example/login"'}, "status": "failed",
-        "message": "页面停在 https://***@h.example/home 未跳转",
-        "acts": [{"index": 0, "prompt": "确认 https://***@h.example/home 已加载", "vote": False, "url": "https://***@h.example/home",
-                  "frames": [{"url": "https://***@h.example/login", "thought": None,
-                              "actions": [{"name": "agentClick", "args": {"box": "<box>0</box>"}}], "screenshot": None},
-                             {"url": "https://***@h.example/home", "thought": "已打开 https://***@h.example/home",
-                              "actions": [{"name": "agentClick", "args": {"box": "<box>1</box>"}}],
-                              "screenshot": f"file://{out}/act-0-frame-1.jpg"}],
-                  "result": None, "error": None, "time_worked_s": None}]}
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Given", "text": '打开 "https://***@h.example/login"'}, "status": "failed",
+           "message": "页面停在 https://***@h.example/home 未跳转",
+           "acts": [{"index": 0, "prompt": "确认 https://***@h.example/home 已加载", "vote": False, "url": "https://***@h.example/home",
+                     "frames": [{"url": "https://***@h.example/login", "thought": None,
+                                 "actions": [{"name": "agentClick", "args": {"box": "<box>0</box>"}}], "screenshot": None},
+                                {"url": "https://***@h.example/home", "thought": "已打开 https://***@h.example/home",
+                                 "actions": [{"name": "agentClick", "args": {"box": "<box>1</box>"}}],
+                                 "screenshot": f"file://{out}/act-0-frame-1.jpg"}],
+                     "result": None, "error": None, "time_worked_s": None}]}
+    # 步骤目录里恰是这一张截图与脱敏之后的 evidence.json：凭据不经别的文件留下
+    assert typed(tree(tmp_path / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-1.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 # 凭据的取值里夹着不成对的代理项（令牌本身是 ASCII，这样的取值只能是人为构造的）：frame 地址是 Device Farm Appium 端点，路径令牌里夹着
@@ -451,15 +464,17 @@ def test_credentials_with_lone_surrogates_are_masked_whole_in_written_evidence(t
         base_dir=tmp_path, scope_id="s", scenario_id="sc:1", step_index=0, keyword="When", text="打开",
         status="passed", message=None, acts=[ev.ActRecord(index=0, prompt="打开", trajectory_path=str(traj_path))],
         ref_for=lambda p: f"file://{p}")
-    text = Path(written.json_path).read_bytes().decode("utf-8")  # 严格解码：不是 UTF-8 时抛 UnicodeDecodeError
-    assert json_doc(text, end="") == {
-        "schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
-        "step": {"keyword": "When", "text": "打开"}, "status": "passed", "message": None,
-        "acts": [{"index": 0, "prompt": "打开", "vote": None, "url": "https://h.example/remote-endpoint/***/wd/hub",
-                  "frames": [{"url": "https://h.example/remote-endpoint/***/wd/hub",
-                              "thought": "已打开 https://t.example/x?gherkai_tunnel_token=***&y=1",
-                              "actions": [], "screenshot": None}],
-                  "result": {"value": "ok"}, "error": None, "time_worked_s": None}]}
+    assert typed(written) == ev.WrittenEvidence(json_path=f"{tmp_path}/evidence/sc-1-32d3b688/step-0/evidence.json", screenshots=[])
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "s", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "When", "text": "打开"}, "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "打开", "vote": None, "url": "https://h.example/remote-endpoint/***/wd/hub",
+                     "frames": [{"url": "https://h.example/remote-endpoint/***/wd/hub",
+                                 "thought": "已打开 https://t.example/x?gherkai_tunnel_token=***&y=1",
+                                 "actions": [], "screenshot": None}],
+                     "result": {"value": "ok"}, "error": None, "time_worked_s": None}]}
+    # 步骤目录里恰是这一份 evidence.json（按 UTF-8 严格解码、按标准 JSON 读出）：令牌不经别的文件留下
+    assert typed(tree(tmp_path / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 # ---- _run_step 钩子（ADR 0042 决策一「怎么挂」/ 决策二 best-effort）----
@@ -591,12 +606,14 @@ def test_long_failure_message_is_bounded_before_evidence_and_logged_once(logs_di
         {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "failed", "votes": {"yes": 0, "total": 1},
          "reportRefs": [_traj_ref(traj), _evidence_ref(step_dir)], "errorType": "assertion_failed", "message": bounded}]
-    assert json_doc(Path(f"{step_dir}/evidence.json").read_bytes().decode("utf-8"), end="") == {
-        "schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
-        "step": {"keyword": "Then", "text": text}, "status": "failed", "message": bounded,
-        "acts": [{"index": 0, "prompt": text[1:-1], "vote": False, "url": "https://x/0",
-                  "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{step_dir}/act-0-frame-0.jpg"}),
-                  "result": None, "error": None, "time_worked_s": None}]}
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": text}, "status": "failed", "message": bounded,
+           "acts": [{"index": 0, "prompt": text[1:-1], "vote": False, "url": "https://x/0",
+                     "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{step_dir}/act-0-frame-0.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 def test_raised_act_evidence_records_error_with_empty_frames(logs_dir):
@@ -670,9 +687,11 @@ def test_evidence_failure_never_changes_verdict(logs_dir, monkeypatch, status_ca
         "error": {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "error", "errorType": "engine_error",
                   "message": "RuntimeError: boom"},
     }[status_case]
-    assert typed((call_exit(rs._run_step, nova, "sc:1", step, 1, sink, scope_id="sc"), list(sink))) == (
+    # 产物落点里只有用例写下的轨迹
+    assert typed((call_exit(rs._run_step, nova, "sc:1", step, 1, sink, scope_id="sc"), list(sink), tree(logs_dir))) == (
         CallExit(status_case, "", "本步证据未能保存（不影响本步判定）：OSError: 磁盘满了\n"),
-        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0}, done])
+        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0}, done],
+        {".": Dir(), "act_0_x_trajectory.json": File(json.dumps(_synthetic(1, thought_at=(0,))).encode("utf-8"))})
 
 
 def test_evidence_upload_failure_is_swallowed(logs_dir, monkeypatch):
@@ -693,12 +712,22 @@ def test_evidence_upload_failure_is_swallowed(logs_dir, monkeypatch):
     monkeypatch.setattr(rs, "_uploader_singleton", real)
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     sink = _Sink()
+    out = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
     assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 1, sink,
                             scope_id="sc"),
                   list(sink))) == (CallExit("passed", "", "本步证据未能保存（不影响本步判定）：RuntimeError: s3 挂了\n"), [
         {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
          "reportRefs": [_traj_ref(traj)]}])
+    # 上传失败的 evidence.json 与截图仍留在本地的步骤目录里
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": '"对吗"'}, "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "对吗", "vote": True, "url": "https://x/0",
+                     "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{out}/act-0-frame-0.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 def test_error_text_prefers_sdk_message_and_is_single_line():
@@ -763,7 +792,11 @@ def test_no_enqueue_when_step_wrote_no_screenshot(logs_dir, monkeypatch):
     sink = _TracingSink(trace)
     assert typed((call_exit(rs._run_step, _Nova(), "sc:1", {"index": 0, "keyword": "Given", "text": '"https://example.com"'}, 1, sink,
                             scope_id="sc"),
-                  trace)) == (CallExit("passed", "", ""), [("emit", "step_started"), ("emit", "step_done")])
+                  trace, list(sink), tree(logs_dir))) == (
+        CallExit("passed", "", ""), [("emit", "step_started"), ("emit", "step_done")],
+        [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
+         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed"}],
+        {".": Dir()})
 
 
 class _NovaRaisesAfterFirstVote:
@@ -799,6 +832,18 @@ def test_error_step_also_enqueues_only_after_emit(logs_dir, monkeypatch):
         [{"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
          {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "error", "errorType": "engine_error",
           "message": "RuntimeError: 第二票挂了", "reportRefs": [_traj_ref(traj), _evidence_ref(out)]}])
+    # 第二票的 act 没有轨迹：帧为空，记下抛出的异常
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": '"对吗"'}, "status": "error", "message": "RuntimeError: 第二票挂了",
+           "acts": [{"index": 0, "prompt": "对吗", "vote": True, "url": "https://x/1",
+                     "frames": _frames(2, thought_at=(0,), screenshots={0: f"file://{out}/act-0-frame-0.jpg",
+                                                                       1: f"file://{out}/act-0-frame-1.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None},
+                    {"index": 1, "prompt": "对吗", "vote": None, "url": None, "frames": [], "result": None,
+                     "error": "RuntimeError: 第二票挂了", "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/act-0-frame-1.jpg": File(_JPG), "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 def test_enqueue_failure_never_changes_verdict(logs_dir, monkeypatch):
@@ -811,12 +856,22 @@ def test_enqueue_failure_never_changes_verdict(logs_dir, monkeypatch):
     monkeypatch.setattr(u, "enqueue", _boom)
     traj = _write_traj(logs_dir, "act_0_x_trajectory.json", _synthetic(1, thought_at=(0,)))
     sink = _Sink()
+    out = f"{logs_dir}/evidence/sc-1-32d3b688/step-0"
     assert typed((call_exit(rs._run_step, _Nova(traj=traj), "sc:1", {"index": 0, "keyword": "Then", "text": '"对吗"'}, 1, sink,
                             scope_id="sc"),
                   list(sink))) == (CallExit("passed", "", "本步证据截图未能排入上传队列（不影响本步判定）：RuntimeError: 队列坏了\n"), [
         {"type": "step_started", "scenarioId": "sc:1", "stepIndex": 0},
         {"type": "step_done", "scenarioId": "sc:1", "stepIndex": 0, "status": "passed", "votes": {"yes": 1, "total": 1},
-         "reportRefs": [_traj_ref(traj), _evidence_ref(f"{logs_dir}/evidence/sc-1-32d3b688/step-0")]}])
+         "reportRefs": [_traj_ref(traj), _evidence_ref(out)]}])
+    # 没能入队的截图仍留在本地的步骤目录里
+    doc = {"schema_version": 1, "engine": "novaact", "scope_id": "sc", "scenario_id": "sc:1", "step_index": 0,
+           "step": {"keyword": "Then", "text": '"对吗"'}, "status": "passed", "message": None,
+           "acts": [{"index": 0, "prompt": "对吗", "vote": True, "url": "https://x/0",
+                     "frames": _frames(1, thought_at=(0,), screenshots={0: f"file://{out}/act-0-frame-0.jpg"}),
+                     "result": None, "error": None, "time_worked_s": None}]}
+    assert typed(tree(logs_dir / "evidence")) == {
+        ".": Dir(), "sc-1-32d3b688": Dir(), "sc-1-32d3b688/step-0": Dir(), "sc-1-32d3b688/step-0/act-0-frame-0.jpg": File(_JPG),
+        "sc-1-32d3b688/step-0/evidence.json": _evidence_json(doc)}
 
 
 # ---- 收尾排空（ADR 0042 决策一：scope 末 30s / 提前退出 6s，位置在会话释放之后、flush 之前）----
@@ -993,7 +1048,7 @@ def test_stop_signal_path_drains_after_session_release(main_fakes):
 
     def _nova_then_stop(**k):
         # 停止信号在 NovaAct 连接建立时到达（Start 返回时就到达的情形不建 NovaAct 连接，见 test_session_events.py）
-        rs._on_signal(signal.SIGTERM, None)
+        _stop_signal()
         return _FakeNovaAct(trace=trace)
 
     main_fakes.setattr(rs, "NovaAct", _nova_then_stop)

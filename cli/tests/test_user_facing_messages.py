@@ -34,6 +34,7 @@ from typing import get_args
 import pytest
 
 import _event_protocol_sentences as protocol_sentences
+from _exits import CallExit, call_exit, matching, typed
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -656,9 +657,10 @@ def test_settle_sentences_carry_no_internal_pointers_or_emphasis():
 
 # ---- deploy 的数据版本检查与 cdk 之后重读给出的整句 ----
 
-def _deploy_data_version_sentences(monkeypatch, capsys) -> list[str]:
-    """deploy 与 --diff 的数据版本检查在判定表各分支上实际输出的整段（表头、三行、事实句与结尾由几处拼成，只扫字面量看不到整段），
-    以及 cdk 之后的三步开头重读比不上与读取失败时的那一句。后端读取经替身给出，输出取自真实的 provider 与部署四步的拼法。"""
+def _deploy_data_version_sentences(monkeypatch) -> list[str]:
+    """deploy 与 --diff 的数据版本检查在判定表各分支上实际输出的整段（表头、三行、事实句与结尾由几处拼成，只扫字面量看不到整段；
+    检查把说明写到标准错误，取的是这一次调用写出的整个标准错误），以及 cdk 之后的三步开头重读比不上与读取失败时的那一句。后端读取经
+    替身给出，输出取自真实的 provider 与部署四步的拼法。"""
     import json
 
     from botocore.exceptions import ClientError
@@ -707,25 +709,37 @@ def _deploy_data_version_sentences(monkeypatch, capsys) -> list[str]:
 
     bumped = json.dumps({**local, names.RUN_RECORD_FORMAT_FIELD: local[names.RUN_RECORD_FORMAT_FIELD] + 1})
     interface = json.dumps({**local, names.BACKEND_INTERFACE_FIELD: local[names.BACKEND_INTERFACE_FIELD] + 1})
-    cases = [  # (数据版本参数, 版本戳, runs 表)：判定表的每个分支至少一份
-        (error("AccessDeniedException"), "1.5.2", None),
-        (bumped, "1.5.2", Ddb(index(), 0)), (bumped, names.UNKNOWN_RELEASE_VERSION, Ddb(index(), 3)),
-        (bumped, None, Ddb(error("ResourceNotFoundException", "DescribeTable"))),
-        (bumped, error("ThrottlingException"), Ddb(index(name="other"))), (bumped, "1.5.2", Ddb(index("DELETING"))),
-        (bumped, "1.5.2", Ddb(index("CREATING"))), (bumped, "1.5.2", Ddb(index("ARCHIVING"))), (bumped, "1.5.2", Ddb(index(None))),
-        (bumped, "1.5.2", Ddb(error("AccessDeniedException", "DescribeTable"))),
-        (bumped, "1.5.2", Ddb(index(), error("ThrottlingException", "Query"))),
-        (interface, "1.5.2", None), (None, None, None), ("not json", "1.5.2", None),
+    # (数据版本参数, 版本戳, runs 表, (deploy 的退出码, --diff 的退出码))：判定表的每个分支至少一份。读不到数据版本参数与计数失败时
+    # 两者都以 2 结束；数出 0 个未结束的 run 时都不拦；数出多于 0 个或数不出（表不在、索引不在或正在删除、后端无值、读不懂、接口版本
+    # 也要变）时 deploy 以 2 结束，--diff 不拦
+    cases = [
+        (error("AccessDeniedException"), "1.5.2", None, (2, 2)),
+        (bumped, "1.5.2", Ddb(index(), 0), (None, None)), (bumped, names.UNKNOWN_RELEASE_VERSION, Ddb(index(), 3), (2, None)),
+        (bumped, None, Ddb(error("ResourceNotFoundException", "DescribeTable")), (2, None)),
+        (bumped, error("ThrottlingException"), Ddb(index(name="other")), (2, None)),
+        (bumped, "1.5.2", Ddb(index("DELETING")), (2, None)),
+        (bumped, "1.5.2", Ddb(index("CREATING")), (2, 2)), (bumped, "1.5.2", Ddb(index("ARCHIVING")), (2, 2)),
+        (bumped, "1.5.2", Ddb(index(None)), (2, 2)),
+        (bumped, "1.5.2", Ddb(error("AccessDeniedException", "DescribeTable")), (2, 2)),
+        (bumped, "1.5.2", Ddb(index(), error("ThrottlingException", "Query")), (2, 2)),
+        (interface, "1.5.2", None, (2, None)), (None, None, None, (2, None)), ("not json", "1.5.2", None, (2, None)),
     ]
     target = compose.resolve_cloud_target(prefix="p-", region="us-east-1")
+    # 返回值里的比较结果怎样算由数据版本自己的用例核，这里按要素比：是一次读数的比较结果；读不到数据版本参数时没有比较结果
+    comparison = matching("<一次读数的比较结果>", lambda c: type(c) is data_versions.DataVersionsComparison)
     out = []
-    for raw, stamp, ddb in cases:
+    for raw, stamp, ddb, codes in cases:
         values = {names.DATA_VERSIONS_KEY: raw, names.BACKEND_VERSION_KEY: stamp}
         monkeypatch.setattr(provider_cli, "_make_ssm_client", lambda values=values, **kw: Ssm(values))
         monkeypatch.setattr(provider_cli, "_make_ddb_client", lambda ddb=ddb, **kw: ddb)
-        for preview in (False, True):
-            Provider._check_data_versions(SimpleNamespace(), target, version="1.6.0", stack_exists=True, preview=preview)
-            out.append(capsys.readouterr().err)
+        for preview, code in zip((False, True), codes):
+            got = call_exit(Provider._check_data_versions, SimpleNamespace(), target, version="1.6.0", stack_exists=True,
+                            preview=preview)
+            # 取样的是标准错误，禁词与内部名由用例逐条扫，这里只要它不为空；返回值与标准输出照判定表整份核过，检查在写完说明之后
+            # 抛出、退出码不对或往标准输出写字时用例因此失败
+            assert typed(got) == CallExit((code, None if isinstance(raw, BaseException) else comparison), "",
+                                          matching("<不为空的说明>", lambda e: type(e) is str and e != "")), got
+            out.append(got.err)
     with_values = data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=True, values=json.loads(bumped))
     for backend in (with_values, data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=False),
                     data_versions.BackendDataVersions(prefix="p-", region="us-east-1", found=True, excerpt="oops")):
@@ -738,13 +752,13 @@ def _deploy_data_version_sentences(monkeypatch, capsys) -> list[str]:
     return out
 
 
-def test_deploy_data_version_sentences_carry_no_internal_pointers_or_emphasis(monkeypatch, capsys):
+def test_deploy_data_version_sentences_carry_no_internal_pointers_or_emphasis(monkeypatch):
     """deploy 数据版本检查在各分支上的整段输出与 cdk 之后重读的那几句：按实际给出的样子判一次禁词与强调记号，另核它们不带内部的
     类型名、取值名与函数名（如 `LiveRuns`、`RunListIndexState`、`queryable`、`None`）：说明只描述。"""
     internal = re.compile(r"LiveRuns|RunListIndexState|ReleaseRecord|BackendRelease|BackendDataVersions|DataVersionsReadError"
                           r"|queryable|run_record_format|worker_protocol|backend_interface|ClientError"
                           r"|_check_data_versions|_count_live_runs|\bNone\b|\bTrue\b|\bFalse\b")
-    sentences = _deploy_data_version_sentences(monkeypatch, capsys)
+    sentences = _deploy_data_version_sentences(monkeypatch)
     assert len(sentences) == 32 and all(sentences)
     for s in sentences:
         assert not FORBIDDEN.search(s) and not EMPHASIS.search(s) and not internal.search(s), s

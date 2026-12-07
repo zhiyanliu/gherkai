@@ -69,13 +69,12 @@ def test_run_status_of_follows_the_rule(jobs, expected):
     assert run_status_of(jobs) == expected
 
 
-@pytest.mark.parametrize("statuses", [[P], [R, OK], [OK, ERR], [], [SKIP], [ABT, OK, FAIL]])
-def test_run_status_is_terminal_iff_every_job_is(statuses):
+@pytest.mark.parametrize("statuses, expected", [([P], P), ([R, OK], R), ([OK, ERR], ERR), ([], OK), ([SKIP], ABT), ([ABT, OK, FAIL], FAIL)])
+def test_run_status_is_terminal_iff_every_job_is(statuses, expected):
     """run 是终态，当且仅当全部 job 是终态。终态是 pending 与 running 之外的五种。"""
     from gherkai_core.model import TERMINAL_STATUSES
-    terminal = {OK, FAIL, ERR, SKIP, ABT}
-    assert TERMINAL_STATUSES == frozenset(terminal)
-    assert (run_status_of(statuses) in terminal) == all(s in terminal for s in statuses)
+    assert TERMINAL_STATUSES == frozenset({OK, FAIL, ERR, SKIP, ABT})
+    assert typed(run_status_of(statuses)) == expected
 
 
 def test_run_status_of_accepts_a_one_pass_iterable():
@@ -107,7 +106,8 @@ def test_only_the_settle_rows_end_running_jobs():
 
 @pytest.mark.parametrize("route", ["settle-advancer-exited", "settle-past-deadline"])
 def test_settle_rows_end_every_sentence_with_the_marker(route):
-    """处置的两行，各句末尾另加「（已记为已结束）」；去掉它之后与另一条来路共用的句子相同（处置已过期限与执行方自己到期）。"""
+    """处置的两行，各句末尾另加「（已记为已结束）」；去掉它之后与另一条来路共用的句子相同（处置已过期限与执行方自己到期）。守的是
+    说明表各行之间的这条构造规则：各句的字面量在 `test_only_the_settle_rows_end_running_jobs` 里整表逐句写出，这里不另写一份。"""
     ending = RUN_ENDINGS[route]
     for sentence in (ending.run_message, ending.skipped_message, ending.aborted_message):
         assert sentence.endswith("（已记为已结束）")
@@ -156,7 +156,6 @@ def test_the_explain_reason_for_another_worker_protocol_states_both_values_only(
     本机的 worker 协议版本，不说状态、不带写出版本、不加固定话；它接在补取提示的前半句之后，句末不带句号。不分方向。"""
     assert protocol_mismatch_explain_reason(_W + 1) == f"这个 run 记下的 worker 协议版本是 {_W + 1}，本机是 {_W}"
     assert protocol_mismatch_explain_reason(_W - 1) == f"这个 run 记下的 worker 协议版本是 {_W - 1}，本机是 {_W}"
-    assert DATA_VERSIONS_MUST_MATCH not in protocol_mismatch_explain_reason(_W + 1)
 
 
 @pytest.mark.parametrize("writer", [None, "", 17, 1.5, ["1.5.3"], {"v": "1.5.3"}, True],
@@ -171,25 +170,24 @@ def test_a_writer_version_that_is_not_a_string_is_written_as_unknown(writer):
         "数据版本相同的两方才能一起使用。")
 
 
-def _recorded(sentence: str, head: str, tail: str) -> str:
-    """句子里夹在 head 与 tail 之间、取自记录的那一段。"""
-    start = sentence.index(head) + len(head)
-    return sentence[start:sentence.index(tail, start)]
-
-
 @pytest.mark.parametrize("lead", range(4), ids=lambda n: f"lead-{n}")
 def test_a_long_writer_version_is_clipped_by_bytes_at_a_character_boundary(lead):
     """写出版本按 UTF-8 字节截断（ADR 0031 决定三说明表下一段）：至多 64 字节（连同末尾的「…」），截在字符边界上。lead 个单字节字符
     之后接四字节字符，让截断点分别落在一个四字节字符的四个位置；留下的是原值里不超过 61 字节的最长前缀。不超过 64 字节的原样放进去。"""
     writer = "a" * lead + "\U0001d7d7" * 40
     keep = lead + (61 - lead) // 4
-    shown = _recorded(format_mismatch_reason(0, writer), "（由 gherkai ", "写出）")
-    assert shown == writer[:keep] + "…"
-    assert len(shown.encode()) <= 64 and len(writer[:keep + 1].encode()) > 61
-    for sentence in (format_mismatch_settle_reason(0, writer), format_mismatch_view_message("r1", 0, writer, cli_release=None)):
-        assert writer[:keep] + "…写出" in sentence and writer[:keep + 1] not in sentence
+    clipped = writer[:keep] + "…"
+    # 期望的截法：留下的前缀不超过 61 字节、再多一个字符即超过，连同「…」至多 64 字节
+    assert len(clipped.encode()) <= 64 and len(writer[:keep + 1].encode()) > 61
+    assert [format_mismatch_reason(0, writer), format_mismatch_settle_reason(0, writer),
+            format_mismatch_view_message("r1", 0, writer, cli_release=None)] == [
+        f"这个 run 的记录格式版本是 0（由 gherkai {clipped}写出），后端执行的是 2，后端不再执行它。",
+        f"记录格式版本 0（由 gherkai {clipped}写出），本机是 2；没有改动它",
+        f"run r1 的记录格式版本是 0（由 gherkai {clipped}写出），本机 gherkai 未知读写的是 2，没有读取它的其余记录。"
+        "数据版本相同的两方才能一起使用。"]
     exact = "v" * 64
-    assert _recorded(format_mismatch_reason(0, exact), "（由 gherkai ", " 写出）") == exact
+    assert format_mismatch_reason(0, exact) == (
+        f"这个 run 的记录格式版本是 0（由 gherkai {exact} 写出），后端执行的是 2，后端不再执行它。")
 
 
 @pytest.mark.parametrize("value, shown", [
@@ -200,11 +198,14 @@ def test_a_long_writer_version_is_clipped_by_bytes_at_a_character_boundary(lead)
 ])
 def test_a_long_version_number_is_clipped_by_bytes(value, shown):
     """记录格式版本数与协议版本数同样按字节截断：十进制写出之后至多 24 字节（连同「…」）。四句里带数的几句都用这一种截法。"""
-    assert _recorded(format_mismatch_reason(value, "1.5.3"), "记录格式版本是 ", "（") == shown
-    assert _recorded(protocol_mismatch_reason(value), "worker 协议版本是 ", "，") == shown
-    assert _recorded(protocol_mismatch_explain_reason(value), "worker 协议版本是 ", "，") == shown
-    assert _recorded(format_mismatch_settle_reason(value, "1.5.3"), "记录格式版本 ", "（") == shown
-    assert _recorded(format_mismatch_view_message("r1", value, "1.5.3", cli_release=None), "记录格式版本是 ", "（") == shown
+    assert [format_mismatch_reason(value, "1.5.3"), protocol_mismatch_reason(value), protocol_mismatch_explain_reason(value),
+            format_mismatch_settle_reason(value, "1.5.3"), format_mismatch_view_message("r1", value, "1.5.3", cli_release=None)] == [
+        f"这个 run 的记录格式版本是 {shown}（由 gherkai 1.5.3 写出），后端执行的是 2，后端不再执行它。",
+        f"这个 run 记下的 worker 协议版本是 {shown}，后端是 2，后端不再执行它。",
+        f"这个 run 记下的 worker 协议版本是 {shown}，本机是 2",
+        f"记录格式版本 {shown}（由 gherkai 1.5.3 写出），本机是 2；没有改动它",
+        f"run r1 的记录格式版本是 {shown}（由 gherkai 1.5.3 写出），本机 gherkai 未知读写的是 2，没有读取它的其余记录。"
+        "数据版本相同的两方才能一起使用。"]
 
 
 @pytest.mark.parametrize("reason, args, expected", [
@@ -235,6 +236,9 @@ _WIDEST_REASON_BYTES = 199
 # 截下的值以「…」收尾。恰为 64 字节、不截断的：末字符是拉丁字母或数字时，与后接的「写出」之间留一个空格（空格规则在
 # `data_versions.gherkai_release`），比截断过的多一个字节，末字符取单字节、两字节、四字节各一种。
 _WIDEST_WRITERS = ["a" * lead + "\U0001d7d7" * 40 for lead in range(4)] + ["a" * 64, "é" * 32, "a" * 60 + "\U0001d7d7"]
+# 它们在说明里的写法：截断过的留下不超过 61 字节的最长前缀、以「…」收尾，紧接「写出」；不截断的原样，后接一个空格
+_WIDEST_WRITERS_SHOWN = (["a" * lead + "\U0001d7d7" * ((61 - lead) // 4) + "…" for lead in range(4)]
+                         + ["a" * 64 + " ", "é" * 32 + " ", "a" * 60 + "\U0001d7d7" + " "])
 
 
 def test_the_backend_reasons_have_a_byte_bound():
@@ -244,22 +248,36 @@ def test_the_backend_reasons_have_a_byte_bound():
     writers = _WIDEST_WRITERS
     assert all(len(w.encode()) == 64 for w in writers[4:])  # 构造的前提：不截断的几个恰为上限
     numbers = [10 ** 125, -(10 ** 125), 10 ** 200, -(10 ** 200)]
-    reasons = [DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON,
-               *(format_mismatch_reason(n, w) for n in numbers for w in writers), *(protocol_mismatch_reason(n) for n in numbers)]
+    # 版本数在说明里的写法：十进制截成 24 字节以内、以「…」收尾
+    numbers_shown = ["1" + "0" * 20 + "…", "-1" + "0" * 19 + "…", "1" + "0" * 20 + "…", "-1" + "0" * 19 + "…"]
+    shown = [(n, w) for n in numbers_shown for w in _WIDEST_WRITERS_SHOWN]
+    reasons = ["提交记录不完整或形态不对，后端不再执行它。", "提交记录没有记下 worker 镜像，后端不再执行它。",
+               *(f"这个 run 的记录格式版本是 {n}（由 gherkai {w}写出），后端执行的是 2，后端不再执行它。" for n, w in shown),
+               *(f"这个 run 记下的 worker 协议版本是 {n}，后端是 2，后端不再执行它。" for n in numbers_shown)]
+    settle = [f"记录格式版本 {n}（由 gherkai {w}写出），本机是 2；没有改动它" for n, w in shown]
+    view = [f"run r1 的记录格式版本是 {n}（由 gherkai {w}写出），本机 gherkai 1.6.0 读写的是 2，没有读取它的其余记录。"
+            "数据版本相同的两方才能一起使用。" for n, w in shown]
+    assert ([DEFINITION_CONTRACT_REASON, NO_WORKER_IMAGES_REASON, *(format_mismatch_reason(n, w) for n in numbers for w in writers),
+             *(protocol_mismatch_reason(n) for n in numbers)],
+            [format_mismatch_settle_reason(n, w) for n in numbers for w in writers],
+            [format_mismatch_view_message("r1", n, w, cli_release="1.6.0") for n in numbers for w in writers]) == (reasons, settle, view)
+    # 写出的各句与上面的期望逐句相同，字节数的上界在期望上核对
     assert max(len(r.encode()) for r in reasons) == _WIDEST_REASON_BYTES
-    settle = [format_mismatch_settle_reason(n, w) for n in numbers for w in writers]
     assert max(len(r.encode()) for r in settle) < _WIDEST_REASON_BYTES
-    view = [format_mismatch_view_message("r1", n, w, cli_release="1.6.0") for n in numbers for w in writers]
     assert max(len(r.encode()) for r in view) < 2 * _WIDEST_REASON_BYTES
 
 
-@pytest.mark.parametrize("kwargs", [
-    {"run_message": "r", "skipped_message": "s"},  # 不结束执行中 job 的来路
-    {"run_message": "r", "skipped_message": "s", "aborted_message": "a", "ends_running_jobs": True},  # 结束它们的来路
+@pytest.mark.parametrize("kwargs, expected", [
+    # 不结束执行中 job 的来路
+    ({"run_message": "r", "skipped_message": "s"},
+     RunEnding(run_message="r", skipped_message="s", aborted_message=None, ends_running_jobs=False)),
+    # 结束它们的来路
+    ({"run_message": "r", "skipped_message": "s", "aborted_message": "a", "ends_running_jobs": True},
+     RunEnding(run_message="r", skipped_message="s", aborted_message="a", ends_running_jobs=True)),
 ])
-def test_run_ending_accepts_the_two_shapes(kwargs):
+def test_run_ending_accepts_the_two_shapes(kwargs, expected):
     """两种形态都能构造。"""
-    assert RunEnding(**kwargs).run_message == "r"
+    assert typed(outcome(RunEnding, **kwargs)) == expected
 
 
 _NO_SKIPPED = "结束写要带 pending 的 job 记 skipped 时的说明"
@@ -341,18 +359,29 @@ def test_state_without_record_ends_the_remaining_jobs_by_the_stop_source(route, 
 @pytest.mark.parametrize("route", [None, "deadline", "fail-fast", "interrupt"])
 def test_state_without_record_with_every_job_decided_is_the_commit_alone(route):
     """全部 job 都有结果时 run 随终态写成为终态，来路不再起作用：没有 run 级说明，状态按取法给出。"""
+    from gherkai_core.model import RunState
+
     meta = _meta("a", "b")
     state = state_without_record(meta, [_result(meta, "a", OK), _result(meta, "b", FAIL)], route, ended_at="t1")
-    assert (state.status, state.message, state.ended_at) == (FAIL, None, "t1")
-    assert [js.status for js in state.jobs.values()] == [OK, FAIL]
+    assert typed(state) == RunState(
+        run_id="r", status=FAIL,
+        jobs={"a": JobState(scope_id="a", status=OK, session_id=None, claimed_at=None, result_id=None, message=None),
+              "b": JobState(scope_id="b", status=FAIL, session_id=None, claimed_at=None, result_id=None, message=None)},
+        started_at=None, ended_at="t1", high_water_mark=None, message=None, claim_count=0)
+    assert list(state.jobs) == ["a", "b"]  # 按运行定义的次序
 
 
 def test_state_without_record_with_no_result_is_the_ending_alone():
     """一个 job 都没有启动（如已过停止启动的时刻）：结束写把全部 job 记 skipped，run 为 aborted。"""
+    from gherkai_core.model import RunState
+
     meta = _meta("a", "b")
     state = state_without_record(meta, [], "deadline", ended_at="t1")
-    assert {js.status for js in state.jobs.values()} == {SKIP}
-    assert (state.status, state.message) == (ABT, RUN_ENDINGS["deadline"].run_message)
+    run_message, skipped_message = _DEADLINE
+    skipped = {sid: JobState(scope_id=sid, status=SKIP, session_id=None, claimed_at=None, result_id=None, message=skipped_message)
+               for sid in ("a", "b")}
+    assert typed(state) == RunState(run_id="r", status=ABT, jobs=skipped, started_at=None, ended_at="t1", high_water_mark=None,
+                                    message=run_message, claim_count=0)
 
 
 def test_state_without_record_gives_the_whole_run_state_after_a_fail_fast_stop():

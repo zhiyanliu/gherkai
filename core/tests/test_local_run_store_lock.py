@@ -18,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ import pytest
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.adapters.run_store.local import LocalRunStore
 from gherkai_core.errors import RunAlreadyExists
-from gherkai_core.model import Job, JobState, RunMeta, RunState, Scenario, Status, Step
+from gherkai_core.model import Job, JobState, RunListing, RunMeta, RunState, Scenario, Status, Step
 from gherkai_core.run_status import RUN_ENDINGS
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
@@ -124,6 +125,13 @@ def _pending(run_id: str, scope_ids: list[str]) -> RunState:
                     jobs={s: JobState(s, Status.PENDING) for s in scope_ids})
 
 
+def _pending_read(run_id: str) -> RunState:
+    """期望：`_pending(run_id, ["a"])` 建下、还没有别的写时读回的运行态，各字段按关键字写全。"""
+    job = JobState(scope_id="a", status=Status.PENDING, session_id=None, claimed_at=None, result_id=None, message=None)
+    return RunState(run_id=run_id, status=Status.PENDING, jobs={"a": job}, started_at="2026-11-15T00:00:00Z", ended_at=None,
+                    high_water_mark=None, message=None, claim_count=0)
+
+
 # ---------- 建 run 只在以 run 标识命名的位置还没有非空目录时成立 ----------
 
 def test_create_run_on_an_existing_run_leaves_both_files_byte_identical(tmp_path: Path, lock_holder):
@@ -137,13 +145,9 @@ def test_create_run_on_an_existing_run_leaves_both_files_byte_identical(tmp_path
 
     for again in (LocalRunStore(tmp_path / "runs", lock_holder=lock_holder),
                   LocalRunStore(tmp_path / "runs", detached=True, lock_holder=lock_holder)):
-        try:
-            again.create_run(_meta("r", ["x", "y"], created_at="2099-01-01T00:00:00Z"), _pending("r", ["x", "y"]))
-        except RunAlreadyExists:
-            pass
-        else:
-            raise AssertionError("对已有的 run 再建应当失败")
-        assert {name: (run_dir_path / name).read_bytes() for name in before} == before
+        got = outcome(again.create_run, _meta("r", ["x", "y"], created_at="2099-01-01T00:00:00Z"), _pending("r", ["x", "y"]))
+        assert (got, {name: (run_dir_path / name).read_bytes() for name in before}) == (
+            Raised(RunAlreadyExists, "run r 已存在，不重新建立"), before)
     assert os.listdir(tmp_path / "runs") == ["r"]  # 两次再建的暂存目录都已删去
 
 
@@ -209,7 +213,7 @@ def test_create_run_replaces_an_empty_directory_of_that_name(tmp_path: Path, loc
     store = LocalRunStore(runs, lock_holder=lock_holder)
     store.create_run(_meta("r", ["a"]), _pending("r", ["a"]))
     assert os.listdir(runs) == ["r"] and os.stat(runs / "r").st_ino != empty_ino
-    assert set(store.load_run_state("r").jobs) == {"a"}
+    assert typed(store.load_run_state("r")) == _pending_read("r")
 
 
 @pytest.mark.parametrize("run_id", [".x", ".gherkai-creating-0123456789abcdef", "a/b", "", "a" * 256])
@@ -595,12 +599,12 @@ def test_a_run_directory_removed_right_before_a_record_is_read_reads_as_no_run(t
     monkeypatch.setattr(Path, "read_text", read_text)
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     if reader.startswith("list_runs"):
-        rows = {row.run_id: row for row in store.list_runs([Status.PENDING, Status.RUNNING], limit=None)}
-        if reader == "list_runs-state":
-            assert list(rows) == ["s"]
-        else:
-            assert sorted(rows) == ["r", "s"] and rows["r"].header is None and rows["r"].state == _pending("r", ["a"])
-        assert rows["s"].header is not None
+        listed_s = RunListing(run_id="s", status=Status.PENDING, state=_pending_read("s"), detached=False, header=(2, None),
+                              deadline_at=datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc))
+        # 读版本头时 r 已不在：这一项照列，头部、运行期限与后台执行标记为空
+        listed_r = RunListing(run_id="r", status=Status.PENDING, state=_pending_read("r"), detached=None, header=None, deadline_at=None)
+        assert typed(store.list_runs([Status.PENDING, Status.RUNNING], limit=None)) == (
+            [listed_s] if reader == "list_runs-state" else [listed_s, listed_r])
     else:
         assert getattr(store, reader)("r") is None
     assert armed == [False]  # 注入确实发生了

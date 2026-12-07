@@ -8,11 +8,11 @@ runner 自带 `python3`，两条路径都不带项目依赖。这里按模块直
 from __future__ import annotations
 
 import importlib.util
-import subprocess
+import re
 import sys
 from pathlib import Path
 
-from _exits import Raised, WorkerExit, outcome, process_exit
+from _exits import Raised, WorkerExit, matching, outcome, process_exit, typed
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / ".github/scripts/release_notes.py"
@@ -159,16 +159,23 @@ def test_cli_check_exit_codes(tmp_path: Path):
         1, "", f"::error::{pinned}{guide}：第 1 行 skill 安装命令钉的是 v1.4.2，本版是 v1.4.4\n"), "user guide 里带具体旧版本也要红"
 
 
+def _released_versions(tags: str) -> list[str]:
+    """`git tag --list 'v*'` 列出的 tag 里形如 `vX.Y.Z` 的那些去掉 v 之后的版本号，按字面排序。"""
+    return sorted(t[1:] for t in tags.split() if t.count(".") == 2 and t[1:].replace(".", "").isdigit())
+
+
 def test_repo_changelog_has_every_released_tag_and_unreleased():
     """真 CHANGELOG.md 对照真值集：每个已发行 tag `vX.Y.Z` 都要有非空节；`## [Unreleased]` 要在。"""
     m = _mod()
     changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [Unreleased]" in changelog
-    tags = subprocess.run(["git", "-C", str(REPO), "tag", "--list", "v*"], capture_output=True, text=True, check=True).stdout.split()
-    versions = sorted(t[1:] for t in tags if t.count(".") == 2 and t[1:].replace(".", "").isdigit())
-    assert versions, "仓库里没有 vX.Y.Z tag？"
+    listed = process_exit(["git", "-C", str(REPO), "tag", "--list", "v*"])
+    # 真值集是仓库里已有的 tag，随仓库而变，按要素比：每行一个 v 开头的 tag 名，其中至少有一个 vX.Y.Z
+    assert typed(listed) == WorkerExit(0, matching(
+        "<每行一个 v 开头的 tag 名，其中至少有一个 vX.Y.Z>",
+        lambda out: re.fullmatch(r"(v\S*\n)+", out) is not None and _released_versions(out) != []), ""), "仓库里没有 vX.Y.Z tag？"
     missing = []
-    for v in versions:
+    for v in _released_versions(listed.out):
         try:
             m.section(changelog, v)
         except ValueError as e:

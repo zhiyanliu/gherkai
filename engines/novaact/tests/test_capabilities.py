@@ -14,8 +14,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from gherkai_worker_novaact.lib.constants import NOVA_GRACE_MARGIN_S
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
 from _exits import WorkerExit, novaact_worker_exit, worker_env  # noqa: E402
 
@@ -102,7 +100,8 @@ def test_min_grace_tracks_both_env_knobs():
 
 
 def test_does_not_read_stdin():
-    """不读 stdin：stdin 是一根**写端一直开着**的管子——真去读就永远阻塞、这里就 timeout 失败。
+    """不读 stdin：stdin 是一根**写端一直开着**的管子——真去读就永远阻塞、这里就 timeout 失败。不读的时候照常以 0 退出、标准错误为空、
+    标准输出恰是那一行自述。
 
     （`subprocess.run(input=…)` 证不到：communicate 会立刻关写端，读到 EOF 也「不阻塞」。）
     """
@@ -118,8 +117,8 @@ def test_does_not_read_stdin():
         raise AssertionError("--capabilities 阻塞在 stdin 上（契约是不读 stdin）")
     finally:
         os.close(write_fd)
-    assert proc.returncode == 0, err.decode()[-500:]
-    assert json.loads(out.decode("utf-8"))["min_grace_s"] == 7 + NOVA_GRACE_MARGIN_S
+    # 子进程的环境里没有 NOVA_GRACE_MARGIN_S，margin 取缺省的 30
+    assert (proc.returncode, out.decode("utf-8"), err.decode("utf-8")) == (0, _self_description(37), "")
 
 
 def test_list_deterministic_flag_no_longer_recognized():

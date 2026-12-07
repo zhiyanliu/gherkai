@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import io
 import json
-import signal
 import sys
 from pathlib import Path
 
@@ -22,6 +21,7 @@ from gherkai_worker_novaact.lib.event_sink import EventSink
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
 from _exits import (Exit, Raised, WorkerExit, json_lines, main_exit, novaact_worker_exit, outcome, process_exit,  # noqa: E402
                     typed, worker_env)
+from test_session_events import _stop_signal  # noqa: E402
 
 FIXTURE = Path(__file__).resolve().parents[2] / "fixtures" / "tunnel-warmup.json"
 WARMUP_URL = "https://t.ngrok-free.app/.well-known/gherkai-tunnel-auth?gherkai_tunnel_token=" + "a" * 32
@@ -352,11 +352,6 @@ def driven(monkeypatch, tmp_path):
     rs._stop.clear()
 
 
-def _signal_arrives():
-    """停止信号到达：与真实进程里一样经 worker 的信号处理器（记下信号号、置停止标志）。"""
-    rs._on_signal(signal.SIGTERM, None)
-
-
 def _start(attempt: int, scope: str = "x") -> tuple:
     """trace 里的一次 Start：客户端按 driven 固定的 region 构造，Start 只带请求名（没有 profile 配置、用默认浏览器标识，会话从干净状态
     起步，ADR 0028「Nova 会话由 worker 自己持有」）。请求名是 gherkai:<run_id>:<scope_id 的 SHA-256 前 16 位>:<尝试序号>:<scope_id>，
@@ -568,7 +563,7 @@ def test_stop_during_warmup_releases_session_quietly_with_exit_0(driven, monkeyp
 
     class _StopPage(_FakePage):
         def goto(self, url, **kw):
-            _signal_arrives()
+            _stop_signal()
             return super().goto(url, **kw)
 
     box["page"] = _StopPage([200], ["gherkai-tunnel-warmup"])
@@ -727,7 +722,7 @@ def test_connect_failure_with_stop_and_no_session_exits_0(driven, monkeypatch):
     trace, box = driven
 
     def nova_factory(**k):
-        _signal_arrives()
+        _stop_signal()
         raise ConnectionError("reset")
 
     monkeypatch.setattr(rs, "NovaAct", nova_factory)

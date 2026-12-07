@@ -825,8 +825,7 @@ def test_index_html_step_reason_follows_job_style_and_has_no_orphan_css_class(tm
         StepResult(index=2, status=Status.PASSED),
     ])])
     uri = LocalReportStore(tmp_path).write("r1", _rr("r1", [jr], status=Status.ERROR))
-    txt = _uri_to_path(uri).read_bytes().decode("utf-8")
-    assert txt == _page("r1", "#9a6700", (
+    page = _page("r1", "#9a6700", (
         '<body>\n'
         '<h1>运行报告</h1>\n'
         '<div class="summary">\n'
@@ -847,8 +846,10 @@ def test_index_html_step_reason_follows_job_style_and_has_no_orphan_css_class(tm
         '</ul></li></ul></div>\n'
         f'{_NO_REFS}'
         '</body></html>\n'))
-    used = set(re.findall(r'class="([a-zA-Z][\w-]*)"', txt))
-    style = txt[txt.index("<style>"):txt.index("</style>")]
+    assert _uri_to_path(uri).read_bytes().decode("utf-8") == page
+    # 写出的页面与期望整页相同，页面用到的 class 是否都有定义在期望上核对
+    used = set(re.findall(r'class="([a-zA-Z][\w-]*)"', page))
+    style = page[page.index("<style>"):page.index("</style>")]
     defined = set(re.findall(r"\.([a-zA-Z][\w-]*)", style))  # 复合选择器（ul.scns / .jobhd b）也算定义
     assert used <= defined, f"孤儿 class：{sorted(used - defined)}"
 

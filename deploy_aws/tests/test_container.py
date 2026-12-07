@@ -460,9 +460,9 @@ def labelled_image():
         f"拉 {TARGET_PLATFORM} 的 {_LABELLED_BASE} 失败（需要网络）"
     labels = "".join(f"LABEL {k}={json.dumps(v)}\n" for k, v in _TEST_LABELS.items())
     dockerfile = f"FROM {_LABELLED_BASE}\n{labels}LABEL gherkai.test.nonce={nonce}\n"
-    built = subprocess.run(["docker", "build", "--platform", TARGET_PLATFORM, "-t", ref, "-"],
-                           input=dockerfile, capture_output=True, text=True)
-    assert built.returncode == 0, f"构建测试镜像失败：{(built.stderr or built.stdout).strip()[-600:]}"
+    # 构建日志不由夹具取回：它直接写到这条用例的标准输出与标准错误上，构建失败时与测试框架捕获的输出一同显示
+    built = subprocess.run(["docker", "build", "--platform", TARGET_PLATFORM, "-t", ref, "-"], input=dockerfile, text=True)
+    assert built.returncode == 0, f"构建测试镜像失败（退出码 {built.returncode}），构建日志见这条用例捕获的输出"
     try:
         yield repo, ref
     finally:

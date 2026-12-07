@@ -350,7 +350,7 @@ def _main(w: _World) -> Exit:
 
 
 def _stop_signal() -> None:
-    """停止信号到达：经真实的信号处理函数，与进程收到 SIGTERM 时相同。"""
+    """停止信号到达：经 worker 真实的信号处理函数（记下信号号、置停止标志），与进程收到 SIGTERM 时相同。同目录别的测试文件也导入这一份。"""
     rs._on_signal(signal.SIGTERM, None)
 
 

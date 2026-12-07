@@ -2,7 +2,7 @@
 
 - 每篇 ADR 第 3 行是标准 Status 头，枚举只有 Accepted / Superseded-by / Partially-superseded-by / Draft / Historical；
 - 「被取代」链双向：Status 头点名 NNNN，NNNN 那篇必须回指本篇编号（doc-health 第 7 轮曾一轮三处同犯反向链缺口）；
-- `docs/` 下文件名全是英文 kebab-case，`docs/adr/` 与 `docs/journey/` 带四位编号且各自不复用；
+- `docs/` 下文件名全是英文 kebab-case、路径里不带空白，`docs/adr/` 与 `docs/journey/` 带四位编号且各自不复用；
 - `docs/journey/` 每份首行声明 `> 类型:`；
 - 长期文档与 AI 侧文档不指向具体的 journey 文件（仓库路径与相对路径两种写法）、不写裸 WP 编号（悬空指针红线），两条规则的形态
   另有正反例单测；AI 侧文档也不用决策六形态②的自造复合词，它的扫描面含已入库的项目 skill 与 skill 评测的 grader 提示（按 git 清单取）。
@@ -12,12 +12,13 @@
 """
 from __future__ import annotations
 
+import os
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
 from _doc_rules import REPO, ai_side_docs, all_markdown, classify, long_term_docs, prose_lines, scan, BARE_WP, DANGLING_JOURNEY, MACHINE_COORDINATE
+from _exits import WorkerExit, matching_text, process_exit, typed
 
 ADR_DIR = REPO / "docs" / "adr"
 JOURNEY_DIR = REPO / "docs" / "journey"
@@ -76,23 +77,29 @@ def test_superseded_links_are_bidirectional(adr: Path):
     assert not missing, "\n".join(missing)
 
 
-def _tracked_docs() -> list[str]:
-    out = subprocess.run(["git", "ls-files", "docs"], cwd=REPO, check=True, capture_output=True, text=True).stdout
-    return out.split()
+def _tracked_paths(*pathspecs: str, including: str = r"[^\n]+") -> list[str]:
+    """git 跟踪的、落在 pathspecs 之下的文件（仓库相对路径），是检查的输入。列出的文件随仓库内容而变，git 的出口因此按要素比：
+    退出码 0、标准错误为空、标准输出逐行一个路径，其中至少有一行整行匹配正则 including（缺省即至少列出一个文件）。"""
+    listed = process_exit(["git", "ls-files", *pathspecs], cwd=REPO, env=dict(os.environ))
+    assert typed(listed) == WorkerExit(0, matching_text(rf"(?:[^\n]+\n)*(?:{including})\n(?:[^\n]+\n)*"), "")
+    return listed.out.splitlines()
 
 
 def test_docs_filenames_are_kebab_case():
+    """docs/ 下已跟踪的文件名是英文 kebab-case（ADR / journey 带四位编号），路径的各级目录名里也没有空白。"""
     bad = []
-    for rel in _tracked_docs():
+    for rel in _tracked_paths("docs"):
         name = Path(rel).name
-        if name in UPPER_OK:
+        if re.search(r"\s", rel):
+            bad.append(rel)
+        elif name in UPPER_OK:
             continue
-        if rel.startswith(("docs/adr/", "docs/journey/")):
+        elif rel.startswith(("docs/adr/", "docs/journey/")):
             if not NUMBERED.match(name):
                 bad.append(rel)
         elif not KEBAB.match(name):
             bad.append(rel)
-    assert not bad, "docs/ 下文件名须是英文 kebab-case（ADR / journey 带四位编号）：\n" + "\n".join(bad)
+    assert not bad, "docs/ 下文件名须是英文 kebab-case（ADR / journey 带四位编号），路径里不带空白：\n" + "\n".join(bad)
 
 
 @pytest.mark.parametrize("folder", ["adr", "journey"])
@@ -177,16 +184,17 @@ def test_markdown_has_no_machine_coordinates(doc: Path):
     assert not hits, "本机坐标（只在产出机器上成立）——改成 repo 相对路径：\n" + "\n".join(hits)
 
 
+# AI 侧扫描面收的 skill 文档：`.claude/skills/` 下一级目录里的 SKILL.md，与 skill 评测的 grader 提示
+_SKILL_DOC = r"\.claude/skills/[^/\n]+/SKILL\.md|skills/gherkai-evals/grader-prompt\.md"
+
+
 def test_ai_side_docs_take_only_tracked_skills():
-    """AI 侧扫描面里的项目 skill 与 grader 提示都是 git 已跟踪的：本机装的、不入库的 skill 不在内，入库的那几份不漏。"""
-    tracked = set(subprocess.run(["git", "ls-files", ".claude/skills", "skills/gherkai-evals"], cwd=REPO, check=True,
-                                 capture_output=True, text=True).stdout.split())
-    docs = {_rel(p) for p in ai_side_docs()}
-    from_skills = {d for d in docs if d.startswith((".claude/skills/", "skills/"))}
-    assert from_skills <= tracked, f"未入库的文件进了 AI 侧扫描面：{sorted(from_skills - tracked)}"
-    expected = {d for d in tracked if (d.startswith(".claude/skills/") and d.count("/") == 3 and d.endswith("/SKILL.md"))
-                or d == "skills/gherkai-evals/grader-prompt.md"}
-    assert expected and expected <= docs, f"已入库的 skill 文档没进 AI 侧扫描面：{sorted(expected - docs)}"
+    """AI 侧扫描面里的项目 skill 与 grader 提示恰是 git 已跟踪的那几份：本机装的、不入库的 skill 不在内，入库的那几份不漏。git
+    列出的文件里至少有一份这样的文档，比对才有对象。"""
+    tracked = _tracked_paths(".claude/skills", "skills/gherkai-evals", including=_SKILL_DOC)
+    expected = {d for d in tracked if re.fullmatch(_SKILL_DOC, d)}
+    from_skills = {d for d in map(_rel, ai_side_docs()) if d.startswith((".claude/skills/", "skills/"))}
+    assert from_skills == expected, "AI 侧扫描面里的 skill 文档（左）与 git 已跟踪的 skill 文档（右）不同"
 
 
 @pytest.mark.parametrize("doc", ai_side_docs(), ids=_rel)

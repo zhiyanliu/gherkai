@@ -66,11 +66,12 @@ def repo(tmp_path, monkeypatch):
     return root
 
 
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
+def _git(cwd: Path, *args: str) -> None:
+    """布置临时仓库的一条 git 命令，失败即停。标准输出不取，标准错误照常写出（git 的提示随版本与全局配置而变，不在比较之内）。"""
+    subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
          "-c", "tag.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=cwd, check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+        cwd=cwd, check=True, stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
 
 
 def _commit(root: Path, name: str) -> None:
@@ -171,7 +172,8 @@ def test_a_shallow_clone_is_refused(repo, tmp_path):
     _tags_on_commits(repo, ["v1.5.1"])
     clone = tmp_path / "shallow"
     _git(tmp_path, "clone", "-q", "--depth", "1", "--branch", "v1.5.1", repo.as_uri(), str(clone))
-    assert _git(clone, "tag", "--list").split() == ["v1.5.1"], "前提：浅克隆看不到更早的 tag"
+    assert process_exit(["git", "tag", "--list"], env=_env(tmp_path), cwd=clone) == WorkerExit(
+        0, "v1.5.1\n", ""), "前提：浅克隆看不到更早的 tag"
     assert _check(clone, "v1.5.1", tmp_path) == WorkerExit(2, "", (
         "::error::这是浅克隆，看不全已发行的 tag，无法确认版本号是否递增。在完整克隆里重新执行（GitHub Actions 的 checkout 设"
         " fetch-depth: 0）\n"))
@@ -193,7 +195,8 @@ def test_a_tag_that_is_not_in_the_repo_cannot_be_checked(repo, tmp_path):
 def test_a_tag_of_another_form_cannot_be_checked(repo, tmp_path, tag):
     """只认整串 `v<ASCII 数字>.<ASCII 数字>.<ASCII 数字>`，最后一种形态里的「１」是全角数字。每种形态各在一个仓库里打成同名的轻量 tag。"""
     _tags_on_commits(repo, [tag], annotated=False)
-    assert _git(repo, "tag", "--list").splitlines() == [tag], "前提：仓库里只有这一个 tag"
+    assert process_exit(["git", "tag", "--list"], env=_env(tmp_path), cwd=repo) == WorkerExit(
+        0, f"{tag}\n", ""), "前提：仓库里只有这一个 tag"
     assert _check(repo, tag, tmp_path) == WorkerExit(
         2, "", f"::error::tag {tag} 不是 vX.Y.Z 形态，无法按版本号检查：只有正式发行的 tag 才能发行，改用 vX.Y.Z 形态的 tag 再执行\n")
 

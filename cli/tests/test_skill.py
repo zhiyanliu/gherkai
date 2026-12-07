@@ -19,8 +19,8 @@ skill 文案是 markdown，`test_user_facing_messages.py` 只扫 Python 字面�
 from __future__ import annotations
 
 import argparse
+import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -43,6 +43,7 @@ from _doc_rules import (
     SYMBOL_PREDICATE,
     prose_lines,
 )
+from _exits import WorkerExit, matching_text, process_exit, typed
 
 from gherkai_cli import __main__ as cli_main
 
@@ -464,25 +465,36 @@ PROBE_NOT_IGNORED = ("reports/x.json", "screenshots/y.jpg", "a.log", "a.report.h
 PROBE_IGNORED = (".env", ".env.local", "z.pem", "z.key", ".aws/config", "credentials")
 
 
-def _is_ignored(rel: str) -> bool:
-    proc = subprocess.run(["git", "check-ignore", "-q", "--no-index", "--", rel],
-                          cwd=REPO, capture_output=True, text=True)
-    assert proc.returncode in (0, 1), f"git check-ignore 失败（{proc.returncode}）：{proc.stderr.strip()}"
-    return proc.returncode == 0
+def _git(*args: str) -> WorkerExit:
+    """在仓库根执行一次 `git <args>`，取回整份出口。环境照搬测试进程的：git 读到的仓库、索引、配置与忽略规则与开发者在同一个环境里
+    执行 git 时相同（GIT_DIR、GIT_INDEX_FILE、GIT_CONFIG_GLOBAL、XDG_CONFIG_HOME 一类变量照样生效）。"""
+    return process_exit(["git", *args], env=os.environ, cwd=REPO)
+
+
+def _check_ignore(rel: str) -> WorkerExit:
+    """`git check-ignore -q --no-index` 对一个仓库相对路径的整份出口：被忽略时是 `_IGNORED`，没有被忽略时是 `_NOT_IGNORED`。"""
+    return _git("check-ignore", "-q", "--no-index", "--", rel)
+
+
+# -q 不写输出，两条流都为空；退出码 0 是被忽略、1 是没有被忽略
+_IGNORED = WorkerExit(0, "", "")
+_NOT_IGNORED = WorkerExit(1, "", "")
+# git ls-files -z 的标准输出：以 NUL 结尾的各个路径（可以一个也没有）
+_NUL_TERMINATED_PATHS = r"(?:[^\0]+\0)*"
 
 
 @pytest.mark.parametrize("rel", PROBE_NOT_IGNORED)
 def test_fixture_derived_artifact_shapes_are_not_ignored(rel: str):
     probe = f"skills/gherkai-evals/fixtures/_probe/{rel}"
-    assert not _is_ignored(probe), (f"{probe} 被 .gitignore 吞了——fixture 里实际运行产出的文件必须入库；"
-                                   "检查派生品段之后的 `!skills/gherkai-evals/fixtures/**` 反白名单还在不在")
+    assert _check_ignore(probe) == _NOT_IGNORED, (f"{probe} 被 .gitignore 吞了——fixture 里实际运行产出的文件必须入库；"
+                                                  "检查派生品段之后的 `!skills/gherkai-evals/fixtures/**` 反白名单还在不在")
 
 
 @pytest.mark.parametrize("rel", PROBE_IGNORED)
 def test_fixture_secret_shapes_stay_ignored(rel: str):
     probe = f"skills/gherkai-evals/fixtures/_probe/{rel}"
-    assert _is_ignored(probe), (f"{probe} 没被忽略——反白名单把密钥规则一起放开了；"
-                                "反白名单之后必须重列密钥规则（以 .gitignore 密钥块为准，逐条对照）")
+    assert _check_ignore(probe) == _IGNORED, (f"{probe} 没被忽略——反白名单把密钥规则一起放开了；"
+                                              "反白名单之后必须重列密钥规则（以 .gitignore 密钥块为准，逐条对照）")
 
 
 def _fixture_files() -> list[Path]:
@@ -496,11 +508,17 @@ def test_every_fixture_file_is_tracked():
     files = _fixture_files()
     if not files:
         pytest.skip("还没有 fixture")
-    tracked = set(subprocess.run(["git", "ls-files", "-z", "skills/gherkai-evals/fixtures"],
-                                 cwd=REPO, capture_output=True, text=True, check=True).stdout.split("\0")) - {""}
+    listed = _git("ls-files", "-z", "skills/gherkai-evals/fixtures")
+    # 列出的是随提交而变的仓库内容，标准输出按要素比
+    assert typed(listed) == WorkerExit(0, matching_text(_NUL_TERMINATED_PATHS), "")
+    tracked = set(listed.out.split("\0")) - {""}
+
     # 两种成因分开报：被忽略是真缺陷（改 .gitignore）；只是还没 add 则是提交前的正常提醒。
-    missing = [f"{rel}（{'被 .gitignore 忽略' if _is_ignored(rel) else '还没 git add'}）"
-               for p in files if (rel := str(p.relative_to(REPO))) not in tracked]
+    def cause(rel: str) -> str:
+        got = _check_ignore(rel)
+        return {_IGNORED: "被 .gitignore 忽略", _NOT_IGNORED: "还没 git add"}.get(got, f"git check-ignore 的出口不是这两种之一：{got}")
+
+    missing = [f"{rel}（{cause(rel)}）" for p in files if (rel := str(p.relative_to(REPO))) not in tracked]
     assert not missing, "这些 fixture 文件不在 git 里（被忽略的先修 .gitignore，`git add -f` 救不回打包）：\n" + "\n".join(sorted(missing))
 
 
@@ -509,10 +527,11 @@ def test_eval_assets_exist_only_under_repo_root_skills():
     按相对路径写出的残缺副本：不进发行物、没有读取方，内容却会与正本悄悄分叉，还让文档里的目录树与实际不符。
     检查面取 git 跟踪的文件与未被忽略的未跟踪文件，再与磁盘取交集（已从磁盘删除、尚未提交的不算），提交前即可发现；
     被 .gitignore 忽略的残留不在 git 视野内，不在本条范围内。"""
-    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                            cwd=REPO, capture_output=True, text=True, check=True).stdout.split("\0")
+    listed = _git("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    # 列出的是随提交而变的仓库内容，标准输出按要素比
+    assert typed(listed) == WorkerExit(0, matching_text(_NUL_TERMINATED_PATHS), "")
     stray = []
-    for rel in listed:
+    for rel in listed.out.split("\0"):
         if not rel or not (REPO / rel).is_file():
             continue
         dirs = Path(rel).parts[:-1]

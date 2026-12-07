@@ -33,7 +33,6 @@ from test_settle_runs import _NON_STANDARD_DETAIL_SAID, OTHER_FORMAT_REASONS
 
 NOW = datetime(2030, 1, 1, 12, 0, tzinfo=timezone.utc)
 PAST = NOW - timedelta(seconds=301)      # 已过期限加 300 秒
-WITHIN = NOW - timedelta(seconds=100)    # 已过期限、还没过期限加 300 秒
 FUTURE = NOW + timedelta(days=1)
 TABLE, BUCKET, PREFIX = "gherkai-runs", "gherkai-artifacts", "gherkai-"
 KICKER, RECONCILER = "gherkai-kicker", "gherkai-reconciler"
@@ -168,21 +167,26 @@ def _spy_settles(monkeypatch) -> list:
 
 
 def _no_sleep(monkeypatch, on_poll=None) -> list:
-    """等待间隔里的 sleep 不真等：每一小段都不超过 0.2 秒，凑满一个云端轮询间隔记一次，第 n 个间隔凑满时执行 on_poll(n)。"""
-    polls: list = []
-    slices: list = []
+    """等待间隔里的 sleep 不真等，并记下每次处置（`_spy_settles`）。返回按先后记下的事件：每次处置记 (run_id, dry_run)，每次 sleep 记它
+    的时长；相邻两次处置之间的那几段即一个轮询间隔。sleep 的时长合计凑满第 n 个云端轮询间隔时执行 on_poll(n)。"""
+    events = _spy_settles(monkeypatch)
+    slept = [0.0]
+    polls = [0]
 
     def sleep(s):
-        assert 0 < s <= 0.2, s
-        slices.append(s)
-        if round(sum(slices), 6) >= m._CLOUD_WAIT_POLL_S:
-            polls.append(round(sum(slices), 6))
-            slices.clear()
+        events.append(s)
+        slept[0] += s
+        if round(slept[0], 6) >= m._CLOUD_WAIT_POLL_S * (polls[0] + 1):
+            polls[0] += 1
             if on_poll is not None:
-                on_poll(len(polls))
+                on_poll(polls[0])
 
     monkeypatch.setattr(time, "sleep", sleep)
-    return polls
+    return events
+
+
+# 云端的一个轮询间隔（3 秒）在等待中分成的各段：15 段、每段 0.2 秒
+_CLOUD_INTERVAL = [0.2] * 15
 
 
 # ---- settle-runs --backend cloud ----
@@ -924,7 +928,7 @@ def test_cloud_status_wait_compares_once_and_settles_when_the_overdue_time_passe
     的那一轮按期限处置，整条命令只比对一次。"""
     deadline = NOW - timedelta(seconds=10)
     cloud.run(R5, deadline)
-    polls = _no_sleep(monkeypatch, lambda n: cloud.clock.update(now=deadline + timedelta(seconds=301)) if n == 3 else None)
+    events = _no_sleep(monkeypatch, lambda n: cloud.clock.update(now=deadline + timedelta(seconds=301)) if n == 3 else None)
     got = _main("status", R5, *CLOUD, "--wait", "--json")
     ended = "2030-01-01T12:04:51+00:00"  # 期限之后 301 秒：第 3 次轮询时墙钟拨到的时刻
     assert (got.code, json_doc(got.out), got.err) == (1, {
@@ -937,7 +941,9 @@ def test_cloud_status_wait_compares_once_and_settles_when_the_overdue_time_passe
         "deadline_at": "2030-01-01T11:59:50+00:00",
         "artifacts": {"run_meta": f"ddb://{TABLE}/{R5}#META", "run_state": f"ddb://{TABLE}/{R5}#STATE",
                       "jobs_dir": f"s3://{BUCKET}/reports/{R5}/jobs/", "report_index": f"s3://{BUCKET}/reports/{R5}/index.html"}}, "")
-    assert polls == [3.0, 3.0, 3.0] and cloud.lam.calls == [KICKER, RECONCILER]
+    # 第一次处置只判定，比对之后等了三个轮询间隔，每个间隔之后处置一次，第三个间隔之后的那一次写成
+    assert (events, cloud.lam.calls) == ([(R5, True), *_CLOUD_INTERVAL, (R5, False), *_CLOUD_INTERVAL, (R5, False), *_CLOUD_INTERVAL,
+                                          (R5, False)], [KICKER, RECONCILER])
 
 
 @pytest.mark.parametrize("machine", [False, True], ids=["text", "json"])
@@ -1449,13 +1455,15 @@ def test_cloud_run_made_unreadable_just_before_its_end_write_is_said_alike_by_st
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("运行态读不出的 run 不等待"))
     if entry == "status-wait":
         waited = cli_exit(["status", R5, *CLOUD, "--wait"])
-        assert waited == cli_exit(["status", R5, *CLOUD])
-        assert waited == Exit(2, "", _cannot_show(_UNREADABLE_BEFORE_THE_END_WRITE_WHY[damage]))
+        shown = cli_exit(["status", R5, *CLOUD])
+        said = Exit(2, "", _cannot_show(_UNREADABLE_BEFORE_THE_END_WRITE_WHY[damage]))
+        assert (waited, shown) == (said, said)
     else:
         got = cli_exit(["settle-runs", R5, *CLOUD, "--json"])
         runs = [{"run_id": R5, "outcome": "skipped", "reason": "unreadable"}]
         assert (got.code, json_doc(got.out), got.err) == (0, _cloud_settle_document(runs), "")
-    assert len(damaged) == 1 and (typed(cloud.item(R5)), cloud.reports(R5)) == (typed(damaged[0]), [])
+    # 改过一次，之后记录不变
+    assert (typed([cloud.item(R5)]), cloud.reports(R5)) == (typed(damaged), [])
 
 
 def test_cloud_commands_say_the_same_about_an_unfinished_run_whose_common_part_cannot_be_read(cloud, monkeypatch):
@@ -1694,8 +1702,12 @@ def test_cloud_explain_of_a_jobs_object_that_is_not_standard_json_says_the_recor
     cloud.run(R5, PAST, claim=())
     assert cloud.writer.end_run(R5, RUN_ENDINGS["interrupt"], ended_at="t") is True
     key = _jobs_key(R5)
-    body = cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8").rstrip()
-    assert body.endswith("}]")
+    body = cloud.s3.get_object(Bucket=BUCKET, Key=key)["Body"].read().decode("utf-8")
+    # 建 run 写下的整份 jobs 对象：a、b 两个 job 对象的数组，以「}]」结尾
+    assert body == "[" + ", ".join(
+        f'{{"scope_id": "{sid}", "scope_name": "{sid}", "engine": "midscene", "scenarios": [{{"id": "{sid}:1", "name": "sc", '
+        '"steps": [{"index": 0, "keyword": "Given", "text": "x"}]}], "assertion_votes": 1, "timeout_s": 300.0, '
+        '"target": {"device": "desktop", "ui_kind": "web"}, "device_request": null}' for sid in "ab") + "]"
     # job 列表是数组：接成一个新元素会让读出的列表多一项，所以接在最后一个 job 对象里（不认识的键，读法忽略它）
     tampered = "\ufeff" + body if case == "byte-order-mark" else body[:-2] + NON_STANDARD_META_JSON[case] + "}]"
     cloud.s3.put_object(Bucket=BUCKET, Key=key, Body=tampered.encode("utf-8"))
@@ -1788,32 +1800,32 @@ def test_cloud_status_wait_on_a_run_deleted_while_waiting(deleted, cloud, monkey
                 cloud.table.delete_item(Key={"run_id": R5, "item_type": kind})
         cloud.s3.delete_object(Bucket=BUCKET, Key=key)
 
-    polls = _no_sleep(monkeypatch, delete)
+    events = _no_sleep(monkeypatch, delete)
     got = _main("status", R5, *CLOUD, "--wait")
     if deleted == "the-whole-run":
         said = f"未找到 run：{R5}（--prefix、--region 与所用的 profile 是否与提交这个 run 的 submit 一致？）\n"
     else:
         said = (f"读写 run {R5} 的记录失败：取不到这个 run 的提交记录里的 job 列表（s3://{BUCKET}/{key}）。本命令没有把它记为已结束；"
                 "请检查凭证、权限与 region 后重新执行；权限无误时，可能是这个 run 的提交记录已不完整。\n")
-    assert (got, polls) == (Exit(2, "", said), [3.0, 3.0])
+    # 两个轮询间隔之后的第三次处置遇到删去的记录
+    assert (got, events) == (Exit(2, "", said), [(R5, True), *_CLOUD_INTERVAL, (R5, False), *_CLOUD_INTERVAL, (R5, False)])
 
 
-def _interrupt_during(monkeypatch, owner, name: str) -> list:
-    """把模块 owner 上的一次云端读（name）换成：记下这时 SIGINT 的处理器，向本进程发一次真实的 SIGINT，再照常执行原来的读。"""
+def _interrupt_during(monkeypatch, owner, name: str) -> list[str]:
+    """把模块 owner 上的一次云端读（name）换成：记下这时 SIGINT 的处理器，向本进程发一次真实的 SIGINT，再照常执行原来的读。返回按先后
+    记下的各个处理器：绑定在对象上的方法写成「类名.方法名」，别的处理器写成它的 repr。"""
     real = getattr(owner, name)
-    handlers: list = []
+    handlers: list[str] = []
 
     def read(*a, **kw):
-        handlers.append(signal.getsignal(signal.SIGINT))
+        handler = signal.getsignal(signal.SIGINT)
+        owner_of = getattr(handler, "__self__", None)
+        handlers.append(repr(handler) if owner_of is None else f"{type(owner_of).__name__}.{handler.__name__}")
         signal.raise_signal(signal.SIGINT)
         return real(*a, **kw)
 
     monkeypatch.setattr(owner, name, read)
     return handlers
-
-
-def _installed(handler) -> bool:
-    return isinstance(getattr(handler, "__self__", None), m._InterruptState)
 
 
 def test_cloud_status_wait_installs_the_interrupt_handler_before_any_cloud_read(cloud, monkeypatch):
@@ -1822,9 +1834,11 @@ def test_cloud_status_wait_installs_the_interrupt_handler_before_any_cloud_read(
     cloud.run(R5, FUTURE)
     before = cloud.item(R5)
     handlers = _interrupt_during(monkeypatch, data_versions, "read_backend_data_versions")
+    settles = _spy_settles(monkeypatch)
     monkeypatch.setattr(time, "sleep", lambda s: pytest.fail("看到中断之后不再等待"))
     got = _main("status", R5, *CLOUD, "--wait")
-    assert len(handlers) == 1 and _installed(handlers[0])
+    # 读了一次，那时已装上只记标志的处理器；只做了第一次处置（只判定）
+    assert (handlers, settles) == (["_InterruptState.handler"], [(R5, True)])
     assert got == Exit(130, "", f"已停止等待，本命令没有改动 run {R5} 的记录；可以再执行同一条命令接着等待。\n")
     assert typed(cloud.item(R5)) == typed(before)
 
@@ -1837,10 +1851,26 @@ def test_cloud_settle_runs_installs_the_interrupt_handler_before_any_cloud_read(
     cloud.run(R5, PAST)
     before = cloud.item(R5)
     handlers = _interrupt_during(monkeypatch, owner, read)
+    requests = aws_requests(monkeypatch)
     got = _main("settle-runs", *CLOUD, "--json")
-    assert len(handlers) == 1 and _installed(handlers[0])
+    sent = list(requests)
+    assert handlers == ["_InterruptState.handler"]   # 读了一次，那时已装上只记标志的处理器
     assert (got.code, json_doc(got.out), got.err) == (
         130, _cloud_settle_document([]), "已停止，没有改动任何记录；可以再执行同一条命令。\n")
+    # 发出的请求到列举为止：读数据版本、核对索引，按状态分组索引查出未结束的 run、再批量读回它的 STATE 与 META（投影出列举用的各项）；
+    # 之后看到中断，没有处置
+    listed = ("run_id", "item_type", "status", "started_at", "ended_at", "high_water_mark", "message", "claim_count", "jobs",
+              "detached", "write_seq", "schema_version", "cli_version", "deadline_at")
+    assert sent == [
+        AwsRequest("ssm", "GetParameter", {"Name": "/gherkai-backend/data-versions"}),
+        AwsRequest("dynamodb", "DescribeTable", {"TableName": TABLE}),
+        AwsRequest("dynamodb", "Query", {"TableName": TABLE, "IndexName": "status_group-run_id-index",
+                                         "KeyConditionExpression": "#sg = :g", "ExpressionAttributeNames": {"#sg": "status_group"},
+                                         "ExpressionAttributeValues": {":g": "live"}, "ScanIndexForward": False}),
+        AwsRequest("dynamodb", "BatchGetItem", {"RequestItems": {TABLE: {
+            "Keys": [{"run_id": R5, "item_type": "STATE"}, {"run_id": R5, "item_type": "META"}], "ConsistentRead": True,
+            "ProjectionExpression": ", ".join(f"#a{i}" for i in range(len(listed))),
+            "ExpressionAttributeNames": {f"#a{i}": name for i, name in enumerate(listed)}}}})]
     assert (typed(cloud.item(R5)), cloud.lam.calls) == (typed(before), [])
 
 
@@ -1854,9 +1884,11 @@ def test_cloud_status_wait_interrupted_while_waiting_changes_nothing(signum, rc,
     """等待的间隔里收到中断（真实的信号）：不再处置，说明没有改动、可以再执行同一条命令接着等待，退出码按信号取。"""
     cloud.run(R5, FUTURE)
     before = cloud.item(R5)
-    _no_sleep(monkeypatch, lambda n: signal.raise_signal(signum))
-    assert _main("status", R5, *CLOUD, "--wait") == Exit(
-        rc, "", f"已停止等待，本命令没有改动 run {R5} 的记录；可以再执行同一条命令接着等待。\n")
+    events = _no_sleep(monkeypatch, lambda n: signal.raise_signal(signum))
+    got = _main("status", R5, *CLOUD, "--wait")
+    # 第一个轮询间隔的最后一段里收到信号：只等了这一个间隔，之后不再处置
+    assert (got, events) == (Exit(rc, "", f"已停止等待，本命令没有改动 run {R5} 的记录；可以再执行同一条命令接着等待。\n"),
+                             [(R5, True), *_CLOUD_INTERVAL])
     assert typed(cloud.item(R5)) == typed(before)
 
 
@@ -1917,10 +1949,12 @@ def test_cloud_status_wait_read_failure_midway_is_said_by_its_category(code, rem
         return table
 
     monkeypatch.setattr(compose, "_make_ddb_table", table_failing_on_the_third_state_read)
-    polls = _no_sleep(monkeypatch)
+    events = _no_sleep(monkeypatch)
     got = _main("status", R5, *CLOUD, "--wait")
-    assert (got, polls) == (Exit(2, "", f"读写 run {R5} 的记录失败：An error occurred ({code}) when calling the GetItem operation: {code}。"
-                                        f"本命令没有把它记为已结束；{remedy}。\n"), [3.0, 3.0])
+    # 两个轮询间隔之后的第三次处置读运行态失败
+    assert (got, events) == (Exit(2, "", f"读写 run {R5} 的记录失败：An error occurred ({code}) when calling the GetItem operation: {code}。"
+                                         f"本命令没有把它记为已结束；{remedy}。\n"),
+                             [(R5, True), *_CLOUD_INTERVAL, (R5, False), *_CLOUD_INTERVAL, (R5, False)])
 
 
 def test_cloud_status_reads_the_same_run_under_another_profile_name_for_the_same_credentials(cloud, monkeypatch, tmp_path):

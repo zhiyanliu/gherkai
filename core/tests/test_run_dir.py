@@ -442,7 +442,7 @@ def test_create_run_leaves_only_the_complete_run_directory_locked_by_the_holder(
         "claim_count": 0, "jobs": [{"scope_id": "a", **pending}, {"scope_id": "b", **pending}]}
     # 建 run 之后的写入口照常取短锁：与生命期锁是两个对象，互不阻挡
     assert store.try_claim_job("r", "a", claimed_at="t") is True
-    assert ".runstate.lock" in os.listdir(root / "r")
+    assert sorted(os.listdir(root / "r")) == [".runstate.lock", "run_meta.json", "run_state.json"]
 
 
 def test_create_run_creates_a_missing_report_directory(tmp_path, lock_holder):
@@ -903,8 +903,8 @@ def test_the_lock_survives_redirecting_the_standard_streams_when_it_was_opened_o
     proc, msg = _start_creator(tmp_path, "low-fd")
     try:
         assert _try(tmp_path / "runs" / "r") is LockState.HELD
-        [fd] = msg["held"]
-        assert fd >= 3
+        # 号由子进程里解释器已经打开的描述符决定，用例固定不了：只核恰有一个、不小于 3
+        assert typed(msg) == {"held": [matching("不小于 3 的描述符号", lambda fd: type(fd) is int and fd >= 3)]}
     finally:
         _stop(proc)
 
@@ -1288,7 +1288,7 @@ def test_staging_names_lists_only_the_shape_and_reads_a_missing_root_as_empty(tm
     _make_staging(root, name=".gherkai-creating-user-named")
     (root / "r").mkdir()
     assert run_dir.staging_names(root) == [".gherkai-creating-0123456789abcdef", ".gherkai-creating-ffffffffffffffff"]
-    assert LocalRunStore(root).staging_names() == run_dir.staging_names(root)
+    assert LocalRunStore(root).staging_names() == [".gherkai-creating-0123456789abcdef", ".gherkai-creating-ffffffffffffffff"]
     (tmp_path / "file").write_text("x", encoding="utf-8")
     assert outcome(run_dir.staging_names, tmp_path / "file") == Raised(
         NotADirectoryError, f"[Errno {errno.ENOTDIR}] {os.strerror(errno.ENOTDIR)}: '{tmp_path / 'file'}'")
