@@ -177,6 +177,13 @@ owner 2026-12-07 对下面四条都已作答，照此修（修之前先把涉及
   - 位置：runtime/gherkai_runtime/compose.py 的 check_run_list_index 与 RunListIndexUnavailable（约第 1855、1865、1932 行）：异常只收到 status，present 没有传进去
   - 相关用例：`runtime/tests/test_compose.py::test_describe_run_list_index_tells_a_missing_index_from_one_without_a_status`
 
+- **措辞检查的命令行在模式与文件路径同给时说明自相矛盾**
+  - 输入：在仓库根目录执行 `python tools/doc_rules_check.py --staged docs/README.md`
+  - 实际：退出码 2，标准输出为空，标准错误「doc_rules_check：无法识别的参数 --staged（--changed / --staged / --uncommitted 只能单独使用，其余参数都应是文件路径）」
+  - 应当：说清 `--staged` 是认得的模式、只是不能与路径同给，退出码 2 不变（依据：同一句前面说无法识别，括号里又把它列为合法模式）
+  - 位置：`tools/doc_rules_check.py` 的 `main`
+  - 相关用例：`cli/tests/test_doc_rules_check.py::test_a_mode_given_with_paths_exits_2`
+
 ## 三、看过之后不改的
 
 - **status 给出的约定落点指向已不存在的提交记录或目录，前一句刚说提交记录不存在**
