@@ -19,8 +19,9 @@
   文件系统。带 `real_filesystem` 标记的用例不替换（起真实子进程的用例，子进程里没有这个替换）；本平台不在清单里、或宿主的系统
   临时目录取到的类型不在清单里时跳过，判断不了时照常执行（那多半是取法本身坏了，跳过会把它藏起来）。
 
-**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、项目配置与隧道令牌的环境变量、颜色与宽度）与测试用的持有者
-`ClosingLockHolder` 在各包共用的 `_test_environment.py`，这里导入它的夹具。
+**每条用例都生效的环境布置**（凭证与 AWS 配置文件、实例元数据、生产代码读的别的环境变量、颜色与宽度，用例留下的日志状态与模块级的缓存）与测试用的
+持有者 `ClosingLockHolder` 在各包共用的 `_test_environment.py`，这里导入它的夹具；能力自述的进程内缓存由其中的
+`_module_caches_are_cleared` 逐条用例清空。
 """
 from __future__ import annotations
 
@@ -33,8 +34,9 @@ from gherkai_core.adapters.run_store import run_dir
 from gherkai_runtime import compose
 
 from _fake_worker import fake_query_capabilities
-from _test_environment import (ClosingLockHolder, _empty_aws_file, _no_real_aws_credentials,  # noqa: F401 —— 各包共用的环境布置
-                               _no_settings_from_the_environment, _presentation_is_environment_independent)
+from _test_environment import (ClosingLockHolder, _empty_aws_file, _logging_state_is_restored,  # noqa: F401 —— 各包共用的环境布置
+                               _module_caches_are_cleared, _no_real_aws_credentials, _no_settings_from_the_environment,
+                               _presentation_is_environment_independent)
 
 
 @pytest.fixture(autouse=True)
@@ -63,10 +65,6 @@ def _host_independent_filesystem_type(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def _stub_engine_capabilities(monkeypatch):
     monkeypatch.setattr(compose, "query_capabilities", fake_query_capabilities)
-    # 进程内缓存跨用例泄漏 → 上一个用例的值（或真 worker 的值）污染下一个；两头都清。
-    compose._CAPABILITIES_CACHE.clear()
-    yield
-    compose._CAPABILITIES_CACHE.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -552,23 +552,52 @@ def test_the_table_width_is_the_given_one_and_otherwise_does_not_wrap(monkeypatc
 
 # ── 各包同一套测试环境（cli/tests/_test_environment.py）──────────────────────
 
-# 宿主设下、各包的测试环境要去掉或盖掉的环境变量：凭证来源、region、实例元数据开关、项目配置文件与隧道令牌（三个 AWS 文件另记内容）
+# 宿主设下、各包的测试环境要去掉或盖掉的环境变量：凭证来源、region、实例元数据开关，与生产代码读的别的设置（项目配置文件、隧道令牌、
+# steps 目录、引擎的拉起命令与工作目录、Nova Act 的超时、设备与 Device Farm、资源名前缀、容器引擎、Lambda 代码包的目录、cdk 的账号与
+# region、CDK 环境查询缓存的位置、颜色的三个变量；带 `*` 的那两项各取一个具体的名字）。三个 AWS 文件另记内容
 _HOST_SETTINGS = (
     "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AWS_ENDPOINT_URL", "AWS_CREDENTIAL_FILE",
-    "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED", "GHERKAI_CONFIG", "NGROK_AUTHTOKEN")
+    "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_EC2_METADATA_DISABLED", "GHERKAI_CONFIG", "NGROK_AUTHTOKEN", "GHERKAI_STEPS_DIR",
+    "GHERKAI_WORKER_NOVAACT_CMD", "GHERKAI_WORKER_MIDSCENE_CWD", "NOVA_ACT_TIMEOUT_S", "GHERKAI_ANDROID_DEVICE_ARN",
+    "GHERKAI_IOS_DEVICE_ARN", "GHERKAI_DEVICE_FARM_PROJECT_ARN", "GHERKAI_APP_BUCKET", "AWS_RESOURCE_PREFIX", "GHERKAI_CONTAINER_ENGINE",
+    "GHERKAI_LAMBDA_ASSET_DIR", "CDK_DEFAULT_ACCOUNT", "CDK_DEFAULT_REGION", "XDG_CACHE_HOME", "NO_COLOR", "FORCE_COLOR", "TERM")
+# 宿主给生产代码读的别的设置设下的值（凭证一类另在 `_host_with_credentials` 里给出）
+_HOST_PRODUCTION_SETTINGS = {
+    "GHERKAI_STEPS_DIR": "/host/steps", "GHERKAI_WORKER_NOVAACT_CMD": "host-novaact-worker", "GHERKAI_WORKER_MIDSCENE_CWD": "/host",
+    "NOVA_ACT_TIMEOUT_S": "7", "GHERKAI_ANDROID_DEVICE_ARN": "arn:host-android", "GHERKAI_IOS_DEVICE_ARN": "arn:host-ios",
+    "GHERKAI_DEVICE_FARM_PROJECT_ARN": "arn:host-project", "GHERKAI_APP_BUCKET": "host-bucket", "AWS_RESOURCE_PREFIX": "host-",
+    "GHERKAI_CONTAINER_ENGINE": "podman", "GHERKAI_LAMBDA_ASSET_DIR": "/host/assets", "CDK_DEFAULT_ACCOUNT": "123456789012",
+    "CDK_DEFAULT_REGION": "eu-west-3", "XDG_CACHE_HOME": "/host/cache", "NO_COLOR": "1", "FORCE_COLOR": "1", "TERM": "dumb"}
 
 # 各包的测试目录下执行的探针：记下用例开始时它看到的上面那些环境变量、三个 AWS 文件的内容、凭证链能取到的访问密钥、SDK 不给 region 时
-# 取到的 region 与人读渲染的颜色与宽度
+# 取到的 region 与人读渲染的颜色与宽度；前一条用例给一个具名 logger 加处理器、改级别、设 propagate=False、往能力自述的缓存里放一项，
+# 留下一个标记文件，后一条用例先确认标记已在（两条的先后颠倒时它失败，不会在前一条什么也没有留下时照样通过），再记下那个 logger 的状态与缓存
 _PROBE = r'''
-import json, os
+import json, logging, os
 
 KEYS = %r
 
 
-def test_probe():
+def test_probe_a_leaves_logging_state_and_a_cached_value_behind():
+    logger = logging.getLogger("probe.leaky")
+    logger.addHandler(logging.StreamHandler())
+    logger.setLevel(logging.CRITICAL)
+    logger.propagate = False
+    try:
+        from gherkai_runtime import compose
+    except ImportError:
+        compose = None
+    if compose is not None:
+        compose._CAPABILITIES_CACHE[("novaact", None)] = {"engine": "novaact"}
+    open(os.environ["PROBE_OUT"] + ".a-ran", "w").close()
+
+
+def test_probe_b():
     import boto3
+
+    assert os.path.exists(os.environ["PROBE_OUT"] + ".a-ran"), "前一条探针用例没有先执行"
 
     try:
         from gherkai_runtime import textui
@@ -579,10 +608,16 @@ def test_probe():
     credentials = session.get_credentials()
     files = {key: open(os.environ[key], "rb").read().decode("utf-8")
              for key in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG")}
+    try:
+        from gherkai_runtime import compose
+        cache = dict(compose._CAPABILITIES_CACHE)
+    except ImportError:
+        cache = None
+    leaky = logging.getLogger("probe.leaky")
     with open(os.environ["PROBE_OUT"], "w", encoding="utf-8") as fh:
         json.dump({"env": {key: os.environ.get(key) for key in KEYS}, "files": files,
                    "access_key": credentials.access_key if credentials else None, "region": session.region_name,
-                   "presentation": presentation}, fh)
+                   "presentation": presentation, "logger": [len(leaky.handlers), leaky.level, leaky.propagate], "cache": cache}, fh)
 ''' % (_HOST_SETTINGS,)
 _PACKAGE_TESTS = ("cli/tests", "core/tests", "runtime/tests", "deploy_aws/tests", "engines/novaact/tests")
 _REPO = Path(__file__).resolve().parents[2]
@@ -590,15 +625,16 @@ _REPO = Path(__file__).resolve().parents[2]
 
 def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
     """一台设了真实凭证与各项设置的机器的环境：`_HOST_SETTINGS` 的每一项都设了宿主的值（profile 名、密钥、容器与 web identity 凭证、
-    端点覆盖、region、打开的实例元数据、项目配置文件与隧道令牌），三个 AWS 文件指向宿主的文件，凭证文件与 BOTO_CONFIG 里各有一份密钥。"""
+    端点覆盖、region、打开的实例元数据、项目配置文件、隧道令牌与生产代码读的别的设置），三个 AWS 文件指向宿主的文件，凭证文件与
+    BOTO_CONFIG 里各有一份密钥。"""
     host = tmp_path / "host"
     host.mkdir()
     (host / "credentials").write_text("[host]\naws_access_key_id = AKIAHOSTFILE\naws_secret_access_key = s\n", encoding="utf-8")
     (host / "config").write_text("[profile host]\nregion = eu-west-1\n", encoding="utf-8")
     (host / "boto").write_text("[Credentials]\naws_access_key_id = AKIAHOSTBOTO\naws_secret_access_key = s\n", encoding="utf-8")
     (host / "token").write_text("host-web-identity-token", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "BOTO_", "GHERKAI_", "NGROK_"))}
-    return {**env, "AWS_PROFILE": "host", "AWS_DEFAULT_PROFILE": "host", "AWS_ACCESS_KEY_ID": "AKIAHOSTENV", "AWS_SECRET_ACCESS_KEY": "s",
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "BOTO_", "GHERKAI_", "NGROK_")) and k not in _HOST_SETTINGS}
+    return {**env, **_HOST_PRODUCTION_SETTINGS, "AWS_PROFILE": "host", "AWS_DEFAULT_PROFILE": "host", "AWS_ACCESS_KEY_ID": "AKIAHOSTENV", "AWS_SECRET_ACCESS_KEY": "s",
             "AWS_SESSION_TOKEN": "host-session", "AWS_SECURITY_TOKEN": "host-security",
             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/host", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "http://127.0.0.1:1/host",
             "AWS_CONTAINER_AUTHORIZATION_TOKEN": "host-authorization", "AWS_WEB_IDENTITY_TOKEN_FILE": str(host / "token"),
@@ -610,12 +646,13 @@ def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
 
 
 def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
-    """在仓库的测试装置的副本里（各包的 conftest.py、共用的 _test_environment.py 与 cli 的 conftest 导入的 _fake_worker.py），于
-    package_tests 这个测试目录下执行一次探针，返回它记下的内容。"""
+    """在仓库的测试装置的副本里（各包的 conftest.py、共用的 _test_environment.py 与它导入的 _exits.py、cli 的 conftest 导入的
+    _fake_worker.py），于 package_tests 这个测试目录下执行一次探针，返回它记下的内容。"""
     import subprocess
 
     mirror = tmp_path / "mirror"
-    for rel in [f"{d}/conftest.py" for d in _PACKAGE_TESTS] + ["cli/tests/_test_environment.py", "cli/tests/_fake_worker.py"]:
+    for rel in [f"{d}/conftest.py" for d in _PACKAGE_TESTS] + ["cli/tests/_test_environment.py", "cli/tests/_exits.py",
+                                                                "cli/tests/_fake_worker.py"]:
         (mirror / rel).parent.mkdir(parents=True, exist_ok=True)
         (mirror / rel).write_bytes((_REPO / rel).read_bytes())
     probe = mirror / package_tests / "test_probe.py"
@@ -631,11 +668,14 @@ def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]) -> dict:
 @pytest.mark.parametrize("package_tests", _PACKAGE_TESTS)
 def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_real_credentials(tmp_path, package_tests):
     """执行测试的机器设了 AWS 的各种凭证来源（环境变量里的密钥、profile 名、容器与 web identity 凭证、端点覆盖，凭证文件与 BOTO_CONFIG
-    里的密钥）、region、打开的实例元数据、项目配置文件与隧道令牌：各包的测试目录下，用例开始时看到的都是同一份环境：凭证类变量都不在，
-    AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是 us-east-1、AWS_DEFAULT_REGION 不在（SDK 只读后者，
-    不给 region 时取不到），项目配置文件与隧道令牌的变量都不在，凭证链取不到宿主的任何凭证；有命令行渲染层的包关色、表格不按终端取宽。
-    core 的测试另由它自己的夹具盖上 moto 用的假凭证（testing）与 AWS_DEFAULT_REGION（us-east-1），这是用例自己摆的输入，不是宿主的设置。"""
-    got = _probed(tmp_path, package_tests, _host_with_credentials(tmp_path))
+    里的密钥）、region、打开的实例元数据、项目配置文件、隧道令牌与生产代码读的别的设置：各包的测试目录下，用例开始时看到的都是同一份
+    环境：凭证类变量都不在，AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是 us-east-1、AWS_DEFAULT_REGION
+    不在（SDK 只读后者，不给 region 时取不到），项目配置文件、隧道令牌与别的设置的变量都不在，凭证链取不到宿主的任何凭证；有命令行渲染层
+    的包关色、表格不按终端取宽；前一条用例留下的 logger 状态复原成缺省（没有处理器、级别不设、向上传播），能力自述的缓存是空的。core 的
+    测试另由它自己的夹具盖上 moto 用的假凭证（testing）与 AWS_DEFAULT_REGION（us-east-1），这是用例自己摆的输入，不是宿主的设置。"""
+    host = _host_with_credentials(tmp_path)
+    assert [key for key in _HOST_SETTINGS if key not in host] == []   # 布置的前提：宿主设了列出的每一项
+    got = _probed(tmp_path, package_tests, host)
     fake = package_tests == "core/tests"
     assert got == {
         "env": {"AWS_PROFILE": None, "AWS_DEFAULT_PROFILE": None, "AWS_ACCESS_KEY_ID": "testing" if fake else None,
@@ -644,6 +684,12 @@ def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_re
                 "AWS_CONTAINER_CREDENTIALS_FULL_URI": None, "AWS_CONTAINER_AUTHORIZATION_TOKEN": None,
                 "AWS_WEB_IDENTITY_TOKEN_FILE": None, "AWS_ROLE_ARN": None, "AWS_ROLE_SESSION_NAME": None, "AWS_ENDPOINT_URL": None,
                 "AWS_CREDENTIAL_FILE": None, "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1" if fake else None,
-                "AWS_EC2_METADATA_DISABLED": "true", "GHERKAI_CONFIG": None, "NGROK_AUTHTOKEN": None},
+                "AWS_EC2_METADATA_DISABLED": "true", "GHERKAI_CONFIG": None, "NGROK_AUTHTOKEN": None, "GHERKAI_STEPS_DIR": None,
+                "GHERKAI_WORKER_NOVAACT_CMD": None, "GHERKAI_WORKER_MIDSCENE_CWD": None, "NOVA_ACT_TIMEOUT_S": None,
+                "GHERKAI_ANDROID_DEVICE_ARN": None, "GHERKAI_IOS_DEVICE_ARN": None, "GHERKAI_DEVICE_FARM_PROJECT_ARN": None,
+                "GHERKAI_APP_BUCKET": None, "AWS_RESOURCE_PREFIX": None, "GHERKAI_CONTAINER_ENGINE": None, "GHERKAI_LAMBDA_ASSET_DIR": None,
+                "CDK_DEFAULT_ACCOUNT": None, "CDK_DEFAULT_REGION": None, "XDG_CACHE_HOME": None, "NO_COLOR": None, "FORCE_COLOR": None,
+                "TERM": None},
         "files": {"AWS_CONFIG_FILE": "", "AWS_SHARED_CREDENTIALS_FILE": "", "BOTO_CONFIG": ""},
-        "access_key": "testing" if fake else None, "region": "us-east-1" if fake else None, "presentation": [False, 100_000]}
+        "access_key": "testing" if fake else None, "region": "us-east-1" if fake else None, "presentation": [False, 100_000],
+        "logger": [0, 0, True], "cache": {}}

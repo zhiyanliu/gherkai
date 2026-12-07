@@ -1,16 +1,22 @@
-"""`_exits.py` 里各个辅助自身的用例：每个辅助取回的是整份出口，少取一个输出流、丢掉或筛掉一行、合并两格、弄错层级，这里的用例都会失败。
-表格与树用 `textui` 实际渲染出的文字来解析（各种宽度、折行列、全角字符、空表、多行标签）。
+"""`_exits.py` 里各个辅助自身的用例，与各包共用的测试环境（`_test_environment.py`）的用例：每个辅助取回的是整份出口，少取一个输出流、
+丢掉或筛掉一行、合并两格、弄错层级，这里的用例都会失败。表格与树用 `textui` 实际渲染出的文字来解析（各种宽度、折行列、全角字符、空表、
+多行标签）。
 
-`cli_exit` 与 `lambda_exit` 的用例让一段受控的代码在入口里执行（命令行一侧经 `_command` 换掉一条子命令的处理函数，Lambda 一侧就是给出的
-handler），一种输出途径一条用例；对照用例挑不需要替身的命令，同一个输入分别起真实的命令行子进程与经 `cli_exit` 执行，整份出口逐项相同。"""
+`cli_exit`、`lambda_exit` 与 `call_exit` 的用例让一段受控的代码在入口里执行（命令行一侧经 `_command` 换掉一条子命令的处理函数，Lambda
+与函数一侧就是给出的 handler 与函数），一种输出途径一条用例；对照用例挑不需要替身的命令，同一个输入分别起真实的命令行子进程与经
+`cli_exit` 执行，整份出口逐项相同。"""
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import enum
+import importlib
+import io
 import json
 import logging
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -18,7 +24,9 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
+from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import NamedTuple
 
 import pytest
@@ -28,10 +36,13 @@ from gherkai_runtime import compose, textui
 from gherkai_runtime.textui import TreeNode, render_table, render_tree
 
 from _inline_children import inline_children  # noqa: F401 —— 夹具：本机 submit 启动的后台推进进程在线程里执行
-from _exits import (AwsRequest, DescriptorRelativeOperation, Dir, Exit, File, FileOp, LambdaExit, Link, Logged, Other, Raised, Spawn,
-                    SpawnRefused, StreamLayer, Table, Tree, WorkerExit, aws_requests, cli_exit, file_ops, installed_as, json_doc,
-                    json_lines, lambda_exit, logging_without_test_handlers, novaact_worker_exit, outcome, parse_output, parse_table,
-                    parse_tree, process_exit, spawns, tree, typed, worker_env, written_so_far)
+from _exits import (AwsRequest, CallExit, DescriptorRelativeOperation, Dir, Exit, File, FileOp, LambdaExit, Link, Logged, Other, Raised,
+                    Spawn, SpawnRefused, StreamLayer, Table, Tree, WorkerExit, aws_requests, call_exit, cli_exit, file_ops, installed_as,
+                    json_doc, json_lines, lambda_exit, logging_without_test_handlers, main_exit, matching, matching_text,
+                    novaact_worker_exit, outcome, parse_output, parse_table, parse_tree, process_exit, spawns, tree, typed, worker_env,
+                    written_so_far)
+from _exits import _is_test_log_handler, _loggers  # 各执行入口认测试框架处理器与列出 logger 的同一份判定
+from _test_environment import AWS_FIXED, ENVIRONMENT_KEPT, PRODUCTION_SETTINGS, logging_state_restored, module_caches_cleared
 
 
 # ── 导入 ──────────────────────────────────────────────────────────────────────
@@ -365,15 +376,15 @@ def test_cli_exit_fails_the_test_when_ctrl_c_leaves_the_entry(monkeypatch, capsy
 
 
 def _process_state() -> tuple:
-    """这个测试进程里辅助会动到的东西：三个描述符指向的文件，三个标准流对象，各 logger 上的处理器与根 logger 的级别，警告过滤器与
-    显示警告的函数，线程里没有处理的异常与无处可抛的异常的两个钩子。"""
+    """这个测试进程里辅助会动到的东西：三个描述符指向的文件，三个标准流对象，`sys.argv`（命令行一类入口在执行期间设成真实进程的那一份），
+    各 logger 上的处理器（辅助摘下又挂回测试框架的处理器，复原根 logger 的处理器）与根 logger 的级别，警告过滤器与显示警告的函数，线程里
+    没有处理的异常与无处可抛的异常的两个钩子。"""
     def fd(n: int) -> tuple:
         st = os.fstat(n)
         return st.st_dev, st.st_ino
 
-    loggers = [logging.getLogger(), *(lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger))]
-    return ((fd(0), fd(1), fd(2)), (sys.stdin, sys.stdout, sys.stderr),
-            {lg.name: list(lg.handlers) for lg in loggers if lg.handlers}, logging.getLogger().level,
+    return ((fd(0), fd(1), fd(2)), (sys.stdin, sys.stdout, sys.stderr), list(sys.argv),
+            {lg.name: list(lg.handlers) for lg in _loggers() if lg.handlers}, logging.getLogger().level,
             list(warnings.filters), warnings.showwarning, threading.excepthook, sys.unraisablehook)
 
 
@@ -395,16 +406,20 @@ _ENDINGS = {"returns": lambda: 0, "raises": _end_with_key_error, "exits": lambda
 
 
 @contextlib.contextmanager
-def _descriptor_0_on_a_file_of_its_own(tmp_path):
-    """布置输入：执行之前把测试进程的描述符 0 接到一个单独的文件上。测试框架原先接在描述符 0 上的是空设备，辅助不给 stdin 时接上的也是
-    空设备，两者在 `_process_state` 里分不出；接上单独的文件之后，描述符 0 没有复原看得出来。块结束时接回原来的。"""
+def _a_process_state_of_its_own(tmp_path):
+    """布置输入：执行之前把测试进程的描述符 0 接到一个单独的文件上，`sys.argv` 换成这条用例独有的一份。测试框架原先接在描述符 0 上的是
+    空设备，辅助不给 stdin 时接上的也是空设备；命令行一类入口执行期间设下的 `sys.argv`，也可能恰与之前的用例执行同一条命令时留下的相同。
+    这两项在 `_process_state` 里因此看不出复原了没有；换成独有的之后看得出来。块结束时都换回原来的。"""
     path = tmp_path / "descriptor-0"
     path.write_bytes(b"")
     saved, fd = os.dup(0), os.open(path, os.O_RDONLY)
+    saved_argv = sys.argv
     try:
         os.dup2(fd, 0)
+        sys.argv = ["执行之前的 argv", str(tmp_path)]
         yield
     finally:
+        sys.argv = saved_argv
         os.dup2(saved, 0)
         os.close(saved)
         os.close(fd)
@@ -414,9 +429,10 @@ def _descriptor_0_on_a_file_of_its_own(tmp_path):
 @pytest.mark.parametrize("ending", list(_ENDINGS))
 def test_cli_exit_restores_what_it_changed_however_the_command_ends(monkeypatch, tmp_path, ending, stdin):
     """命令调用过 basicConfig、写过两条流之后，以返回、抛出异常、SystemExit、写出警告（用例失败）、Ctrl-C（用例失败）结束，给与不给
-    标准输入：执行之后三个描述符、三个标准流对象、各 logger 的处理器与根 logger 的级别、警告过滤器与两个钩子都与执行之前相同。"""
+    标准输入：执行之后三个描述符、三个标准流对象、`sys.argv`、根 logger 的处理器与级别（命令只动了根 logger）、测试框架挂在各 logger 上的
+    处理器、警告过滤器与两个钩子都与执行之前相同。别的 logger 上命令留下的状态辅助不复原（见 `_exits.py` 模块头）。"""
     _command(monkeypatch, _basic_config_then(_ENDINGS[ending]))
-    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+    with _a_process_state_of_its_own(tmp_path):
         before = _process_state()
         try:
             cli_exit(_ENTRY, stdin=stdin)
@@ -450,11 +466,11 @@ def _enter_logging_block() -> None:
 
 # 后进入的一方：各改测试进程状态的辅助各一次
 _ENTERING = {"cli_exit": lambda: cli_exit(["--help"]), "lambda_exit": lambda: lambda_exit(print, "后进入的"),
-             "logging_without_test_handlers": _enter_logging_block}
+             "call_exit": lambda: call_exit(print, "后进入的"), "logging_without_test_handlers": _enter_logging_block}
 
 
 def _first_one(helper: str, monkeypatch):
-    """先进入的一方怎样执行停住的 body，与它结束之后的结果：cli_exit 与 lambda_exit 是取回的出口，日志的块是 body 的返回值。"""
+    """先进入的一方怎样执行停住的 body，与它结束之后的结果：cli_exit、lambda_exit 与 call_exit 是取回的出口，日志的块是 body 的返回值。"""
     if helper == "cli_exit":
         def run(body):
             _command(monkeypatch, body)
@@ -462,6 +478,8 @@ def _first_one(helper: str, monkeypatch):
         return run, Exit(0, "先进入的输出\n放行之后\n", "")
     if helper == "lambda_exit":
         return lambda_exit, LambdaExit(0, ["先进入的输出", "放行之后"], [], [])
+    if helper == "call_exit":
+        return call_exit, CallExit(0, "先进入的输出\n放行之后\n", "")
     return _in_logging_block, 0
 
 
@@ -495,14 +513,14 @@ def test_a_helper_that_changes_the_process_refuses_to_start_while_another_thread
     """另一个线程里的一次执行（或单独使用的日志的块）停在中途时进入：抛出 RuntimeError、不动任何状态，先进入的那一方照常结束、取回自己的
     整份出口，两方都结束之后进程的状态与之前相同。"""
     run_first, first_result = _first_one(first, monkeypatch)
-    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+    with _a_process_state_of_its_own(tmp_path):
         before = _process_state()
         got = _held_in_another_thread(run_first, lambda: outcome(_ENTERING[entering]))
         after = _process_state()
     assert (got, after) == ((Raised(RuntimeError, _overlapping(entering, first)), first_result), before)
 
 
-@pytest.mark.parametrize("inner", ["cli_exit", "lambda_exit"])
+@pytest.mark.parametrize("inner", ["cli_exit", "lambda_exit", "call_exit"])
 def test_cli_exit_refuses_to_start_another_execution_inside_one_in_the_same_thread(monkeypatch, inner):
     """命令执行之中在同一个线程里再开始一次执行：同样抛出 RuntimeError，外面那一次照常取回出口。"""
     got = []
@@ -635,7 +653,7 @@ def test_written_so_far_raises_when_a_stream_is_not_utf_8(monkeypatch, stream):
 def test_written_so_far_outside_an_execution_says_where_it_works(where):
     """不在执行期间（什么都没有进入，或只在单独使用的日志的块里）调用即抛出。"""
     call = written_so_far if where == "outside-everything" else lambda: _in_logging_block(written_so_far)
-    assert outcome(call) == Raised(RuntimeError, "written_so_far 只在 cli_exit 或 lambda_exit 执行期间可用")
+    assert outcome(call) == Raised(RuntimeError, "written_so_far 只在 cli_exit、main_exit、lambda_exit 或 call_exit 执行期间可用")
 
 
 def test_logging_without_test_handlers_lets_records_reach_stderr_and_restores_the_handlers(capsys):
@@ -884,6 +902,26 @@ def test_cli_exit_matches_a_real_cli_process_on_plan(as_a_process, fake_workers,
     _same(as_a_process(["plan", str(feature)]))
 
 
+@pytest.mark.parametrize("argv, error", [
+    (["list-runs", "--no-such-option"], r"gherkai: error: unrecognized arguments: --no-such-option"),
+    (["no-such-command"], r"gherkai: error: argument \{[^}]*\}: invalid choice: 'no-such-command' \(choose from [^)]*\)"),
+], ids=["unknown-option", "unknown-command"])
+def test_cli_exit_matches_a_real_cli_process_on_what_argparse_rejects(as_a_process, argv, error):
+    """argparse 拒绝的命令行（不存在的选项、不存在的子命令）：两种取法都以 2 结束，标准错误是用法与那一句报错。用法与可选的子命令随子命令的
+    增减而变，按要素比。"""
+    real = _same(as_a_process(argv))
+    assert typed(real) == Exit(2, "", matching_text(r"usage: gherkai (?s:.*)\n" + error + r"\n"))
+
+
+@pytest.mark.real_filesystem
+def test_cli_exit_matches_a_real_cli_process_on_a_run_that_is_not_in_the_report_dir(as_a_process, tmp_path):
+    """本机报告目录上查看一个不存在的 run。"""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    real = _same(as_a_process(["status", "20300101T000000Z-ffffff", "--report-dir", str(reports)]))
+    assert real == Exit(2, "", "未找到 run：20300101T000000Z-ffffff（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")
+
+
 # ── 公开函数与 Lambda ────────────────────────────────────────────────────────
 
 class _Narrower(ValueError):
@@ -1052,7 +1090,7 @@ def test_lambda_exit_fails_the_test_when_ctrl_c_leaves_the_handler(capsys):
 
 @pytest.mark.parametrize("ending", list(_ENDINGS))
 def test_lambda_exit_restores_what_it_changed_however_the_handler_ends(tmp_path, ending):
-    with _descriptor_0_on_a_file_of_its_own(tmp_path):
+    with _a_process_state_of_its_own(tmp_path):
         before = _process_state()
         try:
             lambda_exit(_basic_config_then(_ENDINGS[ending]))
@@ -1060,6 +1098,351 @@ def test_lambda_exit_restores_what_it_changed_however_the_handler_ends(tmp_path,
             pass
         after = _process_state()
     assert after == before
+
+
+# ── 函数入口 ──────────────────────────────────────────────────────────────────
+
+def test_call_exit_takes_the_value_and_both_whole_streams_of_this_call_only():
+    """返回值、整个标准输出与整个标准错误各自取回，两条流是整份文字、不切行；调用之前写出的不计入；沿 logger 链找不到处理器的 WARNING
+    照真实进程的缺省规则写到标准错误，不另记。"""
+    def fn(a, *, b):
+        print("第一行")
+        print("")
+        sys.stderr.write("说明一\n说明二")
+        logging.getLogger("gherkai_core.test_exits").warning("重试第 %d 次", 1)
+        print("末行没有换行", end="")
+        return a + b
+
+    print("准备阶段的输出")
+    sys.stderr.write("准备阶段的说明\n")
+    assert call_exit(fn, 1, b=2) == CallExit(3, "第一行\n\n末行没有换行", "说明一\n说明二重试第 1 次\n")
+
+
+def test_call_exit_records_an_exception_as_raised_with_its_error_and_keeps_what_was_written_before_it():
+    error = KeyError("x")
+
+    def fn():
+        print("抛出之前")
+        sys.stderr.write("说明\n")
+        raise error
+
+    got = call_exit(fn)
+    assert (got, got.value.error is error) == (CallExit(Raised(KeyError, "'x'"), "抛出之前\n", "说明\n"), True)
+
+
+def test_call_exit_lets_system_exit_through_without_turning_it_into_an_exit_code(capsys):
+    """SystemExit 不折成退出码（那是命令行入口的规则），与别的不是 Exception 的 BaseException 一样照常抛出；至此的两条流写回测试进程。"""
+    def run():
+        try:
+            call_exit(_writes_then(sys.exit, 3))
+        except SystemExit as exc:
+            return exc.code
+        return None
+
+    assert (run(), capsys.readouterr()) == (3, _BEFORE)
+
+
+def test_call_exit_fails_the_test_on_every_output_on_the_three_routes_in_order(capsys):
+    def fn():
+        _drop_one()
+        _warn_runtime()
+        _thread(_raise_in_thread, "试验线程")
+        return 0
+
+    assert (_failure(call_exit, _writes_then(fn)), capsys.readouterr()) == (_routes_failure(
+        "call_exit",
+        f"无处可抛的异常 RuntimeError: 析构时的错（Exception ignored in: {_RaisesOnDelete.__del__!r}；出处 "
+        f"{__file__}:{_line_of(_RaisesOnDelete.__del__)}）",
+        f"警告 RuntimeWarning: 相反的提示（出处 {__file__}:{_line_of(_warn_runtime)}）",
+        f"线程 试验线程 里没有处理的异常 ValueError: 线程里的错（出处 {__file__}:{_line_of(_raise_in_thread)}）",
+    ), _BEFORE)
+
+
+def test_call_exit_fails_the_test_when_ctrl_c_leaves_the_function(capsys):
+    assert (_failure(call_exit, _writes_then(_end_with_interrupt)), capsys.readouterr()) == (
+        _interrupt_failure("call_exit", *_BEFORE), _BEFORE)
+
+
+@pytest.mark.parametrize("ending", list(_ENDINGS))
+def test_call_exit_restores_what_it_changed_however_the_function_ends(tmp_path, ending):
+    with _a_process_state_of_its_own(tmp_path):
+        before = _process_state()
+        try:
+            call_exit(_basic_config_then(_ENDINGS[ending]))
+        except (SystemExit, pytest.fail.Exception):
+            pass
+        after = _process_state()
+    assert after == before
+
+
+@pytest.mark.parametrize("call, expected", [
+    (lambda: call_exit("print"), "call_exit 的第一个参数须是可调用的函数，给出的是 'print'"),
+    (lambda: main_exit("main", []), "main_exit 的入口须是可调用的 main 函数，给出的是 'main'"),
+    (lambda: main_exit(len, []), "main_exit 的入口须是定义在某个脚本文件里的 main 函数（执行期间 sys.argv[0] 是那个文件），"
+                                 "<built-in function len> 取不到所在的文件"),
+], ids=["call-exit-not-callable", "main-exit-not-callable", "main-exit-not-in-a-file"])
+def test_a_function_entry_refuses_what_it_cannot_call_as_its_entry(call, expected):
+    assert outcome(call) == Raised(TypeError, expected)
+
+
+def _tool_main(argv: list[str]) -> object:
+    """布置输入：一个仓库 `tools/` 下脚本形态的 main：argparse 读参数，读标准输入、两条流各写一行，按 --end 以返回整数、返回文字或
+    SystemExit 结束。"""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="tool.py")
+    parser.add_argument("--end", choices=["0", "3", "text", "exit-4"], required=True)
+    ns = parser.parse_args(argv)
+    print(f"读到 {sys.stdin.read()!r}")
+    sys.stderr.write("说明\n")
+    if ns.end == "text":
+        return "没有完成"
+    if ns.end == "exit-4":
+        raise SystemExit(4)
+    return int(ns.end)
+
+
+@pytest.mark.parametrize("argv, stdin, expected", [
+    (["--end", "0"], None, Exit(0, "读到 ''\n", "说明\n")),
+    (["--end", "3"], "输入\n第二行".encode(), Exit(3, "读到 '输入\\n第二行'\n", "说明\n")),
+    (["--end", "text"], None, Exit(1, "读到 ''\n", "说明\n没有完成\n")),
+    (["--end", "exit-4"], None, Exit(4, "读到 ''\n", "说明\n")),
+    (["--bad"], None, Exit(2, "", "usage: tool.py [-h] --end {0,3,text,exit-4}\ntool.py: error: the following arguments are required: "
+                                  "--end\n")),
+], ids=["returns-0", "returns-3-with-stdin", "returns-text", "system-exit", "argparse-error"])
+def test_main_exit_turns_what_the_main_ends_with_into_the_exit_of_a_real_process(argv, stdin, expected):
+    """返回值与 SystemExit 按 `sys.exit(main(argv))` 的规则折成退出码：整数原样，文字写到标准错误、退出码 1，argparse 报错以 2 结束；
+    给了 stdin 时 main 从标准输入读到这些字节。"""
+    assert main_exit(_tool_main, argv, stdin=stdin) == expected
+
+
+def _script_main_without_a_prog(argv: list[str]) -> int:
+    """布置输入：一个不给 prog 的脚本形态的 main（argparse 取 `sys.argv[0]` 的文件名作程序名），要一个位置参数，读到之后写出 `sys.argv`
+    除去第一项的部分。"""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("results")
+    parser.parse_args(argv)
+    print(sys.argv[1:])
+    return 0
+
+
+@pytest.mark.parametrize("argv, expected", [
+    ([], Exit(2, "", "usage: test_exits.py [-h] results\ntest_exits.py: error: the following arguments are required: results\n")),
+    (["results.jsonl"], Exit(0, "['results.jsonl']\n", "")),
+], ids=["argparse-error-names-the-script", "sys-argv-holds-the-arguments"])
+def test_main_exit_gives_the_main_the_sys_argv_of_a_real_process(argv, expected):
+    """执行期间 `sys.argv` 是 main 所在的脚本文件与 argv：不给 prog 的 argparse 在用法与报错里写的程序名是脚本的文件名，与真实进程
+    `python test_exits.py …` 相同。"""
+    assert main_exit(_script_main_without_a_prog, argv) == expected
+
+
+def _tool_main_without_parameters() -> object:
+    """布置输入：不带参数、自己读 `sys.argv` 的入口（Nova Act worker 的 `run_scope.main` 是这种形态）：先写出 `sys.argv[1:]`，再照
+    `_tool_main` 读参数与标准输入、按 --end 结束。"""
+    print(sys.argv[1:])
+    return _tool_main(sys.argv[1:])
+
+
+@pytest.mark.parametrize("argv, stdin, expected", [
+    (["--end", "0"], None, Exit(0, "['--end', '0']\n读到 ''\n", "说明\n")),
+    (["--end", "3"], "输入\n第二行".encode(), Exit(3, "['--end', '3']\n读到 '输入\\n第二行'\n", "说明\n")),
+    (["--end", "text"], None, Exit(1, "['--end', 'text']\n读到 ''\n", "说明\n没有完成\n")),
+    (["--end", "exit-4"], None, Exit(4, "['--end', 'exit-4']\n读到 ''\n", "说明\n")),
+    (["--bad"], None, Exit(2, "['--bad']\n", "usage: tool.py [-h] --end {0,3,text,exit-4}\ntool.py: error: the following arguments "
+                                             "are required: --end\n")),
+], ids=["returns-0", "returns-3-with-stdin", "returns-text", "system-exit", "argparse-error"])
+def test_main_exit_calls_an_entry_without_parameters_with_the_argv_in_sys_argv(argv, stdin, expected):
+    """不带参数的入口由 `main()` 进入：它读到的 `sys.argv[1:]` 就是给出的 argv，标准输入、返回值与 SystemExit 的折算与 `main(argv)`
+    形态的入口相同（同一组输入见 `test_main_exit_turns_what_the_main_ends_with_into_the_exit_of_a_real_process`）。"""
+    assert main_exit(_tool_main_without_parameters, argv, stdin=stdin) == expected
+
+
+def _argv_given(*args: object, **kwargs: object) -> int:
+    """布置输入：写出收到的位置参数与关键字参数，以 0 结束。"""
+    print(args, kwargs)
+    return 0
+
+
+def _keyword_only_main(*, verbose: bool = False) -> int:
+    """布置输入：只有仅限关键字的参数的入口：写出 `sys.argv[1:]` 与 verbose。"""
+    print(sys.argv[1:], verbose)
+    return 0
+
+
+def _keywords_main(**options: object) -> int:
+    """布置输入：只收 `**kwargs` 的入口：写出 `sys.argv[1:]` 与收到的关键字参数。"""
+    print(sys.argv[1:], options)
+    return 0
+
+
+def _defaulted_argv_main(argv: list[str] | None = None) -> int:
+    """布置输入：`tools/` 下常见的 `main(argv=None)`：写出收到的 argv。"""
+    print(argv)
+    return 0
+
+
+def _unreadable_signature_main(*args: object) -> int:
+    """布置输入：签名取不到的入口（`__signature__` 是一个不是签名的对象，`inspect.signature` 抛出 TypeError）：写出收到的位置参数。"""
+    print(args)
+    return 0
+
+
+_unreadable_signature_main.__signature__ = object()
+
+
+@pytest.mark.parametrize("main, expected", [
+    (_argv_given, Exit(0, "(['a', 'b'],) {}\n", "")),
+    (_defaulted_argv_main, Exit(0, "['a', 'b']\n", "")),
+    (_keyword_only_main, Exit(0, "['a', 'b'] False\n", "")),
+    (_keywords_main, Exit(0, "['a', 'b'] {}\n", "")),
+    (_unreadable_signature_main, Exit(0, "(['a', 'b'],)\n", "")),
+], ids=["star-args-is-given-argv", "defaulted-argv-is-given-argv", "keyword-only-is-called-without-arguments",
+        "star-star-kwargs-is-called-without-arguments", "unreadable-signature-is-given-argv"])
+def test_main_exit_calls_the_entry_with_or_without_argv_by_its_signature(main, expected):
+    """收位置参数的入口（`*args`、带缺省值的 argv）收到 argv 的列表；不收的（只有仅限关键字的参数、只有 `**kwargs`）不带参数调用，从
+    `sys.argv` 读；取不到签名的按收处理。"""
+    assert main_exit(main, ["a", "b"]) == expected
+
+
+# ── 抛出的异常与它的本体 ──────────────────────────────────────────────────────
+
+class _WithField(Exception):
+    def __init__(self, what: str) -> None:
+        super().__init__(f"读不出 {what}")
+        self.what = what
+
+
+def _raise_from(exc, cause):
+    raise exc from cause
+
+
+def test_raised_equals_by_its_exact_type_and_sentence_whatever_error_it_holds():
+    """取回的 `Raised` 带着两个不同的异常对象，与写出的期望（不带本体）、与彼此都相等；类型或整句不同即不等。"""
+    got, again = outcome(_raise, ValueError("同一句")), outcome(_raise, ValueError("同一句"))
+    assert [got == Raised(ValueError, "同一句"), got == again, got.error is again.error, got.error is None,
+            got == Raised(ValueError, "另一句"), got == Raised(_Narrower, "同一句")] == [True, True, False, False, False, False]
+
+
+def test_raised_shows_only_its_type_and_sentence():
+    assert repr(outcome(_raise, ValueError("同一句"))) == "Raised(type=<class 'ValueError'>, message='同一句')"
+
+
+def test_raised_gives_the_fields_of_the_exception_it_holds():
+    got = outcome(_raise, _WithField("run_meta.json"))
+    assert (got, got.error.what) == (Raised(_WithField, "读不出 run_meta.json"), "run_meta.json")
+
+
+def test_raised_gives_the_cause_of_the_exception_it_holds():
+    got = outcome(_raise_from, RuntimeError("外层"), OSError("里层"))
+    assert (got, Raised.of(got.error.__cause__)) == (Raised(RuntimeError, "外层"), Raised(OSError, "里层"))
+
+
+def _writes_half_then_fails(path) -> None:
+    """布置输入：不用 with 打开一个文件、写一行之后失败；文件在这一帧的局部变量释放时才冲出、关闭。"""
+    log = open(path, "w", encoding="utf-8")
+    log.write("写了一半\n")
+    raise OSError("写到一半失败")
+
+
+def _fails_with_a_cause(path) -> None:
+    try:
+        _writes_half_then_fails(path)
+    except OSError as exc:
+        cause = exc
+    raise RuntimeError("报告没有写完") from cause
+
+
+def _fails_while_handling_another(path) -> None:
+    try:
+        _writes_half_then_fails(path)
+    except OSError:
+        raise RuntimeError("报告没有写完")
+
+
+def _fails_in_a_group(path) -> None:
+    try:
+        _writes_half_then_fails(path)
+    except OSError as exc:
+        inner = exc
+    raise ExceptionGroup("几处失败", [inner])
+
+
+@pytest.mark.parametrize("fn, expected", [
+    (_writes_half_then_fails, Raised(OSError, "写到一半失败")),
+    (_fails_with_a_cause, Raised(RuntimeError, "报告没有写完")),
+    (_fails_while_handling_another, Raised(RuntimeError, "报告没有写完")),
+    (_fails_in_a_group, Raised(ExceptionGroup, "几处失败 (1 sub-exception)")),
+], ids=["in-the-failed-function", "in-the-traceback-of-the-cause", "in-the-traceback-of-the-context", "inside-an-exception-group"])
+def test_outcome_lets_go_of_what_the_failed_frames_held(tmp_path, fn, expected):
+    """取回的 `Raised` 留着异常对象，失败的那几帧（含起因、上下文与异常组里各个异常的回溯里的）持有的文件照样在取回时冲出、关闭，与真实
+    进程丢下异常时相同。"""
+    got = outcome(fn, tmp_path / "partial.log")
+    assert (got, tree(tmp_path)) == (expected, {".": Dir(), "partial.log": File("写了一半\n".encode())})
+
+
+def _fails_holding_one_that_raises_on_delete() -> None:
+    held = _RaisesOnDelete()  # noqa: F841 —— 布置：这一帧的局部变量释放时执行它的终结器
+    raise ValueError("处理失败")
+
+
+def _handler_failing_holding_one_that_raises_on_delete(event, context) -> None:
+    _fails_holding_one_that_raises_on_delete()
+
+
+_FINALIZER_FAILURE = (f"无处可抛的异常 RuntimeError: 析构时的错（Exception ignored in: {_RaisesOnDelete.__del__!r}；出处 "
+                      f"{__file__}:{_line_of(_RaisesOnDelete.__del__)}）")
+
+
+@pytest.mark.parametrize("helper, call", [
+    ("call_exit", lambda: call_exit(_fails_holding_one_that_raises_on_delete)),
+    ("lambda_exit", lambda: lambda_exit(_handler_failing_holding_one_that_raises_on_delete, {}, None)),
+], ids=["call_exit", "lambda_exit"])
+def test_an_entry_that_records_the_exception_sees_the_finalizers_of_the_failed_frames(helper, call):
+    """函数抛出、辅助把异常记为 `Raised` 时，失败的那一帧的局部变量在执行期间释放：它的终结器抛出的无处可抛的异常照样让用例失败。"""
+    assert _failure(call) == _routes_failure(helper, _FINALIZER_FAILURE)
+
+
+def test_lambda_exit_lets_go_of_what_the_frames_of_a_logged_exception_held(tmp_path):
+    """handler 记下一条带异常的日志、离开 except 块之后再读那个文件：异常回溯里失败的那一帧持有的文件已经冲出，读到写了的那一行，与真实
+    进程相同；日志记录照样带着那个异常。"""
+    def handler(event, context):
+        try:
+            _writes_half_then_fails(event["path"])
+        except OSError:
+            logging.getLogger("gherkai_core.test_exits").warning("报告没有写完", exc_info=True)
+        return Path(event["path"]).read_bytes().decode("utf-8")
+
+    assert lambda_exit(handler, {"path": str(tmp_path / "partial.log")}, None) == LambdaExit(
+        "写了一半\n", [], [], [Logged("WARNING", "报告没有写完", Raised(OSError, "写到一半失败"))])
+
+
+def test_lambda_exit_and_its_log_records_hold_the_exceptions_too():
+    logged, raised = OSError("拒绝访问"), RuntimeError("这条记录处理失败")
+
+    def handler(event, context):
+        try:
+            raise logged
+        except OSError:
+            logging.getLogger("gherkai_core.test_exits").warning("报告没有生成", exc_info=True)
+        raise raised
+
+    got = lambda_exit(handler, {}, None)
+    assert (got, got.value.error is raised, got.logged[0].exc.error is logged) == (
+        LambdaExit(Raised(RuntimeError, "这条记录处理失败"), [], [], [Logged("WARNING", "报告没有生成", Raised(OSError, "拒绝访问"))]),
+        True, True)
+
+
+def test_typed_compares_a_raised_by_its_exact_type_and_sentence_only():
+    got = outcome(_raise, ValueError("同一句"))
+    assert [typed(got) == typed(Raised(ValueError, "同一句")), typed(got) == typed(outcome(_raise, ValueError("同一句"))),
+            typed([got]) == [Raised(ValueError, "同一句")], typed(got) == typed(Raised(_Narrower, "同一句")),
+            typed(got) == typed(Raised(ValueError, "另一句"))] == [True, True, True, False, False]
+
+
+def test_raised_of_refuses_what_is_not_an_exception():
+    assert outcome(Raised.of, "错") == Raised(TypeError, "Raised.of 收的是异常对象，给出的是 '错'")
 
 
 # ── worker 子进程 ────────────────────────────────────────────────────────────
@@ -1294,6 +1677,82 @@ def test_json_lines_rejects_what_is_not_one_json_value_per_line(text, message):
 def test_json_lines_rejects_an_expectation_with_a_type_json_does_not_have():
     assert outcome(lambda: json_lines('{"a": 1}\n') == [{"a": (1,)}]) == Raised(
         TypeError, "期望['a'] 是 tuple：(1,)；JSON 读出的值只有 dict、list、str、int、float、bool 与 None 七种类型")
+
+
+# ── 按要素比的期望 ────────────────────────────────────────────────────────────
+
+_EVEN = matching("<偶数>", lambda n: n % 2 == 0)
+_RUN_ID = matching_text(r"\d{8}T\d{6}Z-[0-9a-f]{6}")
+_DIGITS = matching("<数字串>", lambda text: re.fullmatch(r"\d+", text))   # 判定返回 Match 或 None，不是 bool
+
+
+@pytest.mark.parametrize("value, expected", [
+    (4, _EVEN), ("20300101T000000Z-0a1b2c", _RUN_ID), ("12", _DIGITS),
+], ids=["predicate", "pattern", "predicate-returns-a-truthy-object"])
+def test_matching_equals_a_value_its_predicate_holds_for(value, expected):
+    assert [typed(value) == expected, expected == typed(value), json_doc(json.dumps(value) + "\n") == expected] == [True, True, True]
+
+
+class _Text(str):
+    pass
+
+
+@pytest.mark.parametrize("value, expected", [
+    (3, _EVEN), (True, _EVEN), ("x", _DIGITS), ("20300101T000000Z-0a1b2", _RUN_ID), ("x20300101T000000Z-0a1b2c", _RUN_ID),
+    ("20300101T000000Z-0a1b2c-x", _RUN_ID), (20300101, _RUN_ID), (_Text("20300101T000000Z-0a1b2c"), _RUN_ID),
+], ids=["predicate-false", "predicate-on-a-bool", "predicate-returns-none", "pattern-too-short", "pattern-not-at-the-start",
+        "pattern-with-trailing-text", "pattern-on-a-number", "pattern-on-a-str-subclass"])
+def test_matching_does_not_equal_a_value_its_predicate_does_not_hold_for(value, expected):
+    """判定函数返回假值（False、None）即不等；`matching_text` 要整串匹配（开头与末尾都不多出文字）、且取回的那一处恰是 str。"""
+    assert [typed(value) == expected, typed(value) != expected] == [False, True]
+
+
+def test_matching_inside_a_dict_judges_its_item_and_the_rest_compares_by_exact_type():
+    expected = {"run_id": _RUN_ID, "count": 2}
+    assert [json_doc('{"run_id": "20300101T000000Z-0a1b2c", "count": 2}\n') == expected,
+            json_doc('{"run_id": "r1", "count": 2}\n') == expected,
+            json_doc('{"run_id": "20300101T000000Z-0a1b2c", "count": 2.0}\n') == expected,
+            typed({"run_id": "20300101T000000Z-0a1b2c", "count": True}) == expected] == [True, False, False, False]
+
+
+def test_matching_inside_a_list_judges_its_item_and_the_rest_compares_by_exact_type():
+    expected = [{"type": "scope_started", "at": _EVEN}, {"type": "scope_done", "at": 6}]
+    assert [json_lines('{"type": "scope_started", "at": 4}\n{"type": "scope_done", "at": 6}\n') == expected,
+            json_lines('{"type": "scope_started", "at": 5}\n{"type": "scope_done", "at": 6}\n') == expected,
+            typed((4, 6)) == typed((_EVEN, 6)), typed([4, 6.0]) == [_EVEN, 6]] == [True, False, True, False]
+
+
+def test_matching_does_not_equal_a_value_its_predicate_raises_on():
+    """判定函数抛出异常算不相等，不把异常抛给用例（取回的值类型不对时判定函数多半抛出）。"""
+    instant = matching("<带时区的时刻>", lambda text: datetime.fromisoformat(text).tzinfo is not None)
+    assert [typed("2030-01-01T00:00:00+00:00") == instant, typed("不是时刻") == instant, typed(None) == instant] == [True, False, False]
+
+
+def test_matching_shows_the_description_it_was_given():
+    assert (repr(_EVEN), repr({"run_id": _RUN_ID}), repr(typed([_EVEN]))) == (
+        "<偶数>", "{'run_id': <整串匹配 '\\\\d{8}T\\\\d{6}Z-[0-9a-f]{6}' 的字符串>}", "[<偶数>]")
+
+
+def test_matching_is_refused_on_the_side_of_the_value_taken_back():
+    """匹配对象只写在期望一侧：出现在 `typed` 包着的取回的值里时比较抛出 TypeError。"""
+    assert outcome(lambda: typed({"n": _EVEN}) == {"n": 4}) == Raised(
+        TypeError, "按要素比的匹配对象 <偶数> 只写在期望一侧，这里出现在取回的值里")
+
+
+def test_matching_is_refused_in_a_plain_comparison():
+    """不经 `typed`、`json_doc` 与 `json_lines`、直接与一个值相比时抛出 TypeError：普通的相等分不出确切的类型。"""
+    assert outcome(lambda: Exit(0, "20300101T000000Z-0a1b2c\n", "") == Exit(0, _RUN_ID, "")) == Raised(
+        TypeError, "按要素比的期望 <整串匹配 '\\\\d{8}T\\\\d{6}Z-[0-9a-f]{6}' 的字符串> 只在 typed、json_doc 与 json_lines 的比较里判定，"
+                   "不与 '20300101T000000Z-0a1b2c\\n' 直接相比：把取回的值包成 typed(…) 再比")
+
+
+@pytest.mark.parametrize("make, expected", [
+    (lambda: matching(1, lambda v: True), Raised(TypeError, "matching 的说明须是一句文字（str），给出的是 1")),
+    (lambda: matching("<偶数>", "n % 2"), Raised(TypeError, "matching 的判定须是可调用的函数，给出的是 'n % 2'")),
+    (lambda: matching_text("["), Raised(re.error, "unterminated character set at position 0")),
+], ids=["matching-without-a-description", "matching-without-a-predicate", "matching-text-with-a-bad-pattern"])
+def test_matching_refuses_a_rule_it_cannot_judge_by(make, expected):
+    assert outcome(make) == expected
 
 
 # ── 调用的边界 ────────────────────────────────────────────────────────────────
@@ -1643,6 +2102,451 @@ def test_tree_reads_without_entering_the_file_ops_record(tmp_path):
     with file_ops(tmp_path) as ops:
         snapshot = tree(tmp_path)
     assert (snapshot, ops) == ({".": Dir(), "f": File(b"x")}, [])
+
+
+# ── 各包共用的测试环境 ────────────────────────────────────────────────────────
+
+def _logger_state(logger: logging.Logger) -> tuple:
+    """一个 logger 上用例看得到的状态：处理器（测试框架自己挂的不算）、级别、`propagate` 与 `disabled`。"""
+    return ([h for h in logger.handlers if not _is_test_log_handler(h)], logger.level, logger.propagate, logger.disabled)
+
+
+def test_logging_state_restored_puts_every_logger_back_and_resets_the_new_ones():
+    """块里给已有的 logger 与根加处理器、改级别、设 `propagate=False` 与 `disabled`，又新建一个 logger 做同样的事：块结束之后已有的两个
+    恢复成进入时的样子（进入之前就有的处理器留着），新建的恢复成缺省，测试框架挂在根上的处理器留着。块之后在那个 logger 上写一条警告，
+    写到的是当时的标准错误，不是块里加的、已经关掉的流。"""
+    existing = logging.getLogger("test_exits.state.existing")
+    kept = logging.NullHandler()
+    existing.handlers = [kept]
+    existing.setLevel(logging.INFO)
+    root = logging.getLogger()
+    root_before = _logger_state(root)
+    framework_handlers = [h for h in root.handlers if _is_test_log_handler(h)]
+    closed = io.StringIO()
+    leaked = logging.StreamHandler(closed)
+    with logging_state_restored():
+        for logger in (existing, root, logging.getLogger("test_exits.state.new_in_the_block")):
+            logger.addHandler(leaked)
+            logger.setLevel(logging.CRITICAL)
+            logger.propagate, logger.disabled = False, True
+    closed.close()
+    after = [_logger_state(logging.getLogger(name)) for name in ("test_exits.state.existing", "test_exits.state.new_in_the_block")]
+    got = call_exit(logging.getLogger("test_exits.state.new_in_the_block").warning, "块之后的警告")
+    assert (after, _logger_state(root), [h for h in root.handlers if _is_test_log_handler(h)], got) == (
+        [([kept], logging.INFO, True, False), ([], logging.NOTSET, True, False)], root_before, framework_handlers,
+        CallExit(None, "", "块之后的警告\n"))
+
+
+_LIBRARY_WITH_A_NULL_HANDLER = """\
+import logging
+
+HANDLER = logging.NullHandler()
+log = logging.getLogger(__name__)
+log.addHandler(HANDLER)
+"""
+
+
+def test_logging_state_restored_keeps_the_logger_a_module_imported_in_the_block_set_up_for_itself(tmp_path, monkeypatch):
+    """块里第一次导入一个库，它在导入时给自己的 logger 挂上 `NullHandler`（botocore、boto3、urllib3 是这样）；块里另新建一个不对应任何
+    新导入模块的 logger、挂上处理器。块结束之后库的 logger 留着那个 `NullHandler`，另一个恢复成缺省；块之后在库的 logger 上写一条警告，
+    与真实进程一样不写到标准错误。"""
+    name = "test_exits_library_with_a_null_handler"
+    (tmp_path / f"{name}.py").write_bytes(_LIBRARY_WITH_A_NULL_HANDLER.encode("utf-8"))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        with logging_state_restored():
+            library = importlib.import_module(name)
+            logging.getLogger("test_exits.state.new_without_a_module").addHandler(logging.NullHandler())
+        after = [_logger_state(logging.getLogger(n)) for n in (name, "test_exits.state.new_without_a_module")]
+        got = call_exit(logging.getLogger(name).warning, "库的警告")
+    finally:
+        sys.modules.pop(name, None)
+    assert (after, got) == ([([library.HANDLER], logging.NOTSET, True, False), ([], logging.NOTSET, True, False)],
+                            CallExit(None, "", ""))
+
+
+def _module_caches() -> tuple:
+    """生产代码模块级的、随用例的输入而变的缓存与注册表此刻的内容：能力自述、NOVA_ACT_TIMEOUT_S 的取值、各 scope 的日志前缀色。"""
+    from gherkai_core.adapters import subprocess_engine
+
+    return dict(compose._CAPABILITIES_CACHE), compose._nova_act_timeout_cached, dict(subprocess_engine._scope_colors)
+
+
+def _fill_module_caches(steps_dir: str, timeout_s: str, scope: str) -> None:
+    """布置输入：经生产代码自己的取值点往三处各放一项（能力自述直接写进缓存：问真实的 worker 不在这条用例之内）。"""
+    from gherkai_core.adapters import subprocess_engine
+
+    compose._CAPABILITIES_CACHE[("novaact", steps_dir)] = {"schema_version": 2, "engine": "novaact"}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("NOVA_ACT_TIMEOUT_S", timeout_s)
+        compose.nova_act_timeout_s()
+    subprocess_engine._scope_color(scope)
+
+
+def test_module_caches_cleared_empties_every_module_cache_on_entering_and_leaving():
+    """进入之前三处各有一项，进入时清空；块里再各放一项，块结束时清空。"""
+    _fill_module_caches("/before", "7", "scope-before")
+    seen = []
+    with module_caches_cleared():
+        seen.append(_module_caches())
+        _fill_module_caches("/inside", "9", "scope-inside")
+    assert (seen, _module_caches()) == ([({}, None, {})], ({}, None, {}))
+
+
+# 生产代码读环境变量的位置的扫描面：命令行工具、core、runtime 与部署 provider；Lambda 的环境由部署给出，不在其内
+_ENV_SCAN_ROOTS = ("cli/gherkai_cli", "core/gherkai_core", "runtime/gherkai_runtime", "deploy_aws/gherkai_deploy_aws")
+_ENV_SCAN_SKIPPED = "deploy_aws/gherkai_deploy_aws/lambdas/"
+_PACKAGE_DIRS = {"gherkai_cli": "cli/gherkai_cli", "gherkai_core": "core/gherkai_core", "gherkai_runtime": "runtime/gherkai_runtime",
+                 "gherkai_deploy_aws": "deploy_aws/gherkai_deploy_aws"}
+_REPO = Path(__file__).resolve().parents[2]
+
+# 读环境变量、名字从写法上定不下来的位置：{(文件, 函数): (这一处读到的名字, 理由)}。函数写成它在模块里的限定名（类里的方法是「类.方法」）。
+# 把 os.environ 交给别的函数、由那个函数按名字读的，读到的名字只在这里写下：那个函数新读一个变量时护栏照不出，这里要跟着改
+_ENV_READ_INDIRECTLY = {
+    ("cli/gherkai_cli/config.py", "locate_config"): (("GHERKAI_CONFIG",), "经参数 env 读，env 不给时是 os.environ"),
+    ("cli/gherkai_cli/submission.py", "device_selections"): (
+        ("GHERKAI_ANDROID_DEVICE_ARN", "GHERKAI_IOS_DEVICE_ARN"), "把 os.environ 交给 device_selection，由它按平台取设备的变量"),
+    ("cli/gherkai_cli/submission.py", "local_project_arn_value"): (
+        ("GHERKAI_DEVICE_FARM_PROJECT_ARN",), "把 os.environ 交给 device_selection，由它取 Device Farm 项目的变量"),
+    ("cli/gherkai_cli/submission.py", "local_app_bucket"): (("GHERKAI_APP_BUCKET",), "把 os.environ 交给 device_selection，由它取应用桶的变量"),
+    ("cli/gherkai_cli/submission.py", "cloud_app_locations"): (("GHERKAI_APP_BUCKET",), "同上"),
+    ("cli/gherkai_cli/submission.py", "cloud_device_requests"): (("GHERKAI_DEVICE_FARM_PROJECT_ARN",), "同上"),
+    ("core/gherkai_core/adapters/subprocess_engine.py", "SubprocessEngine.run_scope"): ((), "整份交给 worker 子进程，这个进程不按名字读"),
+    ("runtime/gherkai_runtime/compose.py", "scrubbed_environ"): ((), "整份复制、抹掉组合根拥有的键，交给 worker 子进程"),
+    ("deploy_aws/gherkai_deploy_aws/cli.py", "Provider.bootstrap"): ((), "整份复制交给 cdk 子进程"),
+    ("deploy_aws/gherkai_deploy_aws/cli.py", "Provider._invoke_cdk"): ((), "整份复制交给 cdk 子进程"),
+}
+
+
+class _EnvReads(NamedTuple):
+    """一个模块里读环境变量的位置：按名字读到的 {名字: [行号…]}，与名字定不下来的读取、`os.environ` 别的用法 [(函数, 行号, 写法)…]。"""
+    names: dict
+    sites: list
+
+
+class _Imported(NamedTuple):
+    """一次导入绑定的名字指向的东西：`from 模块 import 名字` 时是 (模块, 名字)，`import 模块` 时是 (模块, None)。"""
+    module: str
+    name: str | None
+
+
+def _bindings(statements, package: str, arguments: ast.arguments | None = None) -> dict:
+    """一个作用域（模块层或一个函数体，不进嵌套的函数、类与 lambda 的内部）里绑定的每一个名字 → 它的值：只绑定一次、且是以这个名字为目标
+    的赋值时是赋给它的表达式，只经一次导入绑定时是 `_Imported`，别的情形是 None（定不下来）。函数的参数（arguments）、解包、增量赋值、
+    for、with 与推导式的目标、海象表达式、except 与 match 捕获的名字、global 与 nonlocal 声明、导入、嵌套的 def 与 class 的名字、del 都算
+    一次绑定。package 是这个模块的包名，用来还原相对导入。"""
+    seen: dict[str, list] = {}
+
+    def once(name: str, value=None) -> None:
+        seen.setdefault(name, []).append(value)
+
+    if arguments is not None:
+        for arg in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg):
+            if arg is not None:
+                once(arg.arg)
+
+    def visit(nodes) -> None:
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                once(node.name)
+                continue
+            if isinstance(node, ast.Lambda):
+                continue
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                once(node.targets[0].id, node.value)
+                visit([node.value])
+                continue
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                once(node.target.id, node.value)
+                visit([node.value])
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                once(node.id)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                once(node.name)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                once(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                once(node.rest)
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    once(name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        once(alias.asname, _Imported(alias.name, None))
+                    else:   # `import a.b` 在本地绑定的是 a
+                        once(alias.name.split(".")[0], _Imported(alias.name.split(".")[0], None))
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    base = ".".join(package.split(".")[:-node.level] + ([node.module] if node.module else []))
+                for alias in node.names:
+                    if alias.name != "*":
+                        once(alias.asname or alias.name, _Imported(base, alias.name))
+            visit(ast.iter_child_nodes(node))
+
+    visit(statements)
+    return {name: values[0] if len(values) == 1 else None for name, values in seen.items()}
+
+
+def _module_bindings(tree: ast.Module, package: str) -> dict:
+    """模块层的绑定（见 `_bindings`）；在哪个函数里声明为 global 的名字，那个函数可能给它另赋值，所以也定不下来。"""
+    top = _bindings(tree.body, package)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            for name in node.names:
+                top[name] = None
+    return top
+
+
+def _package_of(path: str) -> str:
+    """仓库相对路径对应的模块名：cli/gherkai_cli/config.py → gherkai_cli.config。"""
+    return ".".join(Path(path).with_suffix("").parts[1:])
+
+
+def environment_reads(source: str, path: str, module_source=None) -> _EnvReads:
+    """按语法树找出一个模块读环境变量的位置：`os.environ[名字]`、`os.environ.get(名字, …)`、`os.getenv(名字, …)`、`名字 in os.environ`
+    （`not in` 同此；`import os as x`、`from os import environ, getenv` 都认得出）。名字是字符串字面量、f-string（格式化的部分写成 `*`，
+    得出名字的模式；开头就是格式化部分的定不下来），字面量相加，或经名字引用这样的值：作用域里只绑定一次的变量（函数的参数、循环与推导式
+    的变量、别的赋值都算绑定，内层的绑定遮住外层的）、模块层只绑定一次的常量、另一个生产模块的模块层常量（`names.X`、
+    `from .names import X`；`module_source(模块名)` 给出那个模块的源码，取不到时为 None）。名字定不下来的读取与 `os.environ` 别的用法
+    （整份复制、当参数交出、改写）记为位置。"""
+    tree = ast.parse(source, filename=path)
+    package = _package_of(path)
+    os_names: set[str] = set()
+    environ_names: set[str] = set()
+    getenv_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" or (alias.asname is None and alias.name.startswith("os.")):
+                    os_names.add(alias.asname or "os")   # `import os.path` 在本地绑定的也是 os
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            for alias in node.names:
+                if alias.name == "environ":
+                    environ_names.add(alias.asname or alias.name)
+                elif alias.name == "getenv":
+                    getenv_names.add(alias.asname or alias.name)
+
+    def constant_in(module: str, name: str, depth: int) -> str | None:
+        """另一个生产模块的模块层常量 name 的值：那个模块只绑定一次、按同样的规则定得下来时是它，否则为 None。"""
+        text = module_source(module) if module_source is not None else None
+        if text is None or depth > 3:
+            return None
+        other = ast.parse(text)
+        others = _module_bindings(other, module)
+        value = others.get(name)
+        if value is None or isinstance(value, _Imported):
+            return None
+        return resolve(value, {}, others, module, depth + 1)
+
+    def resolve(node, local: dict, top: dict, module: str, depth: int = 0) -> str | None:
+        """表达式 node 得出的名字（或模式）：local 是 node 所在函数可见的绑定 {名字: (值, 那个值所在作用域的绑定)}，top 是那个模块的模块层
+        绑定，module 是那个模块的名字。"""
+        if depth > 6:
+            return None
+        if isinstance(node, ast.Constant) and type(node.value) is str:
+            return node.value
+        if isinstance(node, ast.JoinedStr):
+            return "".join(part.value if isinstance(part, ast.Constant) else "*" for part in node.values)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = resolve(node.left, local, top, module, depth + 1)
+            right = resolve(node.right, local, top, module, depth + 1)
+            return None if left is None or right is None else left + right
+        if isinstance(node, ast.Name):
+            value, scope = local[node.id] if node.id in local else (top.get(node.id), {})
+            if value is None:
+                return None
+            if isinstance(value, _Imported):
+                return None if value.name is None else constant_in(value.module, value.name, depth + 1)
+            return resolve(value, scope, top, module, depth + 1)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            value = local[node.value.id][0] if node.value.id in local else top.get(node.value.id)
+            if isinstance(value, _Imported):
+                target = value.module if value.name is None else f"{value.module}.{value.name}"   # 可能是子模块：按模块取常量
+                return constant_in(target, node.attr, depth + 1)
+        return None
+
+    top = _module_bindings(tree, package)
+    owners: dict[int, tuple[str, dict]] = {}
+
+    def scope_of(local: dict, bindings: dict) -> dict:
+        """外层可见的绑定 local 加上一个内层作用域自己的绑定（内层的遮住外层的）。"""
+        merged = dict(local)
+        for name, value in bindings.items():
+            merged[name] = (value, merged)
+        return merged
+
+    def visit(node, name: str, local: dict) -> None:
+        for child in ast.iter_child_nodes(node):
+            owners[id(child)] = (name or "<模块>", local)
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                inner = _bindings(child.body, package, child.args)
+                for inside in ast.walk(child):   # 更内层的函数声明 nonlocal 的名字可能被它另赋值
+                    if isinstance(inside, ast.Nonlocal):
+                        inner.update(dict.fromkeys(inside.names))
+                visit(child, f"{name}.{child.name}" if name else child.name, scope_of(local, inner))
+            elif isinstance(child, ast.Lambda):
+                visit(child, name, scope_of(local, _bindings([], package, child.args)))
+            elif isinstance(child, ast.ClassDef):
+                visit(child, f"{name}.{child.name}" if name else child.name, local)
+            else:
+                visit(child, name, local)
+
+    visit(tree, "", {})
+    parents = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    names: dict[str, list[int]] = {}
+    sites: list[tuple[str, int, str]] = []
+
+    def is_environ(node) -> bool:
+        return ((isinstance(node, ast.Attribute) and node.attr == "environ" and isinstance(node.value, ast.Name)
+                 and node.value.id in os_names) or (isinstance(node, ast.Name) and node.id in environ_names))
+
+    def is_getenv(node) -> bool:
+        return ((isinstance(node, ast.Attribute) and node.attr == "getenv" and isinstance(node.value, ast.Name)
+                 and node.value.id in os_names) or (isinstance(node, ast.Name) and node.id in getenv_names))
+
+    for node in ast.walk(tree):
+        key = None
+        if is_environ(node):
+            parent = parents.get(id(node))
+            grand = parents.get(id(parent)) if parent is not None else None
+            if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
+                key, at = parent.slice, parent
+            elif (isinstance(parent, ast.Attribute) and parent.attr == "get" and isinstance(grand, ast.Call) and grand.func is parent
+                  and grand.args):
+                key, at = grand.args[0], grand
+            elif (isinstance(parent, ast.Compare) and len(parent.ops) == 1 and isinstance(parent.ops[0], (ast.In, ast.NotIn))
+                  and parent.comparators[0] is node):
+                key, at = parent.left, parent
+            else:
+                at = parent if parent is not None else node
+        elif is_getenv(node):
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.Call) and parent.func is node and parent.args:
+                key, at = parent.args[0], parent
+            else:
+                at = parent if parent is not None else node
+        else:
+            continue
+        owner, local = owners.get(id(node), ("<模块>", {}))
+        name = resolve(key, local, top, package) if key is not None else None
+        if name is None or name.startswith("*"):   # 开头就是格式化部分的模式说不出读的是哪些变量
+            sites.append((owner, node.lineno, ast.unparse(at)))
+        else:
+            names.setdefault(name, []).append(node.lineno)
+    return _EnvReads(names, sites)
+
+
+def _module_source(module: str) -> str | None:
+    """生产模块的源码（`gherkai_deploy_aws.names` → deploy_aws/gherkai_deploy_aws/names.py）；不是扫描面上的模块时为 None。"""
+    top, _, rest = module.partition(".")
+    if top not in _PACKAGE_DIRS:
+        return None
+    base = _REPO / _PACKAGE_DIRS[top] / Path(*rest.split(".")) if rest else _REPO / _PACKAGE_DIRS[top]
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate.read_bytes().decode("utf-8")
+    return None
+
+
+def _env_scan_files() -> list[str]:
+    """扫描面上入库的 `.py`（仓库相对路径），按 git 清单取；拿不到 git 时改为遍历文件系统。"""
+    try:
+        out = subprocess.run(["git", "-C", str(_REPO), "ls-files", "-z", "--", *(f"{root}/*.py" for root in _ENV_SCAN_ROOTS)],
+                             capture_output=True, check=True, stdin=subprocess.DEVNULL)
+        files = [f for f in out.stdout.decode("utf-8").split("\0") if f]
+    except (OSError, subprocess.CalledProcessError):
+        files = [str(p.relative_to(_REPO)) for root in _ENV_SCAN_ROOTS for p in (_REPO / root).rglob("*.py")]
+    return sorted(f for f in files if (_REPO / f).is_file() and not f.startswith(_ENV_SCAN_SKIPPED))
+
+
+def test_the_test_environment_takes_away_every_environment_variable_the_production_code_reads():
+    """生产代码读的每一个环境变量（按语法树扫出的，与登记的间接读取读到的）都由测试环境去掉或固定（`PRODUCTION_SETTINGS`、
+    `AWS_FIXED`），或写明了不去掉的理由（`ENVIRONMENT_KEPT`）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项都是生产代码读的；名字
+    定不下来的位置都登记了，登记的位置都还在。执行测试的机器上设了这四个包读的哪些变量，用例的结论因此不变。照不出的：经参数交出的
+    `os.environ` 在被调函数里按名字新读的变量（登记里写下的名字不随被调函数核对），与扫描面之外（Nova Act worker、Lambda）读的变量。"""
+    read: dict[str, list[str]] = {}
+    unregistered, used = [], set()
+    for path in _env_scan_files():
+        found = environment_reads((_REPO / path).read_text(encoding="utf-8"), path, _module_source)
+        for name, lines in found.names.items():
+            read.setdefault(name, []).extend(f"{path}:{line}" for line in lines)
+        for owner, line, code in found.sites:
+            if (path, owner) in _ENV_READ_INDIRECTLY:
+                used.add((path, owner))
+            else:
+                unregistered.append(f"{path}:{line}（{owner}）: {code}")
+    for site, (names, _reason) in _ENV_READ_INDIRECTLY.items():
+        for name in names:
+            read.setdefault(name, []).append(f"{site[0]}（{site[1]}）")
+    covered = set(PRODUCTION_SETTINGS) | set(AWS_FIXED) | set(ENVIRONMENT_KEPT)
+    assert ({name: where for name, where in sorted(read.items()) if name not in covered},
+            sorted((set(PRODUCTION_SETTINGS) | set(ENVIRONMENT_KEPT)) - set(read)), unregistered,
+            sorted(set(_ENV_READ_INDIRECTLY) - used)) == ({}, [], [], []), (
+        "依次是：生产代码读、测试环境没有去掉的变量（加进 _test_environment.PRODUCTION_SETTINGS，确有理由不去掉的写进 ENVIRONMENT_KEPT）；"
+        "测试环境里列着、生产代码不再读的变量；名字定不下来、没有登记的读取位置（登记进 _ENV_READ_INDIRECTLY）；登记了、已经没有读取的位置")
+
+
+_ENV_SAMPLES = {
+    "subscript": ("import os\ndef f():\n    return os.environ['A']\n", {"A": [3]}, []),
+    "get": ("import os as _os\ndef f():\n    return _os.environ.get('A', 'x')\n", {"A": [3]}, []),
+    "getenv": ("from os import getenv\ndef f():\n    return getenv('A')\n", {"A": [3]}, []),
+    "in": ("import os\ndef f():\n    return 'A' in os.environ or 'B' not in os.environ\n", {"A": [3], "B": [3]}, []),
+    "from-os-import-environ": ("from os import environ as env\ndef f():\n    return env.get('A')\n", {"A": [3]}, []),
+    "f-string-pattern": ("import os\ndef f(engine):\n    return os.environ.get(f'GHERKAI_WORKER_{engine.upper()}_CWD')\n",
+                         {"GHERKAI_WORKER_*_CWD": [3]}, []),
+    "joined-literals": ("import os\n_P = 'GHERKAI_'\ndef f():\n    return os.getenv(_P + 'X')\n", {"GHERKAI_X": [4]}, []),
+    "local-variable": ("import os\ndef f(engine):\n    key = f'GHERKAI_WORKER_{engine}_CMD'\n    return os.environ.get(key)\n",
+                       {"GHERKAI_WORKER_*_CMD": [4]}, []),
+    "module-constant": ("import os\nfrom typing import Final\nTOKEN: Final = 'T'\ndef f():\n    return os.environ.get(TOKEN, '')\n",
+                        {"T": [5]}, []),
+    "constant-of-another-module": ("import os\nfrom gherkai_deploy_aws import names\ndef f():\n    return os.environ.get(names.ASSETS)\n",
+                                   {"ASSETS_DIR": [4]}, []),
+    "constant-imported-relatively": ("import os\nfrom .names import ASSETS\ndef f():\n    return os.environ[ASSETS]\n",
+                                     {"ASSETS_DIR": [4]}, []),
+    "name-assigned-twice": ("import os\ndef f(flag):\n    key = 'A'\n    if flag:\n        key = 'B'\n    return os.environ.get(key)\n",
+                            {}, [("f", 6, "os.environ.get(key)")]),
+    "argument": ("import os\ndef f(name):\n    return os.environ.get(name)\n", {}, [("f", 3, "os.environ.get(name)")]),
+    "whole-copy": ("import os\nclass C:\n    def run(self):\n        return dict(os.environ)\n", {}, [("C.run", 4, "dict(os.environ)")]),
+    "handed-over": ("import os\ndef f(resolve):\n    return resolve(env=os.environ)\n", {}, [("f", 3, "env=os.environ")]),
+    "written": ("import os\ndef f():\n    os.environ['A'] = '1'\n", {}, [("f", 3, "os.environ['A']")]),
+    "argument-assigned-again": ("import os\ndef setting(name=None):\n    if name is None:\n        name = 'GHERKAI_STEPS_DIR'\n"
+                                "    return os.environ.get(name)\n", {}, [("setting", 5, "os.environ.get(name)")]),
+    "argument-shadows-a-constant": ("import os\nKEY = 'A'\ndef f(*, KEY):\n    return os.environ.get(KEY)\n", {},
+                                    [("f", 4, "os.environ.get(KEY)")]),
+    "inner-argument-shadows-an-outer-local": ("import os\ndef f():\n    key = 'A'\n    def g(key):\n        return os.environ.get(key)\n"
+                                              "    return g\n", {}, [("f.g", 5, "os.environ.get(key)")]),
+    "lambda-argument-shadows-a-constant": ("import os\nKEY = 'A'\nread = lambda KEY: os.environ.get(KEY)\n", {},
+                                           [("<模块>", 3, "os.environ.get(KEY)")]),
+    "comprehension-variable-shadows-a-constant": ("import os\nx = 'Z'\ndef f():\n    return [os.environ.get(x) for x in ('P', 'Q')]\n",
+                                                  {}, [("f", 4, "os.environ.get(x)")]),
+    "except-name-shadows-a-constant": ("import os\nKEY = 'A'\ndef f():\n    try:\n        return os.environ.get(KEY)\n"
+                                       "    except OSError as KEY:\n        return KEY\n", {}, [("f", 5, "os.environ.get(KEY)")]),
+    "match-capture-shadows-a-constant": ("import os\nKEY = 'A'\ndef f(value):\n    match value:\n        case str() as KEY:\n"
+                                         "            return os.environ.get(KEY)\n", {}, [("f", 6, "os.environ.get(KEY)")]),
+    "import-in-the-function-shadows-a-constant": ("import os\nKEY = 'A'\ndef f():\n    from json import KEY\n"
+                                                  "    return os.environ.get(KEY)\n", {}, [("f", 5, "os.environ.get(KEY)")]),
+    "global-rebinds-a-constant": ("import os\nKEY = 'A'\ndef change():\n    global KEY\n    KEY = 'B'\ndef f():\n"
+                                  "    return os.environ.get(KEY)\n", {}, [("f", 7, "os.environ.get(KEY)")]),
+    "nonlocal-rebinds-an-outer-local": ("import os\ndef f():\n    key = 'A'\n    def change():\n        nonlocal key\n        key = 'B'\n"
+                                        "    change()\n    return os.environ.get(key)\n", {}, [("f", 8, "os.environ.get(key)")]),
+    "f-string-without-a-literal-start": ("import os\ndef f(prefix):\n    return os.environ.get(f'{prefix}_TOKEN')\n", {},
+                                         [("f", 3, "os.environ.get(f'{prefix}_TOKEN')")]),
+    "constant-imported-in-the-function": ("import os\ndef f():\n    from .names import ASSETS\n    return os.environ[ASSETS]\n",
+                                          {"ASSETS_DIR": [4]}, []),
+}
+
+
+@pytest.mark.parametrize("case", list(_ENV_SAMPLES))
+def test_environment_reads_finds_each_form_of_reading_an_environment_variable(case):
+    """每一种读法一格：按名字读到的写进名字（f-string 的格式化部分写成 `*`），名字定不下来的读取与别的用法记为位置；每一种绑定（参数、
+    推导式的变量、except 与 match 捕获的名字、函数里的导入、global 与 nonlocal 声明）各一格，被绑定过不止一次、或被内层的绑定遮住的名字
+    定不下来。"""
+    source, names, sites = _ENV_SAMPLES[case]
+    others = {"gherkai_deploy_aws.names": "ASSETS = 'ASSETS_DIR'\n"}
+    assert environment_reads(source, "deploy_aws/gherkai_deploy_aws/m.py", others.get) == (names, sites)
 
 
 # ── 表格与树 ──────────────────────────────────────────────────────────────────

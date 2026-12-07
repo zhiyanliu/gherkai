@@ -5,8 +5,17 @@
 
 - 命令行（部署命令同此）：`cli_exit(argv) == Exit(退出码, 标准输出, 标准错误)`，要给标准输入时 `cli_exit(argv, stdin=字节)`；--json 的
   标准输出经 `json_doc` 读成值再比（见下「比较」条）。本机的发行版本由 `installed_as` 定在包元数据这一层。
+- 别的由 `sys.exit(main())` 进入的入口（仓库 `tools/` 下 `main(argv)` 形态的脚本，不带参数、自己读 sys.argv 的 Nova Act worker 入口
+  `run_scope.main`）：`main_exit(main, argv) == Exit(退出码, 标准输出, 标准错误)`，同样可给 `stdin`；按 main 的签名调用 `main(argv)` 或
+  `main()`，两种入口读到的 `sys.argv` 相同。`cli_exit` 是它在命令行 main 上的特例。
 - Lambda：`lambda_exit(handler, event, None) == LambdaExit(返回值或 Raised, 标准输出各行, 标准错误各行, 日志记录)`。
-- 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。
+- 自己往两条流写字的函数（使用者不是命令行，也不是 Lambda 的 handler）：`call_exit(fn, *args) == CallExit(返回值或 Raised, 标准输出,
+  标准错误)`。函数的使用者是某条命令（子命令的处理函数、它的渲染与提示、部署 provider 的动作）或 handler 时，用例从使用者所用的那个
+  入口进入，不用它。
+- 公开函数：`outcome(fn, *args) == 返回值`，或 `== Raised(异常类型, 整句)`。辅助取回的 `Raised` 带着抛出的那个异常对象 `error`，相等、
+  `typed` 的比较与 `repr` 都不含它：用例要核异常的字段、起因（`__cause__`）或 botocore 的 `response` 时，先整份比 `Raised`，再从
+  `error` 取（起因同样整份比：`Raised.of(got.error.__cause__) == Raised(类型, 整句)`）。留着异常对象不延长失败的那几帧的局部变量：取回
+  时回溯里已经结束的各帧的局部变量当场释放，失败的函数持有的锁、没有冲出的文件随之放开，与真实进程丢下异常时相同。
 - Nova Act 的 worker 子进程：`novaact_worker_exit(*args, stdin=..., env=...) == WorkerExit(退出码, 标准输出, 标准错误)`；Midscene 的
   worker 在它自己的测试里取，见 engines/midscene/testing/worker-exit.mts。
 - 调用的边界：`aws_requests(monkeypatch)` 记下经 botocore 发出的每一个请求；`file_ops(目录)` 记下那个目录之下的每一次文件操作（打开、
@@ -22,11 +31,20 @@
   整个标准输出，读回被测代码写下的 JSON 记录文件时给 `end=""`）与 `json_lines`（逐行写出的 JSON）：文本须恰是标准 JSON 值，首尾与行首
   行尾多出的空白、重复的键、NaN 一类字面量都抛出；读出的对象直接与写出的期望相比（`json_doc(got.out) == {...}`），同样按确切类型，
   值内部的空白、键的先后与转义的写法不比；期望里出现 JSON 没有的类型时比较抛出 TypeError 并指出位置。
+- 按要素比：输出里用例固定不了的部分（真实子进程里的时刻、耗时、随机标识）在期望里写成匹配对象，只有一种：`matching(说明, 判定)`，
+  按正则整串匹配字符串的简写 `matching_text(正则)`。`typed`、`json_doc` 与 `json_lines` 的比较在期望里遇到它时把取回的那一处交给
+  判定函数，返回真值即相等，判定函数抛出异常算不相等；其余部分照旧按确切类型比。它只写在期望一侧，出现在取回的值里时比较抛出
+  TypeError；它的 `repr` 就是给出的说明。不经这三种比较、直接用 `==` 与它相比时抛出 TypeError。
 
-命令行与 Lambda 的入口在测试进程里执行（`cli_exit` 调命令行的 `main`，`lambda_exit` 调 handler），两者取出口的办法相同：
+命令行、Lambda 与函数的入口在测试进程里执行（`cli_exit` 与 `main_exit` 调给出的 `main`，`lambda_exit` 调 handler，`call_exit` 调给出的
+函数），取出口的办法相同，差别只在出口的形态：
 
-- 两条流在文件描述符一层取。执行期间描述符 1、2 接到辅助自己的临时文件，0 接空设备（`cli_exit` 给了 `stdin` 时接上给出的字节），结束
-  后复原；`sys.stdin`、`sys.stdout`、`sys.stderr` 换成建在这三个描述符上的文本流，照解释器在标准流是管道、编码 UTF-8 时的做法：标准
+- 出口的形态：`cli_exit` 与 `main_exit` 按真实进程 `sys.exit(main(argv))` 的规则把返回值与 SystemExit 折成退出码，两条流是整份文字，
+  执行期间 `sys.argv` 是真实进程里的那一份（启动的脚本的绝对路径与 argv，结束时复原）；
+  `lambda_exit` 把 Exception 记为 `Raised`，两条流按 \\n 切成行，另记下到达根 logger 的日志记录；`call_exit` 把 Exception 记为
+  `Raised`，两条流是整份文字，日志照下面的缺省规则进标准错误、不另记。
+- 两条流在文件描述符一层取。执行期间描述符 1、2 接到辅助自己的临时文件，0 接空设备（`cli_exit` 与 `main_exit` 给了 `stdin` 时接上
+  给出的字节），结束后复原；`sys.stdin`、`sys.stdout`、`sys.stderr` 换成建在这三个描述符上的文本流，照解释器在标准流是管道、编码 UTF-8 时的做法：标准
   输出写不出的字符即抛出编码错误，标准错误把它写成反斜杠转义、按行冲出。所以经 `print`、`sys.stdout` 与 `sys.stderr`、日志写出的，
   直接写描述符 1、2 的，命令起的子进程继承这两个描述符写出的，都取得到；命令行入口对两条流做的设置（`console.escape_unencodable_output`
   等）作用在这两个流上。执行之后两条流按 UTF-8 严格解码，解码不了即抛出。
@@ -44,17 +62,24 @@
   到标准错误上，测试进程里它们被测试框架收走，辅助不把它们写进 `err`；执行期间出现任何一条，入口返回之后辅助以 `pytest.fail` 让用例
   失败，说明逐条列出种类、内容与出处。生产代码不经这三条途径输出（ADR 0041 决策三「往终端写字的办法是一张名单」，护栏是
   `test_output_channels.py`）。
-- Ctrl-C（KeyboardInterrupt）从入口抛出时同样 `pytest.fail`，不中止整个测试会话；别的异常照常抛出（`lambda_exit` 把 Exception 记为
-  `Raised`，别的 BaseException 照常抛出）。没有返回出口时（三条途径上有输出、Ctrl-C、照常抛出的异常），至此取到的两条流写回测试进程
-  的标准输出与标准错误：用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys 读。
-- 执行到某一步时已经写出了什么：布置的替身里调用 `written_so_far()`，读而不取走。
+- Ctrl-C（KeyboardInterrupt）从入口抛出时同样 `pytest.fail`，不中止整个测试会话；别的异常照常抛出（`lambda_exit` 与 `call_exit` 把
+  Exception 记为 `Raised`，别的 BaseException 照常抛出）。没有返回出口时（三条途径上有输出、Ctrl-C、照常抛出的异常），至此取到的两条流
+  写回测试进程的标准输出与标准错误：用例失败时测试框架显示它们，入口抛出异常时要核对两条流的用例从 capsys 读。
+- 执行到某一步时已经写出了什么：布置的替身里调用 `written_so_far()`，读而不取走。它先冲出标准输出的缓冲再读，所以调用过它的那一次
+  执行里，标准输出上 Python 写出的与子进程继承描述符写出的先后不再与真实进程相同：要核这个先后的用例不调用它。
 - 标准流之上的替身：执行之前或执行期间有替身装在某个标准流之上（`StreamLayer`，如 `_inline_children` 按线程分流的流）时，辅助不换掉
   它，只换它最底下那一层的去向，结束时那一层的去向改回执行之前的流、替身留着。
 
 取不到的：入口返回之后才写出的（仍在执行的线程与子进程、atexit 登记的函数、解释器退出时的收尾），入口返回之后的垃圾回收里无处可抛的
 异常，以及名单之外的两种：模块导入时取走留用的标准流写出的，经 `sys.__stdout__`、`sys.__stderr__` 写出而到入口返回之后才冲出的。
+不在保证之内的：辅助按仓库的 pytest 配置执行，带改根 logger 级别的选项（`--log-level`、`log_level`）执行测试时，执行期间根 logger 的
+级别不是真实进程的缺省。同一条用例里先后几次执行之间延续的状态，辅助不清理：辅助只复原根 logger 的处理器与级别，别的 logger 上留下的
+处理器、级别与 `propagate` 延续到这条用例里的下一次执行（各包共用的测试环境在每条用例结束之后把各 logger 复原，见
+`_test_environment.py`）；生产代码模块级的缓存同样不由辅助清理，由各包共用的测试环境逐条用例清（`compose._CAPABILITIES_CACHE`、
+`compose._nova_act_timeout_cached` 与 `subprocess_engine._scope_colors`，见 `_test_environment.py` 的 `module_caches_cleared`）。
 不仿真的：入口之外的那一段进程，即入口脚本、未捕获异常的回溯与退出码（这里以异常抛给用例），以及真实进程把退出码截成低 8 位（这里原样
-给出 SystemExit 带的整数）。
+给出 SystemExit 带的整数）；`lambda_exit` 记下带异常的日志记录时就释放那个异常回溯里已经结束的各帧的局部变量，真实进程里它们留到处理
+那个异常的 except 块结束：在同一个 except 块里、记下日志之后，那几帧持有的锁与没有冲出的文件这里已经放开，真实进程里还没有。
 
 别的包的测试经 `sys.path` 导入这个文件（与 `_doc_rules.py` 的复用方式相同），例如 deploy_aws/tests 下：
 
@@ -68,6 +93,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import io
 import json
 import logging
@@ -79,25 +105,28 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import warnings
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, NamedTuple, Sequence
 from urllib.parse import unquote, urlsplit
 
 __all__ = [
-    "Exit", "cli_exit", "installed_as", "Raised", "outcome", "Logged", "LambdaExit", "lambda_exit", "StreamLayer", "written_so_far",
-    "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit", "typed", "json_lines", "json_doc",
+    "Exit", "cli_exit", "main_exit", "installed_as", "Raised", "outcome", "CallExit", "call_exit", "Logged", "LambdaExit", "lambda_exit",
+    "StreamLayer", "written_so_far", "logging_without_test_handlers", "WorkerExit", "worker_env", "process_exit", "novaact_worker_exit",
+    "typed", "json_lines", "json_doc", "matching", "matching_text",
     "AwsRequest", "aws_requests", "FileOp", "DescriptorRelativeOperation", "file_ops", "Spawn", "SpawnRefused", "spawns", "File",
     "Dir", "Link", "Other", "tree", "Table", "Tree", "FoldedCell", "parse_table", "parse_tree",
     "parse_output",
 ]
 
 
-# ── 命令行与 Lambda 的执行环境 ────────────────────────────────────────────────
+# ── 各执行入口的执行环境 ──────────────────────────────────────────────────────
 
 class StreamLayer:
     """装在某个标准流之上的一层替身：自己处理一部分写入，其余转交给底下的流 `base`（`_inline_children` 按线程分流的流即是）。
-    `cli_exit` 与 `lambda_exit` 执行期间不换掉这一层，只把这条链最底下那一层的 `base` 换成辅助自己的流，结束时改回执行之前的流。"""
+    各执行入口（`cli_exit`、`main_exit`、`lambda_exit`、`call_exit`）执行期间不换掉这一层，只把这条链最底下那一层的 `base` 换成辅助自己的
+    流，结束时改回执行之前的流。"""
 
     base: Any
 
@@ -258,29 +287,39 @@ class _Stdio:
 
 
 def written_so_far() -> tuple[str, str]:
-    """`cli_exit` 或 `lambda_exit` 执行期间调用：两条流至此写出的全文 (标准输出, 标准错误)，读而不取走，执行结束时的出口里照样有它们；
-    与出口一样按 UTF-8 严格解码，解码不了即抛出。用例要核对命令执行到某一步时已经写出了什么，在布置的替身里调用它。不在执行期间调用
-    （只在单独使用的 `logging_without_test_handlers` 块里也算不在）即抛出 RuntimeError。
+    """一次执行（`cli_exit`、`main_exit`、`lambda_exit` 或 `call_exit`）期间调用：两条流至此写出的全文 (标准输出, 标准错误)，读而不取走，
+    执行结束时的出口里照样有它们；与出口一样按 UTF-8 严格解码，解码不了即抛出。用例要核对命令执行到某一步时已经写出了什么，在布置的
+    替身里调用它。不在执行期间调用（只在单独使用的 `logging_without_test_handlers` 块里也算不在）即抛出 RuntimeError。
+
+    读之前先冲出标准输出的缓冲：调用过它的那一次执行里，标准输出上 Python 写出的与子进程继承描述符写出的先后不再与真实进程相同（真实
+    进程里缓冲写满或结束时才冲出），要核这个先后的用例不调用它。
 
     例：替身里 `calls.append(("schedule", *written_so_far()))`，之后 `assert calls == [("schedule", "", "plan: 1 job(s) …\n")]`
     """
     with _HOLDERS_LOCK:
         stdio = next((holder.stdio for holder in _HOLDERS if holder.stdio is not None), None)
     if stdio is None:
-        raise RuntimeError("written_so_far 只在 cli_exit 或 lambda_exit 执行期间可用")
+        raise RuntimeError("written_so_far 只在 cli_exit、main_exit、lambda_exit 或 call_exit 执行期间可用")
     return stdio.written()
 
 
 def _is_test_log_handler(handler: logging.Handler) -> bool:
+    """测试框架自己挂上的日志处理器（它在每一段开始时挂上、结束时摘下）。这一条判定只有这一份：执行期间摘下的、各包共用的测试环境在用例
+    之间复原时略过的，都按它认。"""
     return type(handler).__module__ == "_pytest.logging"
+
+
+def _loggers() -> list[logging.Logger]:
+    """测试进程里此刻的全部 logger：根 logger，与按名字建过的每一个（占位的 PlaceHolder 不算）。"""
+    return [logging.getLogger(), *(lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger))]
 
 
 @contextlib.contextmanager
 def logging_without_test_handlers():
     """在 with 块里摘掉测试框架挂在各 logger 上的处理器，结束后挂回；根 logger 的处理器与级别在结束时复原。块里的日志照真实进程的缺省
-    规则写出（见模块头）。`cli_exit` 与 `lambda_exit` 在执行期间用它；入口返回之后仍在执行的后台进程替身（`_inline_children`）要照真实
-    进程写日志时，用例在等它的那一段用它。改的是整个进程的日志处理器：另一个线程里有一次执行或一段这样的块没有结束时进入即抛出
-    RuntimeError，不动任何状态（见模块头）。
+    规则写出（见模块头）。各执行入口（`cli_exit`、`main_exit`、`lambda_exit`、`call_exit`）在执行期间用它；入口返回之后仍在执行的后台
+    进程替身（`_inline_children`）要照真实进程写日志时，用例在等它的那一段用它。改的是整个进程的日志处理器：另一个线程里有一次执行或
+    一段这样的块没有结束时进入即抛出 RuntimeError，不动任何状态（见模块头）。
 
     例：`with logging_without_test_handlers(): inline_children.settle()`
     """
@@ -289,7 +328,7 @@ def logging_without_test_handlers():
         root = logging.getLogger()
         root_handlers, root_level = list(root.handlers), root.level
         removed: list[tuple[logging.Logger, logging.Handler]] = []
-        for logger in [root, *(lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger))]:
+        for logger in _loggers():
             for handler in list(logger.handlers):
                 if _is_test_log_handler(handler):
                     logger.removeHandler(handler)
@@ -397,7 +436,29 @@ def _end_without_an_exit(helper: str, raised: BaseException | None, routes: _Rou
         raise raised
 
 
-# ── 命令行 ────────────────────────────────────────────────────────────────────
+def _execute(helper: str, stdin: bytes | None, entry: Callable[[], Any], *, log: logging.Handler | None = None,
+             finish: Callable[[Any, io.TextIOWrapper], Any] | None = None) -> tuple[Any, str, str]:
+    """各执行入口共用的一次执行（取法与规则见模块头）：在辅助的描述符与标准流上、摘掉测试框架的日志处理器、另核三条途径，调用一次
+    `entry()`。`log` 给出时执行期间挂在根 logger 上。`entry` 正常返回时，`finish(返回值, 辅助的标准错误)` 在两条流复原之前执行（命令行
+    一类入口在这里把文字形态的退出值写到标准错误），返回值换成它的结果。返回 (返回值, 标准输出全文, 标准错误全文)；没有返回出口时按
+    `_end_without_an_exit` 让用例失败或抛出。"""
+    raised: BaseException | None = None
+    returned: Any = None
+    with _Stdio(helper, stdin) as stdio:
+        with logging_without_test_handlers(), _Routes() as routes:
+            if log is not None:
+                logging.getLogger().addHandler(log)
+            try:
+                returned = entry()
+            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给 `_end_without_an_exit` 分流
+                raised = exc
+        if raised is None and finish is not None:
+            returned = finish(returned, stdio.stderr)
+    _end_without_an_exit(helper, raised, routes, stdio)
+    return returned, stdio.out, stdio.err
+
+
+# ── 命令行与别的 main(argv) 入口 ──────────────────────────────────────────────
 
 class Exit(NamedTuple):
     """命令行的整份出口：退出码、整个标准输出、整个标准错误。"""
@@ -415,8 +476,71 @@ def _exit_status(value: object) -> tuple[int, str]:
     return 1, f"{value}\n"
 
 
+def _takes_argv(main: Callable[..., Any]) -> bool:
+    """main 收不收 argv：签名里有位置参数（含 `*args`）即收，没有（不带参数、只有仅限关键字的参数或 `**kwargs`）即不收；取不到签名时
+    按收处理。"""
+    try:
+        parameters = inspect.signature(main).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) for p in parameters)
+
+
+def _main_exit(helper: str, main: Callable[..., Any], argv: Sequence[str], stdin: bytes | None, script: str) -> Exit:
+    """`cli_exit` 与 `main_exit` 的那一次执行：`sys.argv` 设成 `[script, *argv]`（真实进程里启动的脚本与它的参数；argparse 不给 prog 时
+    取它的文件名作程序名），按签名调用 `main(list(argv))` 或不带参数的 `main()`（见 `_takes_argv`），main 结束时复原 `sys.argv`；返回值
+    与它抛出的 SystemExit 按 `sys.exit(main(argv))` 的规则折成退出码，文字形态的退出值写到标准错误。"""
+    takes_argv = _takes_argv(main)
+
+    def entry() -> object:
+        saved = sys.argv
+        sys.argv = [script, *argv]
+        try:
+            return main(list(argv)) if takes_argv else main()
+        except SystemExit as exc:
+            return exc.code
+        finally:
+            sys.argv = saved
+
+    def finish(returned: object, stderr: io.TextIOWrapper) -> int:
+        code, extra = _exit_status(returned)
+        stderr.write(extra)
+        return code
+
+    code, out, err = _execute(helper, stdin, entry, finish=finish)
+    return Exit(code, out, err)
+
+
+def main_exit(main: Callable[..., Any], argv: Sequence[str], *, stdin: bytes | None = None) -> Exit:
+    """从一个 main 入口进入执行一次，取回整份出口（怎样取、取不到什么、三条途径怎样核，见模块头）。用于由 `sys.exit(main())` 进入的
+    脚本与包入口：仓库 `tools/` 下的工具（`main(argv)` 形态，真实进程里不给 argv、由 argparse 从 sys.argv 取），与不带参数、自己读
+    sys.argv 的入口（Nova Act worker 的 `run_scope.main`）。
+
+    怎样调用按 main 的签名定：收位置参数（含 `*args`）的调用 `main(list(argv))`，不收的（不带参数，或只有仅限关键字的参数）调用
+    `main()`，取不到签名的按收处理。两种入口执行期间的 `sys.argv` 相同，都是 `[main 所在脚本文件的绝对路径, *argv]`，与真实进程
+    `python 脚本 argv…` 相同（真实进程里的 `sys.argv[0]` 是启动时写的那个路径，文件名相同）：不带参数的入口读到的 `sys.argv[1:]` 就是
+    给出的 argv，argparse 不给 prog 时用法与报错里的程序名是脚本的文件名。main 须是定义在某个文件里的函数，取不到所在的文件时抛出
+    TypeError。
+
+    `stdin` 是标准输入的字节，不给即空设备。main 的返回值与它抛出的 SystemExit（argparse 报错与 --help 以它结束）按真实进程
+    `sys.exit(main(argv))` 的规则折成退出码：None 是 0，整数原样，别的值写出它的文字到标准错误、以 1 退出。Ctrl-C 与三条途径上的输出让
+    用例失败；别的异常照常抛出，至此取到的两条流写回测试进程的标准输出与标准错误。`cli_exit` 是它在命令行 main 上的特例。
+
+    例：`assert main_exit(ddb_capacity.main, ["--report", str(rep), "--", "status"]) == Exit(0, "", "")`；
+    `main_exit(rs.main, [], stdin=job_line)` 以 job 模式执行一次 worker 的入口
+    """
+    if not callable(main):
+        raise TypeError(f"main_exit 的入口须是可调用的 main 函数，给出的是 {main!r}")
+    script = getattr(main, "__globals__", {}).get("__file__")
+    if not isinstance(script, str):
+        raise TypeError(f"main_exit 的入口须是定义在某个脚本文件里的 main 函数（执行期间 sys.argv[0] 是那个文件），{main!r} 取不到所在的文件")
+    return _main_exit("main_exit", main, argv, stdin, os.path.abspath(script))
+
+
 def cli_exit(argv: Sequence[str], *, stdin: bytes | None = None) -> Exit:
-    """从命令行的 main 进入执行一次 `gherkai <argv>`，取回整份出口（怎样取、取不到什么、三条途径怎样核，见模块头）。
+    """从命令行的 main 进入执行一次 `gherkai <argv>`，取回整份出口（怎样取、取不到什么、三条途径怎样核，见模块头）。即
+    `main_exit(gherkai_cli.__main__.main, argv, stdin=stdin)`，说明里以 cli_exit 自称；执行期间 `sys.argv` 是
+    `[gherkai_cli/__main__.py 的绝对路径, *argv]`，与 `python -m gherkai_cli argv…` 相同（用例把 main 换成替身时同样如此）。
 
     `stdin` 是交给命令的标准输入的字节，不给即空设备。main 的返回值与它抛出的 SystemExit（argparse 报错与 --help 以它结束）按真实进程
     `sys.exit(main())` 的规则折成退出码，文字形态的退出值写到标准错误；Ctrl-C 与三条途径上的输出让用例失败；别的异常照常抛出。没有返回
@@ -427,20 +551,7 @@ def cli_exit(argv: Sequence[str], *, stdin: bytes | None = None) -> Exit:
     """
     import gherkai_cli.__main__ as cli_main
 
-    raised: BaseException | None = None
-    with _Stdio("cli_exit", stdin) as stdio:
-        with logging_without_test_handlers(), _Routes() as routes:
-            try:
-                returned: object = cli_main.main(list(argv))
-            except SystemExit as exc:
-                returned = exc.code
-            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给下面分流
-                raised, returned = exc, None
-        if raised is None:
-            code, extra = _exit_status(returned)
-            stdio.stderr.write(extra)
-    _end_without_an_exit("cli_exit", raised, routes, stdio)
-    return Exit(code, stdio.out, stdio.err)
+    return _main_exit("cli_exit", cli_main.main, argv, stdin, os.path.abspath(cli_main.__file__))
 
 
 def installed_as(monkeypatch, release: str | None) -> None:
@@ -464,27 +575,94 @@ def installed_as(monkeypatch, release: str | None) -> None:
     monkeypatch.setattr(metadata, "version", version)
 
 
-# ── 公开函数与 Lambda ────────────────────────────────────────────────────────
+# ── 公开函数、函数入口与 Lambda ──────────────────────────────────────────────
 
-class Raised(NamedTuple):
-    """一次调用抛出的异常：确切的类型与 str(异常) 的整句。与期望相等要求类型相同（不是子类）、整句相等。"""
+class _RaisedFields(NamedTuple):
     type: type
     message: str
 
 
+class Raised(_RaisedFields):
+    """一次调用抛出的异常：确切的类型与 str(异常) 的整句。与期望相等要求类型相同（不是子类）、整句相等；用例写出的期望是
+    `Raised(类型, "整句")`。
+
+    辅助取回的 `Raised`（`outcome`、`call_exit` 与 `lambda_exit` 的返回值，`Logged.exc`）另带 `error`：抛出的那个异常对象。它不是具名
+    元组的一项：普通的相等、`typed` 的比较与 `repr` 都只有类型与整句。用例要核异常的字段、起因（`__cause__`）或 botocore 的 `response`
+    时，先整份比 `Raised`，再从 `error` 取；用例写出的期望没有本体，`error` 为 None。留着异常对象不延长失败的那几帧的局部变量（见 `of`）。
+
+    例：`got = outcome(store.load, run_id)`，`assert (got, Raised.of(got.error.__cause__)) == (Raised(StoreError, "……"),
+    Raised(OSError, "……"))`
+    """
+    error: BaseException | None = None
+
+    @classmethod
+    def of(cls, error: BaseException) -> "Raised":
+        """一个异常对象的 `Raised`：确切的类型、整句，`error` 是它本身。
+
+        异常的回溯引着它经过的各帧，帧又引着各自的局部变量：留着异常对象，失败的函数持有的锁、没有冲出的文件、带终结器的对象就活到用例
+        丢下 `Raised` 之后，真实进程里它们在异常被丢下时就放开了。所以这里先把它与它的起因、上下文（`__cause__`、`__context__`，异常组里的
+        各个异常同此）的回溯里已经结束的各帧的局部变量当场释放（`traceback.clear_frames`；还在执行的帧不动）：在执行入口里，终结器因此在
+        执行期间执行，三条途径照样看得到；异常的字段、起因与回溯的位置照样取得到。"""
+        if not isinstance(error, BaseException):
+            raise TypeError(f"Raised.of 收的是异常对象，给出的是 {error!r}")
+        _release_finished_frames(error)
+        raised = cls(type(error), str(error))
+        raised.error = error
+        return raised
+
+
+def _release_finished_frames(error: BaseException) -> None:
+    """error 与它经 `__cause__`、`__context__`、异常组连着的每一个异常，回溯里已经结束的帧的局部变量释放；还在执行的帧不动。"""
+    pending: list[BaseException | None] = [error]
+    seen: set[int] = set()
+    while pending:
+        exc = pending.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        traceback.clear_frames(exc.__traceback__)
+        pending += [exc.__cause__, exc.__context__, *(exc.exceptions if isinstance(exc, BaseExceptionGroup) else ())]
+
+
 def outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """调用一次，返回它的返回值；抛出 Exception 时返回 `Raised(类型, 整句)`。pytest.fail 一类的 BaseException 照常抛出。
+    """调用一次，返回它的返回值；抛出 Exception 时返回 `Raised(类型, 整句)`，它的 `error` 是那个异常。pytest.fail 一类的 BaseException
+    照常抛出。
 
     例：`assert outcome(parse_version, "2.0") == Raised(ValueError, "协议版本 2.0 不是整数")`
     """
     try:
         return call(*args, **kwargs)
     except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
-        return Raised(type(exc), str(exc))
+        return Raised.of(exc)
+
+
+class CallExit(NamedTuple):
+    """一次函数调用的整份出口：返回值（抛出 Exception 时是 `Raised`）、整个标准输出、整个标准错误。"""
+    value: Any
+    out: str
+    err: str
+
+
+def call_exit(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> CallExit:
+    """调用一次 `fn(*args, **kwargs)`，取回返回值与这一次调用写出的整个标准输出、整个标准错误（怎样取、取不到什么、三条途径怎样核，见
+    模块头）。用于不经命令行、自己往两条流写字的函数：worker 与 core 里写日志行的函数、事件出口、runtime 里由几个入口共用的函数。
+
+    界线：函数的使用者是某条命令时（子命令的处理函数、它的渲染与提示函数、部署 provider 的各个动作），使用者看到的是那条命令的出口，
+    用例从 `cli_exit` 或 `DeployRig.run` 进入；使用者是 Lambda 的 handler 时从 `lambda_exit` 进入。这些情形不用它。
+
+    fn 抛出 Exception 时返回值记为 `Raised`（带着那个异常）；SystemExit 不折成退出码（那是命令行入口的规则），与别的不是 Exception 的
+    BaseException 一样照常抛出；Ctrl-C 与三条途径上的输出让用例失败。日志照真实进程的缺省规则写到标准错误，不另记。标准输入是空设备。
+
+    例：`assert call_exit(rs.log, "worker: 连接被关闭") == CallExit(None, "", "worker: 连接被关闭\\n")`
+    """
+    if not callable(fn):
+        raise TypeError(f"call_exit 的第一个参数须是可调用的函数，给出的是 {fn!r}")
+    value, out, err = _execute("call_exit", None, lambda: outcome(fn, *args, **kwargs))
+    return CallExit(value, out, err)
 
 
 class Logged(NamedTuple):
-    """一条日志记录：级别名、消息（已代入参数），带异常时是那个异常的 `Raised`，否则 None。"""
+    """一条日志记录：级别名、消息（已代入参数），带异常时是那个异常的 `Raised`（`error` 是它本身），否则 None。"""
     level: str
     message: str
     exc: Raised | None
@@ -502,7 +680,7 @@ class _LambdaLog(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         exc = None
         if record.exc_info and record.exc_info[1] is not None:
-            exc = Raised(type(record.exc_info[1]), str(record.exc_info[1]))
+            exc = Raised.of(record.exc_info[1])
         self.records.append(Logged(record.levelname, record.getMessage(), exc))
 
 
@@ -522,7 +700,7 @@ def _lines(text: str) -> list[str]:
 
 
 def lambda_exit(handler: Callable[..., Any], *args: Any, **kwargs: Any) -> LambdaExit:
-    """调用一次 Lambda handler（或用例包好的零参数入口），取回这一次调用的整份出口（怎样取、三条途径怎样核，见模块头）。
+    """调用一次 Lambda handler，取回这一次调用的整份出口（怎样取、三条途径怎样核，见模块头）。
 
     handler 抛出 Exception 时返回值记为 `Raised`（Lambda 把它当这次调用失败）；Ctrl-C 与三条途径上的输出让用例失败，别的 BaseException
     照常抛出。标准输出与标准错误按 \\n 切成行，不筛行、不去空行。
@@ -531,19 +709,8 @@ def lambda_exit(handler: Callable[..., Any], *args: Any, **kwargs: Any) -> Lambd
     ["skip: run run-1 的……"], [], [])`
     """
     log = _LambdaLog()
-    raised: BaseException | None = None
-    value: Any = None
-    with _Stdio("lambda_exit", None) as stdio:
-        with logging_without_test_handlers(), _Routes() as routes:
-            logging.getLogger().addHandler(log)
-            try:
-                value = handler(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001 —— 异常本身就是要比对的出口
-                value = Raised(type(exc), str(exc))
-            except BaseException as exc:  # noqa: BLE001 —— 复原之后再交给下面分流
-                raised = exc
-    _end_without_an_exit("lambda_exit", raised, routes, stdio)
-    return LambdaExit(value, _lines(stdio.out), _lines(stdio.err), list(log.records))
+    value, out, err = _execute("lambda_exit", None, lambda: outcome(handler, *args, **kwargs), log=log)
+    return LambdaExit(value, _lines(out), _lines(err), list(log.records))
 
 
 # ── worker 子进程 ────────────────────────────────────────────────────────────
@@ -596,32 +763,40 @@ def novaact_worker_exit(*args: str, stdin: bytes | str | None = None, env: Mappi
     return process_exit([sys.executable, "-m", "gherkai_worker_novaact", *args], stdin=stdin, env=env, cwd=cwd, timeout=timeout)
 
 
-# ── 比较：按确切类型的相等，--json 的标准输出与逐行 JSON 的读法 ──────────────
+# ── 比较：按确切类型的相等，按要素比的期望，--json 的标准输出与逐行 JSON 的读法 ──
 
-def _same(a: Any, b: Any) -> bool:
-    """`typed` 的那一层相等：两边的确切类型相同（子类不认）且各部分按同一规则相等。数据类比全部字段（声明为不参与相等的也比）；字典比
-    键的集合与各值，键也按确切类型比，不比键的先后；列表、元组与具名元组按序比；集合的元素按确切类型配对；浮点数比 repr（同一个值只有
-    一种 repr，-0.0 与 0.0 的不同）；其余的值类型相同之后按 `==` 比。嵌在里面的比较对象按它自己的规则比。"""
-    if isinstance(a, _Typed):
-        return a == b
-    if isinstance(b, _Typed):
-        return b == a
-    if type(a) is not type(b):
+def _same(actual: Any, expected: Any) -> bool:
+    """`typed` 的那一层相等，actual 是取回的值、expected 是期望：两边的确切类型相同（子类不认）且各部分按同一规则相等。期望里的匹配对象
+    （`matching`、`matching_text`）把 actual 里对应的那一处交给它的判定函数；匹配对象出现在 actual 里即抛出 TypeError。数据类比全部字段
+    （声明为不参与相等的也比）；字典比键的集合与各值，键也按确切类型比，不比键的先后；列表、元组与具名元组按序比（`Raised` 是具名元组，
+    它带着的异常本体不是一项，不在比较之内）；集合的元素按确切类型配对；浮点数比 repr（同一个值只有一种 repr，-0.0 与 0.0 的不同）；
+    其余的值类型相同之后按 `==` 比。嵌在 actual 里的比较对象（如 `json_doc` 读出的值）按它自己的规则比，嵌在期望里的取它包着的值。"""
+    if isinstance(actual, _Matching):
+        raise TypeError(f"按要素比的匹配对象 {actual!r} 只写在期望一侧，这里出现在取回的值里")
+    if isinstance(expected, _Matching):
+        return expected.holds_for(_unwrapped(actual))
+    if isinstance(actual, _Typed):
+        return type(actual).__eq__(actual, expected)
+    if isinstance(expected, _Typed):
+        return _same(actual, expected.value)
+    if type(actual) is not type(expected):
         return False
-    if dataclasses.is_dataclass(a) and not isinstance(a, type):
-        return all(_same(getattr(a, f.name), getattr(b, f.name)) for f in dataclasses.fields(a))
-    if isinstance(a, dict):
-        keys_of_b = {key: key for key in b}  # 先按 `==` 找到 b 里对应的键，再按确切类型核它
-        return len(a) == len(b) and all(
-            key in keys_of_b and _same(key, keys_of_b[key]) and _same(item, b[keys_of_b[key]]) for key, item in a.items())
-    if isinstance(a, (list, tuple)):
-        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
-    if isinstance(a, (set, frozenset)):
-        members_of_b = {member: member for member in b}
-        return len(a) == len(b) and all(member in members_of_b and _same(member, members_of_b[member]) for member in a)
-    if isinstance(a, float):
-        return repr(a) == repr(b)
-    return bool(a == b)
+    if dataclasses.is_dataclass(actual) and not isinstance(actual, type):
+        return all(_same(getattr(actual, f.name), getattr(expected, f.name)) for f in dataclasses.fields(actual))
+    if isinstance(actual, dict):
+        expected_keys = {key: key for key in expected}  # 先按 `==` 找到期望里对应的键，再按确切类型核它
+        return len(actual) == len(expected) and all(
+            key in expected_keys and _same(key, expected_keys[key]) and _same(item, expected[expected_keys[key]])
+            for key, item in actual.items())
+    if isinstance(actual, (list, tuple)):
+        return len(actual) == len(expected) and all(_same(x, y) for x, y in zip(actual, expected))
+    if isinstance(actual, (set, frozenset)):
+        expected_members = {member: member for member in expected}
+        return len(actual) == len(expected) and all(
+            member in expected_members and _same(member, expected_members[member]) for member in actual)
+    if isinstance(actual, float):
+        return repr(actual) == repr(expected)
+    return bool(actual == expected)
 
 
 def _unwrapped(value: Any) -> Any:
@@ -629,7 +804,8 @@ def _unwrapped(value: Any) -> Any:
 
 
 class _Typed:
-    """`typed` 给出的比较对象：与另一个值相等，当且仅当两者按 `_same` 相等（另一边也是比较对象时按它的规则比）。显示的是包着的值。"""
+    """`typed` 给出的比较对象：包着的是取回的值，与另一个值（期望）相等，当且仅当两者按 `_same` 相等（期望也包成比较对象时取它包着的
+    值）。显示的是包着的值。"""
     __slots__ = ("value",)
     __hash__ = None  # type: ignore[assignment]
 
@@ -646,19 +822,76 @@ class _Typed:
 def typed(value: Any) -> _Typed:
     """包成按确切类型比的对象：`None`、`bool`、`int`、`float`、`str`、`Decimal`、枚举成员各不相等（`False` 与 `0`、`2` 与 `2.0`、
     `Status.PASSED` 与 `"passed"` 都分得开），浮点数按值比并分出 -0.0；字典、列表、元组、具名元组、集合与数据类逐层比，每一层取确切的
-    类型，子类不认；字典不比键的先后。Python 的普通相等把前面这些都算相等，读回的记录被改写了类型时照不出。
+    类型，子类不认；字典不比键的先后。Python 的普通相等把前面这些都算相等，读回的记录被改写了类型时照不出。包着的是取回的值，另一边是
+    期望：期望里按要素比的部分写成 `matching` 或 `matching_text`，交给它判定。
 
     例：`assert typed(store.load_run_state(run_id)) == typed(RunState(...))`。另一边不包时同样按这一层比：`typed(实际) == 期望`。
     """
     return _Typed(value)
 
 
+class _Matching:
+    """期望里按要素比的一处，由 `matching` 与 `matching_text` 给出（规则见模块头「按要素比」条）。`typed`、`json_doc` 与 `json_lines` 的
+    比较遇到它时调用 `holds_for`；不经这三种比较、直接用 `==` 与一个值相比时抛出 TypeError：普通的相等分不出确切的类型，按要素比只在
+    这三种比较里判定。`repr` 是给出的说明。"""
+    __slots__ = ("description", "predicate")
+    __hash__ = None  # type: ignore[assignment]
+
+    def __init__(self, description: str, predicate: Callable[[Any], Any]) -> None:
+        if type(description) is not str:
+            raise TypeError(f"matching 的说明须是一句文字（str），给出的是 {description!r}")
+        if not callable(predicate):
+            raise TypeError(f"matching 的判定须是可调用的函数，给出的是 {predicate!r}")
+        self.description, self.predicate = description, predicate
+
+    def holds_for(self, value: Any) -> bool:
+        """取回的那一处 value 合不合这个期望：判定函数返回真值即合，抛出 Exception 算不合。"""
+        try:
+            return bool(self.predicate(value))
+        except Exception:  # noqa: BLE001 —— 判定函数抛出算不相等
+            return False
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _Typed):   # `期望 == typed(实际)` 这种写法：交给那个比较对象，按同一层比
+            return type(other).__eq__(other, self)
+        raise TypeError(f"按要素比的期望 {self.description} 只在 typed、json_doc 与 json_lines 的比较里判定，不与 {other!r} 直接相比："
+                        "把取回的值包成 typed(…) 再比")
+
+    def __repr__(self) -> str:
+        return self.description
+
+
+def matching(description: str, predicate: Callable[[Any], Any]) -> _Matching:
+    """期望里按要素比的一处：用例固定不了的部分（真实子进程里的时刻、耗时、随机标识）写成它。`typed`、`json_doc` 与 `json_lines` 的比较
+    把取回的那一处交给 predicate，返回真值即相等，抛出异常算不相等（取回的值类型不对时判定函数多半抛出，同样算不相等）；其余部分照旧
+    按确切类型比。description 是它的 `repr`，失败时的差异里显示它。只写在期望一侧。
+
+    例：`assert json_doc(meta, end="") == {"created_at": matching("<带时区的时刻>", lambda t: datetime.fromisoformat(t).tzinfo is not None),
+    ...}`
+    """
+    return _Matching(description, predicate)
+
+
+def matching_text(pattern: str) -> _Matching:
+    """按正则整串匹配的字符串：取回的那一处须恰是 str，且 `re.fullmatch(pattern, …)` 匹配。说明是 `<整串匹配 pattern 的字符串>`。正则
+    写错时在这里抛出 re.error。
+
+    例：`assert json_doc(got.out) == {"run_id": matching_text(r"\\d{8}T\\d{6}Z-[0-9a-f]{6}"), ...}`
+    """
+    compiled = re.compile(pattern)
+    return _Matching(f"<整串匹配 {pattern!r} 的字符串>",
+                     lambda value: type(value) is str and compiled.fullmatch(value) is not None)
+
+
 _JSON_SCALARS = (str, int, float, bool, type(None))
 
 
 def _check_json(value: Any, path: str) -> None:
-    """期望里只许出现 JSON 读得出的类型（各取确切的类型），出现别的即抛出 TypeError，说明里给出它在期望里的位置。"""
+    """期望里只许出现 JSON 读得出的类型（各取确切的类型）与按要素比的匹配对象（交给它判定），出现别的即抛出 TypeError，说明里给出它在
+    期望里的位置。"""
     kind = type(value)
+    if kind is _Matching:
+        return
     if kind is dict:
         for key, item in value.items():
             if type(key) is not str:
@@ -675,7 +908,8 @@ def _check_json(value: Any, path: str) -> None:
 
 class _JsonValue(_Typed):
     """`json_doc` 与 `json_lines` 读出的值：与期望按 `typed` 那一层相等。读出的一侧只可能是 JSON 的七种类型，期望里出现别的类型就是期望
-    写错了：按内容算相等会让它冒充 JSON 值，按类型算不等会显示两份看起来一样的值，所以比较时抛出 TypeError、指出它在期望里的位置。"""
+    写错了：按内容算相等会让它冒充 JSON 值，按类型算不等会显示两份看起来一样的值，所以比较时抛出 TypeError、指出它在期望里的位置。期望里
+    按要素比的匹配对象不在此列，交给它判定。"""
     __slots__ = ()
 
     def __eq__(self, other: object) -> bool:
@@ -741,7 +975,8 @@ def json_doc(text: str, *, end: str = "\n") -> _JsonValue:
 
     返回的对象与写出的期望直接相比，按 `typed` 那一层的确切类型：`false` 与 `0`、`2` 与 `2.0` 都分得开。期望里出现 JSON 没有的类型
     （元组、具名元组、数据类、枚举成员、`Decimal`、字典或列表的子类、集合、非有限的数、不是字符串的键）时比较抛出 TypeError，说明里
-    给出它在期望里的位置。
+    给出它在期望里的位置；按要素比的部分（时刻、耗时、随机标识）写成 `matching` 或 `matching_text`。读出的值本身在 `.value`，要从中
+    取出一项另作比较时用它。
 
     例：`assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r1", ...}, "")`；
     `assert json_doc((run_dir / "run_meta.json").read_bytes().decode("utf-8"), end="") == {...}`
@@ -1162,7 +1397,8 @@ def spawns(*, refuse: "str | Callable[[Spawn], str | None] | None" = None):
     拒绝的那一次照样记进列表，随即抛出 `SpawnRefused`、进程不起；用例在 with 块结束时失败（被观察的代码把这个异常吞掉也一样）。
     「这条用例不许起子进程」的守卫都用它。
 
-    例：`with spawns() as spawned: cli_exit([...])` …… `assert [s.args for s in spawned] == [[sys.executable, "-m", …]]`；
+    例：`with spawns() as spawned: cli_exit([...])` …… `assert spawned == [Spawn("popen", sys.executable, [sys.executable, "-m", …],
+    None, {…})]`；
     `with spawns(refuse="装配期间不应启动子进程"): …`
     """
     _ensure_audit_hook()

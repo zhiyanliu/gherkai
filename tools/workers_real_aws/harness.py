@@ -6,9 +6,9 @@
   按路径载入仓库里的 `deploy_aws/tests/test_workers.py`（模块名取 `test_workers`），取得到 pytest 的断言改写钩子时经它载入，
   失败信息与直接执行原文件相同。原模块的 test_ 函数与辅助名字复制进本模块，pytest 在本模块里收集到同一批用例；用例与
   辅助函数仍经**原模块的全局**读 PREFIX / ACCOUNT / REGISTRY / REGION，夹具用 monkeypatch 改原模块对象上的这四个属性。
-  各包共用的测试环境（cli/tests/_test_environment.py 的 `FIXTURES`：凭证隔离、项目配置与隧道令牌的环境变量、颜色与宽度）
-  在 deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，同样把这几个夹具复制进本模块；real 下凭证隔离那一项换成
-  什么也不做的同名夹具（用例要经宿主的凭证链取得真实凭证），其余照常生效。`_aws_env` 与 `aws` 在这里重定义，`_aws_env` 依赖
+  各包共用的测试环境（cli/tests/_test_environment.py 的 `FIXTURES`：凭证隔离、生产代码读的别的环境变量、颜色与宽度、日志的状态
+  与模块级的缓存）在 deploy_aws/tests 下经那里的 conftest 生效，本装置不经那个目录，同样把这几个夹具复制进本模块；real 下凭证隔离
+  那一项换成什么也不做的同名夹具（用例要经宿主的凭证链取得真实凭证），其余照常生效。`_aws_env` 与 `aws` 在这里重定义，`_aws_env` 依赖
   凭证隔离、排在它之后。
   本文件不以 `test_` 开头，仓库的 pytest 配置不会顺带收集它；在命令行上显式给出它的路径时 pytest 照常收集。
 

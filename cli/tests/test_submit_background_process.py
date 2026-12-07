@@ -22,7 +22,7 @@ import pytest
 from gherkai_core.adapters.run_store import run_dir
 from gherkai_core.wire import WORKER_PROTOCOL_VERSION
 
-from _exits import Exit, File, cli_exit, tree
+from _exits import Exit, File, cli_exit, json_doc, matching, tree
 from _fake_worker import FAKE_DETERMINISTIC_STEPS, FAKE_MIN_GRACE_S, FAKE_MODEL_ID
 
 _ECHO = Path(__file__).resolve().parents[2] / "core" / "tests" / "fixtures" / "echo_worker.py"
@@ -61,33 +61,16 @@ def _wait_for_the_advancer_to_exit(path: Path, timeout: float = 60.0) -> None:
         time.sleep(0.05)
 
 
-class _Instant:
-    """与一个带时区的 ISO 8601 时刻文字相等：时刻每次执行都不同，按要素比（是带时区的时刻，且不早于 `after`）。"""
-
-    def __init__(self, after: "str | None" = None) -> None:
-        self.after = after
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, str):
-            return False
-        try:
-            at = datetime.fromisoformat(other)
-        except ValueError:
-            return False
-        return at.tzinfo is not None and (self.after is None or at >= datetime.fromisoformat(self.after))
-
-    def __repr__(self) -> str:
-        return "<时刻>" if self.after is None else f"<不早于 {self.after} 的时刻>"
+def _instant(after: "str | None" = None):
+    """按要素比的时刻：带时区的 ISO 8601 时刻文字，且不早于 `after`（时刻每次执行都不同）。"""
+    def holds(text: str) -> bool:
+        at = datetime.fromisoformat(text)
+        return at.tzinfo is not None and (after is None or at >= datetime.fromisoformat(after))
+    return matching("<时刻>" if after is None else f"<不早于 {after} 的时刻>", holds)
 
 
-class _Duration:
-    """与一个非负的浮点数相等：耗时每次执行都不同，按要素比。"""
-
-    def __eq__(self, other: object) -> bool:
-        return type(other) is float and other >= 0
-
-    def __repr__(self) -> str:
-        return "<耗时>"
+# 按要素比的耗时：非负的浮点数（耗时每次执行都不同）
+_DURATION = matching("<耗时>", lambda value: type(value) is float and value >= 0)
 
 
 def _job(scope: str) -> dict:
@@ -97,9 +80,10 @@ def _job(scope: str) -> dict:
             "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}
 
 
-def _json(entry: File) -> object:
+def _record(entry: File):
+    """被测代码写下的一个 JSON 记录文件（末尾没有换行），按 `json_doc` 读出。"""
     assert isinstance(entry, File), entry
-    return json.loads(entry.data.decode("utf-8"))
+    return json_doc(entry.data.decode("utf-8"), end="")
 
 
 def _report_body(entry: File) -> str:
@@ -131,35 +115,35 @@ def test_local_submit_starts_a_real_background_advancer_that_finishes_the_run(tm
     records = tree(reports / run_id)
     assert got == Exit(0, f"{run_id}\n", "plan: 1 job(s)  (default_engine=novaact)\n已提交（本机后台推进中）。查进度："
                                          f"gherkai status {run_id} --backend local --report-dir {reports.resolve()}\n")
-    state = _json(records["run_state.json"])
-    result_id = state["jobs"][0]["result_id"]
+    state = _record(records["run_state.json"])
+    result_id = state.value["jobs"][0]["result_id"]
     assert {name: type(entry).__name__ for name, entry in records.items()} == {
         ".": "Dir", ".runstate.lock": "File", "events.db": "File", "index.html": "File", "jobs": "Dir",
         f"jobs/{result_id}.json": "File", "manifest.json": "File", "reconcile.log": "File", "run_meta.json": "File",
         "run_state.json": "File"}
-    meta = _json(records["run_meta.json"])
-    created = meta["created_at"]
+    meta = _record(records["run_meta.json"])
+    created = meta.value["created_at"]
     assert (records[".runstate.lock"], records["reconcile.log"]) == (File(b""), File(b""))
     assert meta == {
         "schema_version": 2, "cli_version": metadata.version("gherkai"), "worker_protocol_version": 2,
-        "run_id": run_id, "created_at": _Instant(), "deadline_at": _Instant(created), "jobs": [_job(scope)],
+        "run_id": run_id, "created_at": _instant(), "deadline_at": _instant(created), "jobs": [_job(scope)],
         "extra_http_headers": None, "max_concurrency": 4, "steps_dir": None, "worker_variant": None, "worker_task_defs": None,
         "session_warmup_url": None}
     # 期限比创建时刻晚 1510 秒：这个 job 的预算 300 秒加上本机 submit 按 novaact 的停止宽限算出的尾段与一次性余量
-    assert datetime.fromisoformat(meta["deadline_at"]) - datetime.fromisoformat(created) == timedelta(seconds=1510)
+    assert datetime.fromisoformat(meta.value["deadline_at"]) - datetime.fromisoformat(created) == timedelta(seconds=1510)
     assert state == {
-        "detached": True, "run_id": run_id, "status": "passed", "started_at": _Instant(created),
-        "ended_at": _Instant(created), "high_water_mark": 5, "claim_count": 1,
-        "jobs": [{"scope_id": scope, "status": "passed", "session_id": "echo-sess", "claimed_at": _Instant(created),
+        "detached": True, "run_id": run_id, "status": "passed", "started_at": _instant(created),
+        "ended_at": _instant(created), "high_water_mark": 5, "claim_count": 1,
+        "jobs": [{"scope_id": scope, "status": "passed", "session_id": "echo-sess", "claimed_at": _instant(created),
                   "result_id": result_id}]}
     assert re.fullmatch(r"[0-9a-f]{16}", result_id), result_id
-    assert _json(records[f"jobs/{result_id}.json"]) == {
-        "job": _job(scope), "status": "passed", "duration_ms": _Duration(), "total_tokens": None, "total_time_worked_s": None,
+    assert _record(records[f"jobs/{result_id}.json"]) == {
+        "job": _job(scope), "status": "passed", "duration_ms": _DURATION, "total_tokens": None, "total_time_worked_s": None,
         "session_id": "echo-sess", "error_type": None, "message": None, "report_refs": [],
-        "scenarios": [{"scenario_id": scope, "status": "passed", "duration_ms": _Duration(), "report_refs": [],
+        "scenarios": [{"scenario_id": scope, "status": "passed", "duration_ms": _DURATION, "report_refs": [],
                        "steps": [{"index": 0, "status": "passed", "duration_ms": None, "votes": None, "error_type": None,
                                   "message": None, "report_refs": [], "shortcircuited": False}]}]}
-    assert _json(records["manifest.json"]) == {"schema_version": 1, "run_id": run_id, "created_at": _Instant(created),
+    assert _record(records["manifest.json"]) == {"schema_version": 1, "run_id": run_id, "created_at": _instant(created),
                                                "report_index": []}
     events = SqliteEventReader(reports / run_id / "events.db").records()
     # 到达时刻与退出时刻每次不同，不在比较之内；其余各项整份比对

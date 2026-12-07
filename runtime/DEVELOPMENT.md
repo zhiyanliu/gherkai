@@ -154,7 +154,7 @@ uv run pytest -q runtime/tests   # 仓库根：只运行本包单测（`uv run p
 
 `uv sync` 按根依赖装上本包的 `tunnel` 组件（ngrok 的 Python SDK，ADR 0037 决策 2c）；真实执行带 `--expose-local` 的命令另要设环境变量
 `NGROK_AUTHTOKEN`，不需要 ngrok 可执行文件。单测从不起真实隧道：`tests/conftest.py` 的自动夹具把 `tunnel._import_sdk` 换成一被调用即让
-用例失败的函数；`NGROK_AUTHTOKEN` 与别的环境布置（凭证与 AWS 配置文件、项目配置文件、颜色与宽度）由各包共用的
+用例失败的函数；`NGROK_AUTHTOKEN` 与别的环境布置（凭证与 AWS 配置文件、生产代码读的别的环境变量、颜色与宽度、日志的状态与模块级的缓存）由各包共用的
 `cli/tests/_test_environment.py` 固定，这里的 `conftest.py` 导入它的夹具。要用假 SDK 的用例经 `NgrokTunnel(load_sdk=...)` 注入。交接协议的用例用真实的 `os.pipe`
 与线程，`redirect_output` 这类改接本进程描述符的在子进程里验证。
 

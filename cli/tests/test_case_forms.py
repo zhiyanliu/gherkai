@@ -2,9 +2,10 @@
 
 工具自己的用例：每条规则各有报出的样例与放行的样例（相近而合乎形态的写法、不是 Exception 子类的类、输入一侧的同名写法），每格一条，
 期望是整份命中清单的字面量；样例逐个用到工具里各张名单的每一项（取一部分的方法与函数、改写与切开的写法、共用入口与它们的字段、
-读出口的共用辅助、夹具、子进程的写法、打开方式、期望一侧经过的包装、钉住常量的写法）。工具里的几张表（共用入口、读出口与读文件的
-共用辅助、worker 的入口函数、仓库路径常量、测试目录、Lambda 的入口、规则）与字面量整份相等。命令行经真实子进程（`process_exit`）
-执行，出口整份比对：仓库之外的文件直接给出；仓库里的文件、目录的展开、登记的例外与别的测试文件里的钉法，在临时目录里搭一个仓库的
+读出口的共用辅助、记下调用与文件操作的共用辅助、夹具、子进程的写法、打开方式、期望一侧经过的包装、钉住常量的写法）。工具里的几张表
+（共用入口、读出口与读文件的共用辅助、记下调用与文件操作的共用辅助、worker 的入口函数、仓库路径常量、测试目录、Lambda 的入口、规则）
+与字面量整份相等；共用入口的各字段另与辅助返回的出口类型的字段对照，各表点名的 `_exits` 辅助都在它的 `__all__` 里。命令行经真实
+子进程（`process_exit`）执行，出口整份比对：仓库之外的文件直接给出；仓库里的文件、目录的展开、登记的例外与别的测试文件里的钉法，在临时目录里搭一个仓库的
 缩影（工具的副本、指回本仓库的生产包、git 工作区）执行，样例的内容由用例写定。
 
 全仓一条：五个 Python 测试目录里 git 列出的每个 Python 文件（测试文件、辅助模块、conftest 与交给子进程执行的脚本），命中数与「尚有
@@ -15,6 +16,7 @@
 """
 from __future__ import annotations
 
+import ast
 import re
 import shlex
 import subprocess
@@ -24,9 +26,10 @@ from pathlib import Path
 
 import pytest
 
+import _exits
 from _case_forms import (LAMBDA_HANDLERS, PRODUCTION_PACKAGES, REGISTERED, REPO_PATHS, RULES, SHARED_ENTRIES, SHARED_READERS,
-                         TEST_DIRS, WORKER_MAINS, Hit, against_table, files_to_check, read_sources, read_table,
-                         repo_python_files, scan, stale_registrations, summary_lines, unregistered)
+                         SHARED_RECORDERS, TEST_DIRS, WORKER_MAINS, _TRANSPARENT_CALLS, Hit, against_table, files_to_check,
+                         read_sources, read_table, repo_python_files, scan, stale_registrations, summary_lines, unregistered)
 from _exits import Raised, WorkerExit, json_doc, outcome, process_exit
 
 REPO = Path(__file__).resolve().parents[2]
@@ -62,8 +65,38 @@ def test_the_shared_entries_table():
     }
 
 
+def _returned_exit_types() -> dict[str, str]:
+    """共用入口返回的出口类型的名字，取自两个辅助模块的源：函数与方法的返回标注（`_deploy_exits` 不导入：它连带导入部署 provider，命令行
+    前端的测试不依赖它）。"""
+    found = {}
+    for module, rel in (("_exits", "cli/tests/_exits.py"), ("_deploy_exits", "deploy_aws/tests/_deploy_exits.py")):
+        tree = ast.parse((REPO / rel).read_bytes().decode("utf-8"))
+        for node in tree.body:
+            members = [(f"{module}.{node.name}.{m.name}", m) for m in node.body if isinstance(m, ast.FunctionDef)] \
+                if isinstance(node, ast.ClassDef) else [(f"{module}.{node.name}", node)] if isinstance(node, ast.FunctionDef) else []
+            found.update((name, ast.unparse(fn.returns)) for name, fn in members if fn.returns is not None)
+    return found
+
+
+def test_the_shared_entries_give_the_fields_of_the_exits_they_return():
+    """共用入口的表与辅助对得上：各项的字段是它返回的出口类型（`_exits` 里的具名元组）的字段，按先后。"""
+    returned = _returned_exit_types()
+    assert {name: getattr(_exits, returned[name])._fields for name in SHARED_ENTRIES} == SHARED_ENTRIES
+
+
+def test_every_helper_the_tool_names_in_exits_is_a_public_name_of_it():
+    """工具各张表里点名的 `_exits` 辅助（共用入口、读出口与读文件的、记下调用与文件操作的、期望一侧经过的）都在它的 `__all__` 里：
+    辅助改名或删去时表跟着改。"""
+    named = [*SHARED_ENTRIES, *SHARED_READERS, *SHARED_RECORDERS, *_TRANSPARENT_CALLS]
+    assert [name for name in named if name.startswith("_exits.") and name.split(".")[1] not in _exits.__all__] == []
+
+
 def test_the_shared_readers_table():
     assert SHARED_READERS == {"_exits.json_doc": "json", "_exits.json_lines": "json", "_exits.tree": "snapshot"}
+
+
+def test_the_shared_recorders_table():
+    assert SHARED_RECORDERS == {"_exits.aws_requests": "returned", "_exits.file_ops": "with", "_exits.spawns": "with"}
 
 
 def test_the_worker_entries_table():
@@ -88,7 +121,8 @@ def test_the_rules_table():
         "entry-readouterr": "读 capsys、capfd 的 readouterr()，不经共用入口取两条流",
         "entry-subprocess": "用 subprocess.run、check_output 自己取子进程的输出，不经 process_exit",
         "entry-popen": "用 subprocess.Popen 经管道取子进程的输出",
-        "exit-partial": "共用入口的出口只比了一部分：in、startswith、count、len、re、取下标、切片或属性、筛行、strip 之后再比",
+        "exit-partial": "共用入口的出口或记下的调用与文件操作只比了一部分：in、startswith、count、len、re、取下标、切片或属性、"
+                        "筛选、strip 之后再比",
         "raises": "用 pytest.raises 核 Exception 的子类，不经 outcome(...) == Raised(确切的类型, 整句)",
         "json-loads": "用 json.loads、json.load 读共用入口的输出或读回的文件，不经 json_doc（读回的文件给 end=\"\"）、json_lines",
         "read-text": "以文本方式读文件（read_text、文本方式的 open），不取字节按 UTF-8 严格解码（read_bytes().decode(\"utf-8\")，"
@@ -155,13 +189,21 @@ _CELLS = [
         def test_b():
             from gherkai_worker_novaact.__main__ import main
             assert main() == 0
+
+
+        def test_c():
+            from _exits import Exit, main_exit
+            assert main_exit(lambda argv: rs.main(), ["--capabilities"]) == Exit(0, "", "")
         """, [_hit(10, "entry-worker-main", "assert rs.main() == 0"), _hit(11, "entry-worker-main", "run_worker()"),
               _hit(12, "entry-worker-main", "gherkai_worker_novaact.run_scope.main()"),
               _hit(13, "entry-worker-main", "assert worker.main() == 0"), _hit(14, "entry-worker-main", "entry.main()"),
-              _hit(16, "entry-worker-main", "go()"), _hit(21, "entry-worker-main", "assert main() == 0", "test_b")],
-        id="entry-worker-main-under-each-import-name-and-alias"),
+              _hit(16, "entry-worker-main", "go()"), _hit(21, "entry-worker-main", "assert main() == 0", "test_b"),
+              _hit(26, "entry-worker-main", 'assert main_exit(lambda argv: rs.main(), ["--capabilities"]) == Exit(0, "", "")',
+                   "test_c")],
+        id="entry-worker-main-under-each-import-name-and-alias-and-wrapped-before-main-exit"),
     pytest.param("""\
         from _exits import Exit, WorkerExit, main_exit, novaact_worker_exit
+        from gherkai_worker_novaact import __main__ as entry
         from gherkai_worker_novaact import run_scope as rs
 
 
@@ -169,8 +211,10 @@ _CELLS = [
             return 0
 
 
-        def test_a():
+        def test_a(job_line):
             assert main_exit(rs.main, ["--capabilities"]) == Exit(0, "{}\\n", "")
+            assert main_exit(rs.main, [], stdin=job_line) == Exit(0, "", "")
+            assert main_exit(entry.main, ["--match-steps"], stdin=b"[]") == Exit(0, "[]\\n", "")
             assert novaact_worker_exit("--capabilities") == WorkerExit(0, "{}\\n", "")
             assert rs._one_line("a") == "a"
             assert main() == 0
@@ -646,6 +690,106 @@ _CELLS = [
             assert "r1" in picked
         """, [], id="exit-partial-passes-whole-exits-rewrites-and-parts-given-as-inputs-or-expected-elements"),
     pytest.param("""\
+        import contextlib
+
+        from _exits import AwsRequest, aws_requests, file_ops, spawns
+
+
+        def test_a(monkeypatch, tmp_path):
+            requests = aws_requests(monkeypatch)
+            assert len(requests) == 1
+            assert requests[0] == AwsRequest("s3", "GetObject", {})
+            assert requests[1:] == []
+            assert AwsRequest("s3", "GetObject", {}) in requests
+            assert [r.operation for r in requests] == ["GetObject"]
+            assert [r for r in requests if r.service == "s3"] == []
+            with file_ops(tmp_path) as ops:
+                pass
+            assert ops[-1].path == "a.json"
+            assert {op.kind for op in ops} == {"open"}
+            with spawns() as spawned:
+                pass
+            assert [s.args for s in spawned] == [["git"]]
+            for spawn in spawned:
+                assert spawn.via == "popen"
+            with contextlib.ExitStack() as stack:
+                opened = stack.enter_context(file_ops(tmp_path))
+            assert opened.count(None) == 0
+        """, [_hit(8, "exit-partial", "assert len(requests) == 1"),
+              _hit(9, "exit-partial", 'assert requests[0] == AwsRequest("s3", "GetObject", {})'),
+              _hit(10, "exit-partial", "assert requests[1:] == []"),
+              _hit(11, "exit-partial", 'assert AwsRequest("s3", "GetObject", {}) in requests'),
+              _hit(12, "exit-partial", 'assert [r.operation for r in requests] == ["GetObject"]'),
+              _hit(13, "exit-partial", 'assert [r for r in requests if r.service == "s3"] == []'),
+              _hit(16, "exit-partial", 'assert ops[-1].path == "a.json"'),
+              _hit(16, "exit-partial", 'assert ops[-1].path == "a.json"'),
+              _hit(17, "exit-partial", 'assert {op.kind for op in ops} == {"open"}'),
+              _hit(20, "exit-partial", 'assert [s.args for s in spawned] == [["git"]]'),
+              _hit(22, "exit-partial", 'assert spawn.via == "popen"'),
+              _hit(25, "exit-partial", "assert opened.count(None) == 0")],
+        id="exit-partial-of-the-recorded-requests-file-operations-and-spawns"),
+    pytest.param("""\
+        import contextlib
+
+        from _exits import AwsRequest, FileOp, Spawn, aws_requests, file_ops, spawns
+
+
+        def test_a(monkeypatch, tmp_path, check, calls):
+            requests = aws_requests(monkeypatch)
+            assert requests == [AwsRequest("s3", "GetObject", {})]
+            assert list(requests) == []
+            with file_ops(tmp_path) as ops, spawns() as spawned:
+                pass
+            assert (ops, spawned) == ([FileOp("open", "a.json", "O_RDONLY")], [Spawn("popen")])
+            assert not spawned
+            with contextlib.ExitStack() as stack:
+                opened = stack.enter_context(file_ops(tmp_path))
+            assert opened == []
+            with spawns(refuse="不该起进程"):
+                pass
+            with spawns() as calls["spawned"]:
+                pass
+            assert calls["spawned"][0].args == ["git"]
+            paths = [op.path for op in ops]
+            assert check(ops[0], requests[1:]) == 1
+            assert check(paths) == 1
+        """, [], id="exit-partial-passes-whole-records-records-given-as-inputs-and-records-bound-to-other-targets"),
+    pytest.param("""\
+        from _exits import CallExit, Raised, call_exit, lambda_exit, outcome
+
+
+        def test_a(handler, error):
+            got = call_exit(int, "x")
+            assert (got, got.value.error is error) == (CallExit(Raised(ValueError, "x"), "", ""), True)
+            assert got.value.error.args == ("x",)
+            assert Raised.of(got.value.error.__cause__) == Raised(OSError, "y")
+            lam = lambda_exit(handler, {}, None)
+            assert lam.value.error.response["Error"]["Code"] == "ThrottlingException"
+            assert lam.logged[0].exc.error is error
+            assert [record.exc.error for record in lam.logged] == [error]
+            value, out, err = call_exit(int, "x")
+            assert value.error.__cause__ is None
+            assert lam[0].error.args == ()
+            raised = outcome(int, "x")
+            assert raised.error.args[0] == "x"
+            assert outcome(int, "x").error.__cause__ is None
+        """, [], id="exit-partial-passes-the-exception-a-raised-carries-and-what-is-taken-from-it"),
+    pytest.param("""\
+        from _exits import Raised, call_exit, lambda_exit
+
+
+        def test_a(handler):
+            got = call_exit(int, "x")
+            assert got.value.message == "x"
+            assert (got.value.error, got.out[:3]) == (None, "abc")
+            lam = lambda_exit(handler, {}, None)
+            assert lam.logged[0].exc == Raised(OSError, "y")
+        """, [_hit(6, "exit-partial", 'assert got.value.message == "x"'),
+              _hit(7, "exit-partial", 'assert (got.value.error, got.out[:3]) == (None, "abc")'),
+              _hit(9, "exit-partial", 'assert lam.logged[0].exc == Raised(OSError, "y")'),
+              _hit(9, "exit-partial", 'assert lam.logged[0].exc == Raised(OSError, "y")')],
+        id="exit-partial-still-reports-the-other-parts-next-to-the-exception-a-raised-carries"),
+    pytest.param("""\
         import pytest
 
         from gherkai_core import errors
@@ -962,6 +1106,7 @@ _CELLS = [
         id="expected-constant-through-each-wrapper-of-the-expected-side"),
     pytest.param("""\
         from _exits import AwsRequest as aws_request
+        from _exits import CallExit as call_exit_of
         from _exits import Dir as dir_entry
         from _exits import Exit as exit_of
         from _exits import File as file_entry
@@ -975,6 +1120,8 @@ _CELLS = [
         from _exits import Table as table
         from _exits import Tree as tree_of
         from _exits import WorkerExit as worker_exit_of
+        from _exits import matching as by_rule
+        from _exits import matching_text as by_pattern
         from gherkai_core.model import MAX_ID_BYTES as N
         from gherkai_core.model import Target
 
@@ -982,6 +1129,7 @@ _CELLS = [
         def test_a(got):
             assert got == exit_of(N, "", "")
             assert got == raised(ValueError, f"上限是 {N} 字节")
+            assert got == call_exit_of(N, "", "")
             assert got == logged("ERROR", f"{N}", None)
             assert got == lambda_exit_of(N, [], [], [])
             assert got == worker_exit_of(N, "", "")
@@ -994,17 +1142,22 @@ _CELLS = [
             assert got == {"fifo": other_entry("fifo", N)}
             assert got == table([str(N)], [])
             assert got == tree_of([(0, str(N))])
+            assert got == by_rule(f"不超过 {N}", lambda value: value <= 255)
+            assert got == by_pattern(f"上限是 {N} 字节")
+            assert got == raised.of(ValueError(N))
             assert got == {"a.json": file_entry(Target("phone"))}
         """, [*(_hit(line, "expected-constant", text) for line, text in enumerate([
             'assert got == exit_of(N, "", "")', 'assert got == raised(ValueError, f"上限是 {N} 字节")',
-            'assert got == logged("ERROR", f"{N}", None)', "assert got == lambda_exit_of(N, [], [], [])",
-            'assert got == worker_exit_of(N, "", "")', 'assert got == aws_request("ssm", "GetParameter", {"Name": N})',
-            'assert got == file_op("open", "a.json", str(N))', 'assert got == spawn("popen", None, [str(N)])',
-            'assert got == {"a.json": file_entry(bytes(N))}', 'assert got == {".": dir_entry(N)}',
-            'assert got == {"link": link_entry(str(N))}', 'assert got == {"fifo": other_entry("fifo", N)}',
-            "assert got == table([str(N)], [])", "assert got == tree_of([(0, str(N))])"], 20)),
-            _hit(34, "expected-dataclass", 'assert got == {"a.json": file_entry(Target("phone"))}')],
-        id="expected-constants-and-dataclasses-inside-each-shared-helper-type-under-any-import-name"),
+            'assert got == call_exit_of(N, "", "")', 'assert got == logged("ERROR", f"{N}", None)',
+            "assert got == lambda_exit_of(N, [], [], [])", 'assert got == worker_exit_of(N, "", "")',
+            'assert got == aws_request("ssm", "GetParameter", {"Name": N})', 'assert got == file_op("open", "a.json", str(N))',
+            'assert got == spawn("popen", None, [str(N)])', 'assert got == {"a.json": file_entry(bytes(N))}',
+            'assert got == {".": dir_entry(N)}', 'assert got == {"link": link_entry(str(N))}',
+            'assert got == {"fifo": other_entry("fifo", N)}', "assert got == table([str(N)], [])",
+            "assert got == tree_of([(0, str(N))])", 'assert got == by_rule(f"不超过 {N}", lambda value: value <= 255)',
+            'assert got == by_pattern(f"上限是 {N} 字节")', "assert got == raised.of(ValueError(N))"], 23)),
+            _hit(41, "expected-dataclass", 'assert got == {"a.json": file_entry(Target("phone"))}')],
+        id="expected-constants-and-dataclasses-inside-each-shared-helper-type-and-matcher-under-any-import-name"),
     pytest.param("""\
         class _Fake:
             def read(self, path):

@@ -10,18 +10,33 @@
 
 - 警告：引用 `warnings.warn` 与 `warnings.warn_explicit`（调用它、赋给别的名字、当参数交出都算；含 `from warnings import …` 与模块的
   别名）；
-- 直接写描述符 1、2：以描述符为第一个参数、写它或在它上面开流的函数（`os.write`、`os.writev`、`os.pwrite`、`os.pwritev`、
-  `os.sendfile`、`os.fdopen`、内建的 `open`、`io.open`、`io.FileIO`），第一个参数是字面量 1 或 2，或是标准流上取的描述符
-  （`sys.stderr.fileno()`、`sys.stderr.buffer.fileno()`，`sys.stdout` 与两个 `sys.__std*__` 同此）；写交接管道这类别的描述符不在此列；
+- 直接写描述符：
+  - 引用 `os.write` 与 `os.writev`，不论写的是哪个描述符（同上，调用、赋给别的名字、当参数交出都算）：描述符可以是具名的常量或算出来
+    的值，按写法判不出它是不是 1、2。确有用途的位置在 `_DESCRIPTOR_WRITES_ALLOWED` 里按「文件、函数、理由」登记放行（现有的只有写
+    submit 与后台进程之间交接管道的一处），登记的位置里不再有这样的引用时这一条也失败。登记只放行直接调用、且第一个参数不是下一条那几种
+    标准描述符写法的：登记的函数里写字面量 1、2 或标准流的 `fileno()` 的照样报出，赋给别的名字、当参数交出的也照样报出；
+  - 以描述符为第一个参数、写它或在它上面开流的别的函数（`os.pwrite`、`os.pwritev`、`os.sendfile`、`os.fdopen`、内建的 `open`、
+    `io.open`、`io.FileIO`），第一个参数是字面量 1 或 2，或是标准流上取的描述符（`sys.stderr.fileno()`、`sys.stderr.buffer.fileno()`，
+    `sys.stdout` 与两个 `sys.__std*__` 同此）；
+  - 打开终端与标准流的设备文件：`open`、`io.open`、`io.FileIO`、`os.fdopen` 的第一个参数是字符串字面量 `/dev/stdout`、`/dev/stderr`
+    或 `/dev/tty`；
+  - 引用 `getpass.getpass`（它把提示写到 `/dev/tty`，打不开时写标准错误），与 `faulthandler` 的 `enable`、`register`、
+    `dump_traceback`、`dump_traceback_later`（它们直接写描述符）；
 - 出现 `sys.__stdout__`、`sys.__stderr__`（含 `from sys import …`）；
 - 在导入时取走标准流留用：导入时求值的部分（模块层与类体、函数的缺省参数与装饰器）里出现 `sys.stdout`、`sys.stderr`，或
   `from sys import stdout`、`stderr`，或不给 `stream` 的 `logging.StreamHandler()`、不给 `stream`、`filename`、`handlers` 的
   `logging.basicConfig()`（两者都在构造时取走当时的 `sys.stderr`）。函数体里调用时才取的不算。
 
-名字按导入还原：`import os`、`import os as x`、`import os.path`（在本地绑定的也是 os）与 `from os import write` 都认得出；赋值得来的
-别名只在警告上认得出（警告按引用判，描述符按调用判）。
+名字按导入还原：`import os`、`import os as x`、`import os.path`（在本地绑定的也是 os）与 `from os import write` 都认得出。
 
-护栏自己的用例在本文件末尾：每一种禁用的写法各给一段代码，护栏判出；名单之内的四种写法各给一段，护栏放行。
+已知的盲区（按写法判不出、现在放行的）：赋值得来的别名只在按引用判的几种上认得出（警告、`os.write`、`os.writev`、`getpass` 与
+`faulthandler` 那几个），按第一个参数判的几种（`w = os.pwrite; w(2, …)`）认不出；按第一个参数判的几种里，描述符是具名的常量或算出来的
+值（`STDERR_FD = 2; open(STDERR_FD, "w")`、`open(os.dup(2), "w")`），路径是变量或别的写法（`TTY = "/dev/tty"; open(TTY)`、
+`Path("/dev/tty").open("w")`、`os.open("/dev/tty", …)` 之后经别的函数写）；登记放行的函数里，`os.write`、`os.writev` 的描述符是具名的
+常量或算出来的值而恰是 1、2 的（登记的理由担保它写的不是标准流）；经 `getattr(sys, "__stderr__")`、
+`importlib.import_module("warnings").warn` 这类按名字字符串取到的；经 `ctypes` 调用 C 库的写函数。
+
+护栏自己的用例在本文件末尾：每一种禁用的写法各给一段代码，护栏判出；名单之内的四种写法与相近而在名单之内的写法各给一段，护栏放行。
 """
 from __future__ import annotations
 
@@ -34,17 +49,30 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 ROOTS = ("cli/gherkai_cli", "core/gherkai_core", "runtime/gherkai_runtime", "deploy_aws/gherkai_deploy_aws")
 
-_TRACKED = ("sys", "os", "warnings", "io", "logging")
+_TRACKED = ("sys", "os", "warnings", "io", "logging", "getpass", "faulthandler")
 _STREAMS = {"sys.stdout", "sys.stderr"}
 _DUNDER_STREAMS = {"sys.__stdout__", "sys.__stderr__"}
-_WARN = {"warnings.warn", "warnings.warn_explicit"}
-# 以描述符为第一个参数、写它或在它上面开流的函数
-_DESCRIPTOR_WRITERS = {"os.write", "os.writev", "os.pwrite", "os.pwritev", "os.sendfile", "os.fdopen", "builtins.open", "io.open",
-                       "io.FileIO"}
+# 按引用判的名字：引用即命中（调用、赋给别的名字、当参数交出都算），值是说明里接在名字之后的那一句
+_REFERENCED = {
+    "warnings.warn": "警告", "warnings.warn_explicit": "警告",
+    "os.write": "直接写描述符", "os.writev": "直接写描述符",
+    "getpass.getpass": "直接写终端",
+    "faulthandler.enable": "直接写描述符", "faulthandler.register": "直接写描述符", "faulthandler.dump_traceback": "直接写描述符",
+    "faulthandler.dump_traceback_later": "直接写描述符",
+}
+# 以描述符为第一个参数、写它或在它上面开流的函数（`os.write` 与 `os.writev` 已按引用判）
+_DESCRIPTOR_WRITERS = {"os.pwrite", "os.pwritev", "os.sendfile", "os.fdopen", "builtins.open", "io.open", "io.FileIO"}
+# 第一个参数可以是路径的开流函数与终端、标准流的设备文件
+_PATH_OPENERS = {"builtins.open", "io.open", "io.FileIO", "os.fdopen"}
+_TERMINAL_DEVICES = {"/dev/stdout", "/dev/stderr", "/dev/tty"}
+# 确有用途、放行的 `os.write`、`os.writev`：{(文件, 函数): 理由}。函数写成它在模块里的限定名（类里的方法是「类.方法」）
+_DESCRIPTOR_WRITES_ALLOWED = {
+    ("runtime/gherkai_runtime/handoff.py", "write_all"): "写 submit 与后台进程之间的交接管道：描述符是管道的写端，不是标准流",
+}
 
 
 class _Aliases:
-    """一个模块里 `sys`、`os`、`warnings`、`io`、`logging` 几个模块与 `os.write`、`warnings.warn` 一类名字被导入成的本地名。"""
+    """一个模块里 `_TRACKED` 那几个模块与其中的名字（`os.write`、`warnings.warn` 一类）被导入成的本地名。"""
 
     def __init__(self, tree: ast.Module) -> None:
         self.modules: dict[str, str] = {}   # 本地名 → 模块名
@@ -119,6 +147,22 @@ def _import_time_nodes(tree: ast.Module):
         stack.extend(ast.iter_child_nodes(node))
 
 
+def _enclosing_definitions(tree: ast.Module) -> dict[int, str]:
+    """每个节点所在的最内层函数或类的限定名（「类.方法」「外层函数.内层函数」），模块层的是 "<模块>"；键是节点的 id。"""
+    owner: dict[int, str] = {}
+
+    def visit(node: ast.AST, name: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            owner[id(child)] = name or "<模块>"
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit(child, f"{name}.{child.name}" if name else child.name)
+            else:
+                visit(child, name)
+
+    visit(tree, "")
+    return owner
+
+
 def _given(node: ast.AST | None) -> bool:
     return node is not None and not (isinstance(node, ast.Constant) and node.value is None)
 
@@ -135,24 +179,44 @@ def _takes_stderr_when_built(call: ast.Call, aliases: _Aliases) -> str | None:
     return None
 
 
-def violations(source: str, path: str) -> list[str]:
-    """一个文件里名单之外的写法，每条是「路径:行: 写法」，按行的先后。"""
+def scan(source: str, path: str, allowed: dict[tuple[str, str], str] = _DESCRIPTOR_WRITES_ALLOWED) -> tuple[list[str], set]:
+    """一个文件里名单之外的写法与用上了的放行登记：(每条是「路径:行: 写法」的列表，按行的先后；这个文件里放行了引用的 (文件, 函数))。
+    `allowed` 是 `os.write`、`os.writev` 的放行登记，形如 `_DESCRIPTOR_WRITES_ALLOWED`。"""
     tree = ast.parse(source, filename=path)
     aliases = _Aliases(tree)
+    owners = _enclosing_definitions(tree)
+    called = {id(node.func): node for node in ast.walk(tree) if isinstance(node, ast.Call)}
     found: list[tuple[int, str]] = []
+    used: set[tuple[str, str]] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in ("warnings", "sys"):
             for alias in node.names:
-                if f"{node.module}.{alias.name}" in _WARN:
+                if node.module == "warnings" and f"warnings.{alias.name}" in _REFERENCED:
                     found.append((node.lineno, f"from warnings import {alias.name}（警告）"))
                 if f"{node.module}.{alias.name}" in _DUNDER_STREAMS:
                     found.append((node.lineno, f"from sys import {alias.name}"))
-        if isinstance(node, (ast.Attribute, ast.Name)) and isinstance(node.ctx, ast.Load) and aliases.dotted(node) in _WARN:
-            found.append((node.lineno, f"{aliases.dotted(node)}（警告）"))
-        if isinstance(node, ast.Call) and aliases.dotted(node.func) in _DESCRIPTOR_WRITERS and node.args:
-            fd = _standard_descriptor(node.args[0], aliases)
+        name = aliases.dotted(node) if isinstance(node, (ast.Attribute, ast.Name)) else None
+        if name in _REFERENCED and isinstance(node.ctx, ast.Load):
+            if name in ("os.write", "os.writev"):
+                call = called.get(id(node))
+                fd = _standard_descriptor(call.args[0], aliases) if call is not None and call.args else None
+                if fd is not None:   # 写标准描述符的写法在哪里都报，登记的位置也不例外
+                    found.append((node.lineno, f"{name}({fd}, …)（{_REFERENCED[name]}）"))
+                    continue
+                site = (path, owners.get(id(node), "<模块>"))
+                if call is not None and site in allowed:   # 登记只放行直接调用：赋给别的名字、当参数交出的照样报出
+                    used.add(site)
+                    continue
+            found.append((node.lineno, f"{name}（{_REFERENCED[name]}）"))
+        if isinstance(node, ast.Call) and node.args:
+            opener = aliases.dotted(node.func)
+            fd = _standard_descriptor(node.args[0], aliases) if opener in _DESCRIPTOR_WRITERS else None
             if fd is not None:
-                found.append((node.lineno, f"{aliases.dotted(node.func).removeprefix('builtins.')}({fd}, …)（直接写描述符）"))
+                found.append((node.lineno, f"{opener.removeprefix('builtins.')}({fd}, …)（直接写描述符）"))
+            first = node.args[0]
+            if (opener in _PATH_OPENERS and isinstance(first, ast.Constant) and type(first.value) is str
+                    and first.value in _TERMINAL_DEVICES):
+                found.append((node.lineno, f"{opener.removeprefix('builtins.')}({first.value!r}, …)（打开标准流或终端的设备文件）"))
         if isinstance(node, ast.Attribute) and aliases.dotted(node) in _DUNDER_STREAMS:
             found.append((node.lineno, aliases.dotted(node)))
     for node in _import_time_nodes(tree):
@@ -165,7 +229,12 @@ def violations(source: str, path: str) -> list[str]:
             built = _takes_stderr_when_built(node, aliases)
             if built is not None:
                 found.append((node.lineno, f"{built}（导入时取走标准流）"))
-    return [f"{path}:{line}: {what}" for line, what in sorted(found)]
+    return [f"{path}:{line}: {what}" for line, what in sorted(found)], used
+
+
+def violations(source: str, path: str, allowed: dict[tuple[str, str], str] = _DESCRIPTOR_WRITES_ALLOWED) -> list[str]:
+    """一个文件里名单之外的写法，每条是「路径:行: 写法」，按行的先后。"""
+    return scan(source, path, allowed)[0]
 
 
 def _production_files() -> list[str]:
@@ -180,9 +249,17 @@ def _production_files() -> list[str]:
 
 
 def test_production_code_writes_to_the_terminal_only_in_the_listed_ways():
-    found = [v for f in _production_files() for v in violations((REPO / f).read_text(encoding="utf-8"), f)]
-    assert found == [], ("生产代码往终端写字只用 print、sys.stdout 与 sys.stderr（写的那一刻取）、logging、子进程继承的标准流"
-                         "（ADR 0041 决策三）。名单之外的写法：\n" + "\n".join(found))
+    """扫描面上没有名单之外的写法；放行登记里的每一处都还在用（登记的位置里不再有 `os.write`、`os.writev` 时登记也要删掉）。"""
+    found: list[str] = []
+    used: set[tuple[str, str]] = set()
+    for f in _production_files():
+        hits, allowed_here = scan((REPO / f).read_text(encoding="utf-8"), f)
+        found += hits
+        used |= allowed_here
+    stale = sorted(set(_DESCRIPTOR_WRITES_ALLOWED) - used)
+    assert (found, stale) == ([], []), (
+        "生产代码往终端写字只用 print、sys.stdout 与 sys.stderr（写的那一刻取）、logging、子进程继承的标准流（ADR 0041 决策三）。"
+        "名单之外的写法：\n" + "\n".join(found) + "\n放行登记里已经没有这种写法的位置：\n" + "\n".join(map(str, stale)))
 
 
 def test_the_scan_covers_the_four_packages():
@@ -254,6 +331,37 @@ _FORBIDDEN = {
                                   ["m.py:2: logging.basicConfig()（导入时取走标准流）"]),
     "stream-handler-given-none": ("import logging\n_H = logging.StreamHandler(stream=None)\nlogging.basicConfig(stream=None)\n",
                                   ["m.py:2: logging.StreamHandler()（导入时取走标准流）", "m.py:3: logging.basicConfig()（导入时取走标准流）"]),
+    "os-write-named-descriptor": ("import os\nSTDERR_FD = 2\ndef f():\n    os.write(STDERR_FD, b'x')\n",
+                                  ["m.py:4: os.write（直接写描述符）"]),
+    "os-write-other-descriptor": ("import os\ndef f(fd, data):\n    os.write(fd, data)\n    os.write(3, data)\n",
+                                  ["m.py:3: os.write（直接写描述符）", "m.py:4: os.write（直接写描述符）"]),
+    "os-writev-named-descriptor": ("from os import writev\nOUT = 1\ndef f():\n    writev(OUT, [b'x'])\n",
+                                   ["m.py:4: os.writev（直接写描述符）"]),
+    "os-write-assigned": ("import os\n_write = os.write\ndef f():\n    _write(2, b'x')\n", ["m.py:2: os.write（直接写描述符）"]),
+    "os-write-in-an-unregistered-function": ("import os\ndef write_all(fd, data):\n    os.write(fd, data)\n",
+                                             ["m.py:3: os.write（直接写描述符）"]),
+    "open-stderr-fileno": ("import sys\ndef f():\n    open(sys.stderr.fileno(), 'w', closefd=False).write('x')\n",
+                           ["m.py:3: open(sys.stderr.fileno(), …)（直接写描述符）"]),
+    "os-fdopen-stdout-fileno": ("import os, sys\ndef f():\n    os.fdopen(sys.stdout.fileno(), 'w').write('x')\n",
+                                ["m.py:3: os.fdopen(sys.stdout.fileno(), …)（直接写描述符）"]),
+    "open-dev-tty": ("def f():\n    open('/dev/tty', 'w').write('x')\n", ["m.py:2: open('/dev/tty', …)（打开标准流或终端的设备文件）"]),
+    "open-dev-stdout": ("def f():\n    open('/dev/stdout', 'w').write('x')\n",
+                        ["m.py:2: open('/dev/stdout', …)（打开标准流或终端的设备文件）"]),
+    "io-open-dev-stderr": ("import io\ndef f():\n    io.open('/dev/stderr', 'w').write('x')\n",
+                           ["m.py:3: io.open('/dev/stderr', …)（打开标准流或终端的设备文件）"]),
+    "os-fdopen-dev-tty": ("import os\ndef f():\n    os.fdopen('/dev/tty', 'w')\n",
+                          ["m.py:3: os.fdopen('/dev/tty', …)（打开标准流或终端的设备文件）"]),
+    "io-fileio-dev-tty": ("from io import FileIO\ndef f():\n    FileIO('/dev/tty', 'w').write(b'x')\n",
+                          ["m.py:3: io.FileIO('/dev/tty', …)（打开标准流或终端的设备文件）"]),
+    "getpass": ("import getpass\ndef f():\n    return getpass.getpass('密码：')\n", ["m.py:3: getpass.getpass（直接写终端）"]),
+    "from-getpass": ("from getpass import getpass as ask\ndef f():\n    return ask('密码：')\n", ["m.py:3: getpass.getpass（直接写终端）"]),
+    "faulthandler-enable": ("import faulthandler\nfaulthandler.enable()\n", ["m.py:2: faulthandler.enable（直接写描述符）"]),
+    "faulthandler-register": ("import faulthandler, signal\ndef f():\n    faulthandler.register(signal.SIGUSR1)\n",
+                              ["m.py:3: faulthandler.register（直接写描述符）"]),
+    "faulthandler-dump-traceback": ("from faulthandler import dump_traceback\ndef f():\n    dump_traceback()\n",
+                                    ["m.py:3: faulthandler.dump_traceback（直接写描述符）"]),
+    "faulthandler-dump-traceback-later": ("import faulthandler as _fh\ndef f():\n    _fh.dump_traceback_later(30)\n",
+                                          ["m.py:3: faulthandler.dump_traceback_later（直接写描述符）"]),
 }
 
 
@@ -269,7 +377,6 @@ _ALLOWED = {
                               "class C:\n    def g(self, out=None):\n        (out or sys.stdout).write('x')\n"),
     "logging": "import logging\n_LOG = logging.getLogger(__name__)\ndef f():\n    _LOG.warning('x')\n    logging.getLogger('y').error('z')\n",
     "child-process": "import subprocess, sys\ndef f():\n    subprocess.run([sys.executable, '-c', 'print(1)'], check=True)\n",
-    "os-write-other-descriptor": "import os\ndef f(fd, data):\n    os.write(fd, data)\n    os.write(3, data)\n",
     "descriptors-redirected": "import os\ndef f(log_fd):\n    os.dup2(log_fd, 1)\n    os.dup2(log_fd, 2)\n",
     "files-opened": ("import io, os\ndef f(path, fd):\n    open(path, 'w').write('x')\n    io.open(path).read()\n"
                      "    os.fdopen(fd, 'rb').read()\n"),
@@ -279,9 +386,48 @@ _ALLOWED = {
                                    "    logging.basicConfig()\n"),
     "handler-on-another-stream-at-import": ("import io, logging\n_H = logging.StreamHandler(io.StringIO())\n"
                                             "logging.basicConfig(filename='x.log')\n"),
+    "os-fdopen-a-mkstemp-descriptor": ("import os, tempfile\ndef f():\n    fd, path = tempfile.mkstemp()\n"
+                                       "    with os.fdopen(fd, 'w') as out:\n        out.write('x')\n"),
+    "open-a-path-variable": "def f(path):\n    with open(path, 'w') as out:\n        out.write('x')\n",
+    "open-another-device": "import io\ndef f():\n    open('/dev/null', 'w').write('x')\n    io.open('/dev/urandom', 'rb').read(1)\n",
+    "faulthandler-queried": "import faulthandler\ndef f():\n    return faulthandler.is_enabled()\n",
+    "getpass-getuser": "import getpass\ndef f():\n    return getpass.getuser()\n",
 }
 
 
 @pytest.mark.parametrize("case", list(_ALLOWED))
 def test_the_guard_lets_the_listed_ways_through(case):
     assert violations(_ALLOWED[case], "m.py") == []
+
+
+_REGISTERED = {("m.py", "write_all"): "写管道"}
+# 登记的函数里照样报出的写法：(源码, 判出的写法, 用上了的登记)
+_REPORTED_IN_A_REGISTERED_FUNCTION = {
+    "os-write-2": ("import os\ndef write_all(fd, data):\n    os.write(2, b'debug')\n    return os.write(fd, data)\n",
+                   ["m.py:3: os.write(2, …)（直接写描述符）"], {("m.py", "write_all")}),
+    "os-writev-stderr-fileno": ("import os, sys\ndef write_all(fd, data):\n    os.writev(sys.stderr.fileno(), [data])\n"
+                                "    return os.write(fd, data)\n",
+                                ["m.py:3: os.writev(sys.stderr.fileno(), …)（直接写描述符）"], {("m.py", "write_all")}),
+    "os-write-1-in-a-lambda": ("import os\ndef write_all(fd, data):\n    later = lambda: os.write(1, data)\n    return os.write(fd, data)\n",
+                               ["m.py:3: os.write(1, …)（直接写描述符）"], {("m.py", "write_all")}),
+    "os-write-assigned": ("import os\ndef write_all(fd, data):\n    write = os.write\n    return write(fd, data)\n",
+                          ["m.py:3: os.write（直接写描述符）"], set()),
+    "os-write-handed-over": ("import os\ndef write_all(fd, data, run):\n    return run(os.write, fd, data)\n",
+                             ["m.py:3: os.write（直接写描述符）"], set()),
+}
+
+
+@pytest.mark.parametrize("case", list(_REPORTED_IN_A_REGISTERED_FUNCTION))
+def test_the_guard_reports_standard_descriptors_and_aliases_inside_a_registered_function(case):
+    """登记只放行直接调用、且描述符不是标准描述符那几种写法的引用：登记的函数里写 1、2 或标准流的 `fileno()`、把 `os.write` 赋给别的名字
+    或当参数交出的，照样报出；只有这几种写法的登记不算用上。"""
+    source, expected, used = _REPORTED_IN_A_REGISTERED_FUNCTION[case]
+    assert scan(source, "m.py", _REGISTERED) == (expected, used)
+
+
+def test_the_guard_lets_a_registered_descriptor_write_through_and_tells_which_registrations_it_used():
+    """`os.write` 与 `os.writev` 写在登记的（文件、函数）里放行，别处的照样报出；返回用上了的登记，登记的位置里没有这种写法时它不在其中。"""
+    source = ("import os\nclass Pipe:\n    def send(self, data):\n        os.write(self.fd, data)\n"
+              "def write_all(fd, data):\n    os.writev(fd, [data])\ndef other(fd):\n    os.write(fd, b'x')\n")
+    allowed = {("m.py", "Pipe.send"): "写管道", ("m.py", "write_all"): "写管道", ("m.py", "gone"): "已经没有了"}
+    assert scan(source, "m.py", allowed) == (["m.py:8: os.write（直接写描述符）"], {("m.py", "Pipe.send"), ("m.py", "write_all")})

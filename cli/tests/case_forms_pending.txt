@@ -52,6 +52,7 @@ cli/tests/test_engine_availability.py	read-text	1
 cli/tests/test_engines_matrix.py	entry-subprocess	1
 cli/tests/test_engines_matrix.py	expected-constant	1
 cli/tests/test_event_field_mutations.py	expected-constant	1
+cli/tests/test_exits.py	entry-subprocess	1
 cli/tests/test_exits.py	raises	3
 cli/tests/test_image_labels.py	entry-subprocess	7
 cli/tests/test_image_labels.py	expected-constant	3
@@ -108,7 +109,6 @@ cli/tests/test_skill_install.py	expected-constant	2
 cli/tests/test_skill_install.py	read-text	2
 cli/tests/test_submit_background_process.py	exit-partial	1
 cli/tests/test_submit_background_process.py	expected-dataclass	6
-cli/tests/test_submit_background_process.py	json-loads	1
 cli/tests/test_tunnel_cli.py	entry-main	45
 cli/tests/test_tunnel_cli.py	entry-popen	4
 cli/tests/test_tunnel_cli.py	entry-readouterr	58
@@ -242,6 +242,7 @@ deploy_aws/tests/test_skill_deploy_tokens.py	read-text	1
 deploy_aws/tests/test_stack.py	expected-constant	5
 deploy_aws/tests/test_stack.py	raises	9
 deploy_aws/tests/test_workers.py	entry-readouterr	1
+deploy_aws/tests/test_workers.py	exit-partial	1
 deploy_aws/tests/test_workers.py	expected-constant	5
 deploy_aws/tests/test_workers.py	expected-dataclass	1
 deploy_aws/tests/test_workers.py	raises	8
