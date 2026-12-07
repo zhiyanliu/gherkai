@@ -3,12 +3,13 @@
 // 产品上限是 core 的常数（core/gherkai_core/model.py 的 MAX_JOB_TIMEOUT_S），这里从源文件读出它，不另抄一份。本引擎能支持的最长预算：
 // 设备目标取能力自述里的 max_session_s；桌面目标取浏览器会话存活时间的封顶值减去余量（会话存活时间按预算加余量设定，预算再大就被封顶截短）。
 // 引擎一侧的任何一个数低于产品上限，本测试即失败。Nova 侧由 cli/tests/test_job_timeout_cap.py 核。
-// 运行：node --import tsx --test。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS } from "./surface-desktop.mjs";
+import "../../testing/preload-check.mjs";
 
 const MODEL_PY = path.resolve(import.meta.dirname, "..", "..", "..", "..", "core", "gherkai_core", "model.py");
 

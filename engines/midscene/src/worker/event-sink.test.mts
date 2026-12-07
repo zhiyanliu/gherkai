@@ -1,5 +1,5 @@
 // EventSink 单测（Midscene，ADR 0024「I/O 边缘可注入接口」）：subprocess 态写 EVENTS_FD fd + 回落 + 保序。
-// 此前 emit 内联在 run-scope（模块级、无法打桩、只能真写 fd 1），无测试覆盖。运行：node --import tsx --test。
+// 此前 emit 内联在 run-scope（模块级、无法打桩、只能真写 fd 1），无测试覆盖。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";

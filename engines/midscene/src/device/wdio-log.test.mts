@@ -1,4 +1,4 @@
-// WebdriverIO 日志凭据掩码的单测（ADR 0051 决策 11）。运行：npm test。
+// WebdriverIO 日志凭据掩码的单测（ADR 0051 决策 11）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 分三层：
 //   - 日志模块同一性：在临时目录里建的最小依赖树上，核对本模块与 webdriver 解析到的 @wdio/logger 分成两份的情况能被识别。
@@ -16,7 +16,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ENDPOINT_TOKEN, QUERY_SECRET, redactSecrets } from "../lib/redact.mjs";
-import { captureStderr } from "../../testing/worker-exit.mjs";
+import { captureStderr, plainError, rejected, webdriverErrorOf, type ThrownShape } from "../../testing/worker-exit.mjs";
 
 // @wdio/logger 写不写颜色码由它所用的 chalk 在载入时按执行环境定下（FORCE_COLOR、CI 服务设的环境变量、命令行的 --color），整份比对的
 // 结果因此会随执行测试的环境而变。本文件在载入 logger 之前把颜色固定为关闭（FORCE_COLOR 为 0 时 chalk 不看别的设置）：logger 与
@@ -224,28 +224,39 @@ test("真实运行：newSession 失败与请求最终失败的 error 行里，�
 
   // ① newSession 失败：服务端报错消息带预签名地址，webdriver 在抛出前记下错误
   const refused = await fakeWebDriver({ sessionOk: false, failureMessage: `Problem downloading app from url ${PRESIGNED_SAMPLE}: 403` });
+  let createError: ThrownShape | undefined;
   const createOut = await stampedStderr(async () => {
-    await assert.rejects(remote({ ...base, port: refused.port, capabilities: { platformName: "Android", "appium:app": PRESIGNED_SAMPLE } }));
+    createError = await rejected(remote({ ...base, port: refused.port, capabilities: { platformName: "Android", "appium:app": PRESIGNED_SAMPLE } }));
   });
   await refused.close();
 
   // ② 请求最终失败：会话已建、之后的请求被断开，webdriver 先记一条带整条端点地址的 error 再抛出
   const dropping = await fakeWebDriver({ sessionOk: true });
+  let requestError: unknown;
   const requestOut = await stampedStderr(async () => {
     const browser = await remote({ ...base, port: dropping.port, capabilities: { platformName: "Android" } });
-    await assert.rejects(browser.deleteSession());
+    await assert.rejects(browser.deleteSession(), (e) => { requestError = e; return true; });
   });
   await dropping.close();
 
   // 两次写出的标准错误整份比对：newSession 失败记两条（错误消息，与带栈帧的错误对象），请求最终失败记一条；端点地址里的令牌段与预签名
-  // 地址的两个凭据参数都换成掩码
+  // 地址的两个凭据参数都换成掩码。抛出物不经 logger，带的是明文：建会话失败抛出的恰是 Error、整份比；请求最终失败抛出的错误上带着
+  // webdriver 发这次请求的选项（连接池、中止信号与请求头），用例控制不了，按要素比（类名、整句、请求地址与其余自有属性）
   const createdAt = `http://127.0.0.1:${refused.port}**MASKED**/wd/hub/session`;
   const downloading = `Problem downloading app from url ${MASKED_PRESIGNED} 403 when running "${createdAt}" with method "POST"`;
-  assert.deepStrictEqual({ createOut, requestOut }, {
+  const requestUrl = `http://127.0.0.1:${dropping.port}${ENDPOINT_PATH}/session/s1`;
+  assert.deepStrictEqual({ createOut, requestOut, createError, requestError: webdriverErrorOf(requestError) }, {
     createOut: `<TIME> ERROR ${WEBDRIVER_LOGGER}: WebDriverError: ${downloading}\n`
       + `<TIME> ERROR ${WEBDRIVER_LOGGER}: session not created: WebDriverError: ${downloading}\n`
       + "    at <STACK>\n",
     requestOut: `<TIME> ERROR ${WEBDRIVER_LOGGER}: WebDriverError: Request failed with error code UND_ERR_SOCKET when running `
       + `"http://127.0.0.1:${dropping.port}**MASKED**/wd/hub/session/s1" with method "DELETE"\n`,
+    createError: plainError(`WebDriverError: Problem downloading app from url ${PRESIGNED_SAMPLE}: 403 when running `
+      + `"http://127.0.0.1:${refused.port}${ENDPOINT_PATH}/session" with method "POST"`),
+    requestError: {
+      type: "WebDriverRequestError",
+      message: `WebDriverError: Request failed with error code UND_ERR_SOCKET when running "${requestUrl}" with method "DELETE"`,
+      url: requestUrl, fields: { statusCode: undefined, body: undefined, code: "UND_ERR_SOCKET" },
+    },
   });
 });

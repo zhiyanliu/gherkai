@@ -26,7 +26,8 @@
   ],
   "scripts": {
     "build": "tsc",
-    "test": "node --import tsx --test \"src/**/*.test.mts\""
+    "test": "node --import tsx --import ./testing/isolate-host-env.mts --test \"src/**/*.test.mts\"",
+    "typecheck:test": "tsc -p tsconfig.test.json"
   },
   "publishConfig": {
     "access": "public"

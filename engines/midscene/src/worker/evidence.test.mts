@@ -10,7 +10,7 @@
 // ⑥ 设备目标的例外（ADR 0051 决策 8；ADR 0042 决策一）：界面快照的键落到 evidence 顶层，确定性与导航 step 在
 //    failed / error 时也产（acts 为空数组）、passed 不产，原始控件树的 URI 由 refFor 算出、文件随截图一起回传入队；
 //    桌面快照不带设备键，桌面 evidence 与引入快照之前逐字节一致。
-// 纯逻辑 + 本地临时目录，不起浏览器、不连 AWS。运行：npm test。
+// 纯逻辑 + 本地临时目录，不起浏览器、不连 AWS。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";

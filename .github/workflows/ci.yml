@@ -78,6 +78,10 @@ jobs:
         # 发布形态是 tsc 产的 ESM dist/（ADR 0037 决策 3）：编译失败即发不出去，先在 CI 拦住。
         run: npm run build
 
+      - name: 测试文件的类型检查
+        # npm run build 只编译要发布的 src，不含测试；测试文件与 testing/ 下的共用辅助经 tsconfig.test.json 检查。
+        run: npm run typecheck:test
+
       - run: npm test
 
       - name: npm pack（镜像 gate 的输入）

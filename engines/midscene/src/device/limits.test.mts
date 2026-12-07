@@ -1,5 +1,5 @@
 // 设备限值里唯一一个读 env 的函数：重规划上限的覆盖键（ADR 0044 决策 2；缺省值的依据见 ADR 0052 决策 6）；另把别的测试的期望
-// 引用的时间上界与 ADR 里写定的数相比。运行：npx tsx --test src/device/limits.test.mts。由常量推出的会话上限与收尾之和在
+// 引用的时间上界与 ADR 里写定的数相比。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。由常量推出的会话上限与收尾之和在
 // worker/no-device-deps.test.mts 里核对，那里同时守本文件所测模块的加载闭包零 SDK。
 import { test } from "node:test";
 import assert from "node:assert/strict";

@@ -1,4 +1,4 @@
-// 终结块的单测（ADR 0051 决策 3、4、5、7）。运行：npx tsx --test src/device/finalize.test.mts。
+// 终结块的单测（ADR 0051 决策 3、4、5、7）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // Device Farm 换成假的 API（不连 AWS），时钟与计时器换成虚拟时钟，会话经会话块的公开调用（create、retire）登记，不手工改登记：
 // 两种释放模式的次序（正常路径的 deleteSession 先于终结核对与释放、中断路径不调它）、终结四阶段各自的截止线（含 API 不响应中止
@@ -228,7 +228,8 @@ function setup(opts: {
       const p = sessions.create(CHOICE, b);
       await settle();
       b.abort();
-      await assert.rejects(clock.run(p));
+      // 获取以预算的中止原因结束（重试等待被中止）
+      assert.deepStrictEqual(await rejected(clock.run(p)), plainError(FINALIZING));
       farm.createImpl = saved;
       const name = farm.ops("create").at(-1)!.arg as string;
       assert.ok(sessions.registry.pending.has(name));
@@ -280,6 +281,10 @@ const logUnconfirmed = (attempt: number, arn: string): string =>
   `worker: 远程访问会话 ${nameOf(attempt)}（${arn}）未能确认停止，可能仍在计费，请在设备控制台核对并手动停止`;
 const logEventLost = (type: string, attempt: number): string =>
   `worker: 会话事件 ${type} 未能发出（退出码将为 1），需要时请在设备控制台按会话名 ${nameOf(attempt)} 核对：Error: socket hang up`;
+const logReconcileFailed = (cause: string): string => `worker: 按会话名核对结果未知的建会话请求时出错，这次核对没有完成：${cause}`;
+const logEndedBeforeReady = (arn: string, status: string): string => `worker: 远程访问会话 ${arn} 在就绪之前就结束了（状态 ${status}）`;
+// 虚拟时钟的单次超时到点时中止原因的文字（timeoutReason）
+const TIMED_OUT = "TimeoutError: The operation was aborted due to timeout";
 
 // setup 的获取预算在进入终结时中止的原因；终结开始之后获取侧再发调用时被拒的说明
 const FINALIZING = "finalizing";
@@ -314,6 +319,7 @@ test("正常路径：destroy、上传之后，deleteSession 先于终结核对�
     writtenAt(T0, sessionOpened(S1, 2, "created")), writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1)),
     writtenAt(T0, sessionClosed(S1, 2, "confirmed", 0)),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logUnverified(1)]);
 });
 
 test("正常路径：远程访问会话已是 STOPPING / COMPLETED 时不调 deleteSession、不发 Stop，直接确认", async () => {
@@ -327,6 +333,7 @@ test("正常路径：远程访问会话已是 STOPPING / COMPLETED 时不调 del
     assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1)], status);
     assert.deepStrictEqual(out, RELEASED, status);
     assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))], status);
+    assert.deepStrictEqual(h.logs, [], status);
   }
 });
 
@@ -340,6 +347,7 @@ test("正常路径：查状态失败时照常 deleteSession（状态未知不跳
   assert.equal(deleted, 1);
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0, S1), stopCall(T0, S1)]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("正常路径：deleteSession 不返回时至多等 5 秒，不阻塞 Stop", async () => {
@@ -350,6 +358,8 @@ test("正常路径：deleteSession 不返回时至多等 5 秒，不阻塞 Stop"
   assert.equal(DELETE_SESSION_TIMEOUT_MS, 5_000);
   // deleteSession 等满 5 秒之后照常释放
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0 + 5_000, S1), stopCall(T0 + 5_000, S1)]);
+  // 到时只记一行
+  assert.deepStrictEqual(h.logs, ["worker: 结束 Appium 会话在 5 秒内没有完成，继续释放远程访问会话"]);
 });
 
 test("正常路径：查状态不响应中止时至多等 5 秒，照常 deleteSession 并释放", async () => {
@@ -363,6 +373,7 @@ test("正常路径：查状态不响应中止时至多等 5 秒，照常 deleteS
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0 + 5_000, S1), stopCall(T0 + 5_000, S1)]);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 5_000, sessionClosed(S1, 1, "confirmed", 5))]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("中断路径：不调 deleteSession（即使给了钩子），也不为它查状态", async () => {
@@ -373,6 +384,7 @@ test("中断路径：不调 deleteSession（即使给了钩子），也不为它
   assert.equal(deleted, 0);
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);  // 只有释放阶段的那一次 Get
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 // ---- Stop 规则（ADR 0051 决策 5）----
@@ -390,6 +402,7 @@ test("Stop 规则：先 Get；排队、准备与 RUNNING 等一切不是 STOPPIN
     assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), ...Array(stops).fill(stopCall(T0, S1))], status);
     assert.deepStrictEqual(out, RELEASED, status);
     assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))], status);
+    assert.deepStrictEqual(h.logs, [], status);
   }
 });
 
@@ -400,6 +413,7 @@ test("Stop 规则：Get 失败时照常发 Stop，Stop 返回体为 STOPPING 即
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("Stop 规则：Stop 报错补查一次 Get，读到 COMPLETED 即确认，不再发 Stop", async () => {
@@ -412,6 +426,7 @@ test("Stop 规则：Stop 报错补查一次 Get，读到 COMPLETED 即确认，�
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1), getCall(T0, S1)]);
   assert.deepStrictEqual(out, RELEASED);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))]);
+  assert.deepStrictEqual(h.logs, [logStopFailed(S1, "ArgumentException: Invalid parameter RemoteAccessSession")]);
 });
 
 test("Stop 规则：Stop 报错且补查仍未停止时退避后再 Stop 一次、再补查，至多两次 Stop；仍未确认记 unconfirmed", async () => {
@@ -440,6 +455,7 @@ test("Stop 规则：确认只认 STOPPING / COMPLETED——Stop 成功但返回�
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   assert.deepStrictEqual(out, RELEASE_FAILED);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 2_000, sessionClosed(S1, 1, "unconfirmed", 0))]);
+  assert.deepStrictEqual(h.logs, [logUnconfirmed(1, S1)]);
 });
 
 // ---- 终结四阶段的截止线（各阶段开始时取定）----
@@ -461,6 +477,7 @@ test("截止线：各调用按单次超时中止——释放阶段 Get 5 秒、S
   assert.deepStrictEqual(out, RELEASE_FAILED);
   // 没有发出 Stop 之前的那一段不计；observedS 的止点是第一次发出 Stop 的时刻
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 23_000, sessionClosed(S1, 1, "unconfirmed", 5))]);
+  assert.deepStrictEqual(h.logs, [logStopFailed(S1, TIMED_OUT), logStopFailed(S1, TIMED_OUT), logUnconfirmed(1, S1)]);
 });
 
 test("截止线：调用不响应中止时由阶段兜底——等在途 Create 10 秒、终结核对 5 秒、释放 25 秒，依次接续", async () => {
@@ -482,6 +499,7 @@ test("截止线：调用不响应中止时由阶段兜底——等在途 Create 
   ]);
   assert.equal(h.clock.t, T0 + 40_000);
   assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.logs, [logTimedOut(2), logUnverified(2), logUnconfirmed(1, S1)]);
 });
 
 test("截止线：attempted 事件的写出不推迟释放——事件出口每条要 10 秒时，Stop 仍在等在途 Create、终结核对与一次 Get 的上限之内发出", async () => {
@@ -503,6 +521,7 @@ test("截止线：attempted 事件的写出不推迟释放——事件出口每�
     writtenAt(T0 + 50_000, sessionClosed(S1, 1, "confirmed", 20)),
   ]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.logs, [logTimedOut(2), logUnverified(2)]);
 });
 
 test("截止线：attempted 事件写出期间释放截止线照常到点——到线之后才返回的 Stop 不再改结论", async () => {
@@ -520,6 +539,7 @@ test("截止线：attempted 事件写出期间释放截止线照常到点——�
     writtenAt(T0 + 35_000, sessionClosed(S1, 1, "unconfirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.logs, [logUnknown(2), logUnverified(2), logUnconfirmed(1, S1)]);
 });
 
 test("截止线：释放阶段全部会话并行、共享一条截止线（两个都不响应也只等 25 秒）", async () => {
@@ -534,6 +554,7 @@ test("截止线：释放阶段全部会话并行、共享一条截止线（两�
     writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionOpened(S2, 2, "created")),
     writtenAt(T0 + 25_000, sessionClosed(S1, 1, "unconfirmed", null)), writtenAt(T0 + 25_000, sessionClosed(S2, 2, "unconfirmed", null)),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnconfirmed(1, S1), logUnconfirmed(2, S2)]);
 });
 
 test("阶段 1：在途的 Create 在等待窗口内返回即登记 ARN、发 session_opened(created)，与其他会话一样释放并确认，不发 attempted", async () => {
@@ -549,6 +570,7 @@ test("阶段 1：在途的 Create 在等待窗口内返回即登记 ARN、发 se
   // 进入终结 3 秒后 Create 返回，释放阶段随即开始
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 4_000, "arn:late"), stopCall(T0 + 4_000, "arn:late")]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("阶段 1：在途的 Create 在窗口内带 ARN 返回、session_opened(created) 的写出越过 10 秒时，已登记的会话不再记为待核——只有 created / confirmed 一对", async () => {
@@ -564,6 +586,7 @@ test("阶段 1：在途的 Create 在窗口内带 ARN 返回、session_opened(cr
   // 没有待核：终结核对不列举；阶段 1 等到登记（第 2 秒）即结束，不等事件写完
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 2_000, "arn:late"), stopCall(T0 + 2_000, "arn:late")]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("终结核对先按名找回了会话、在途的 Create 随后带同一 ARN 返回：这个 ARN 只有一条 session_opened(discovered) 与一条 session_closed", async () => {
@@ -580,6 +603,8 @@ test("终结核对先按名找回了会话、在途的 Create 随后带同一 AR
     writtenAt(T0 + 11_000, sessionOpened("arn:same", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 11_000, sessionClosed("arn:same", 1, "confirmed", 1)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  // 原 Create 带同一 ARN 返回时沿用找回的登记，不另记日志
+  assert.deepStrictEqual(h.logs, [logTimedOut(1), logFound("arn:same")]);
 });
 
 test("终结核对按名找回之后，原 Create 晚到的结果未知（连接中断、返回却没带 ARN）不再记为待核——只有 discovered / confirmed 一对，不发 attempted、不判释放失败", async () => {
@@ -707,6 +732,7 @@ test("进入终结之后不再发新的 Create：重试等待中的获取随之�
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0)]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1))]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logUnverified(1)]);
 });
 
 // ---- 待核尝试 ----
@@ -730,6 +756,7 @@ test("终结核对：按名列举（含分页）命中待核尝试即发 session
     writtenAt(T0 + 30_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 30_600, sessionClosed("arn:orphan", 1, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan")]);
 });
 
 test("终结核对扫到分页结束：首页已命中待核名字，后页同名的会话同样登记、由释放阶段停止，各恰一条 session_closed", async () => {
@@ -750,6 +777,7 @@ test("终结核对扫到分页结束：首页已命中待核名字，后页同�
     writtenAt(T0, sessionClosed("arn:dupA", 1, "confirmed", 0)), writtenAt(T0, sessionClosed("arn:dupB", 1, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:dupA"), logFound("arn:dupB")]);
 });
 
 test("终结核对扫到分页结束也不越过 5 秒截止线：分页不断时到线即停，到线前扫到的同名会话都登记并释放，已命中的名字不发 attempted", async () => {
@@ -763,7 +791,9 @@ test("终结核对扫到分页结束也不越过 5 秒截止线：分页不断�
       .then(() => ({ remoteAccessSessions: [{ arn: `arn:dup${page}`, name, status: "RUNNING" }], nextToken: `p${page + 1}` }));
   };
   const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
-  // 每页 2 秒，第三页在第 5 秒的截止线上被中止，释放随即开始
+  // 每页 2 秒，第三页的列举与阶段兜底同在第 5 秒到线：兜底先到点，释放随即开始，终结返回时第三页的中止还没有发生。推进虚拟时钟
+  // 越过各调用的单次超时，第三页随之被中止，之后再比各项出口
+  await h.clock.advance(10_000);
   assert.deepStrictEqual(h.farm.calls, [
     createCall(T0, 1), listCall(T0), listCall(T0 + 2_000, "p2"), listCall(T0 + 4_000, "p3"),
     getCall(T0 + 5_000, "arn:dup1"), getCall(T0 + 5_000, "arn:dup2"), stopCall(T0 + 5_000, "arn:dup1"), stopCall(T0 + 5_000, "arn:dup2"),
@@ -773,6 +803,8 @@ test("终结核对扫到分页结束也不越过 5 秒截止线：分页不断�
     writtenAt(T0 + 5_000, sessionClosed("arn:dup1", 1, "confirmed", 3)), writtenAt(T0 + 5_000, sessionClosed("arn:dup2", 1, "confirmed", 1)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  // 被中止的第三页记为这次核对没有完成：待核的名字虽已都命中，第三页及之后的同名会话没有扫到
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:dup1"), logFound("arn:dup2"), logReconcileFailed(TIMED_OUT)]);
 });
 
 test("终结核对：列举扫完也没命中，待核不被排除——发一对 attempted（sessionId 为 null，只带会话名），以未确认结束", async () => {
@@ -799,6 +831,7 @@ test("终结核对：分页没扫完（下一页出错）视为未核对，待�
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0), listCall(T0, "p2")]);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, attemptedOpened(1)), writtenAt(T0, attemptedClosed(1))]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logReconcileFailed("InternalServiceException: InternalServiceException"), logUnverified(1)]);
 });
 
 test("终结核对：到线之后才返回的列举页不再登记（这个名字已按 attempted 上报，再登记会多出一个不释放的会话）", async () => {
@@ -811,6 +844,8 @@ test("终结核对：到线之后才返回的列举页不再登记（这个名�
   assert.equal(h.sessions.registry.sessions.has("arn:late-orphan"), false);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0 + 5_000, attemptedOpened(1)), writtenAt(T0 + 5_000, attemptedClosed(1))]);
   assert.deepStrictEqual(out, RELEASE_FAILED);
+  // 晚到的那一页也不记「找到了」
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logUnverified(1)]);
 });
 
 test("没有待核尝试时终结核对不调列举", async () => {
@@ -818,6 +853,7 @@ test("没有待核尝试时终结核对不调列举", async () => {
   await h.open();
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), stopCall(T0, S1)]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 // ---- 每会话恰一条 session_closed、只进入一次 ----
@@ -840,6 +876,7 @@ test("去重：换台留下的会话与执行所用的会话各恰一条 session
     writtenAt(T0 + 40_000, sessionClosed(S1, 1, "confirmed", 10)), writtenAt(T0 + 40_000, sessionClosed(S2, 2, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("不重复 Stop：换台侧对被替换会话的 Get 在途时进入终结，换台侧不再发 Stop、不再据返回体记确认，由释放阶段发唯一一条", async () => {
@@ -859,6 +896,7 @@ test("不重复 Stop：换台侧对被替换会话的 Get 在途时进入终结�
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, S1), getCall(T0, S1), stopCall(T0, S1)]);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0))]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("Stop 在途时进入终结：换台侧已发出的 Stop 不撤回，释放阶段照常先 Get——读到 STOPPING 即确认、不再发 Stop，仍为 RUNNING 则再发一次 Stop", async () => {
@@ -891,6 +929,7 @@ test("Stop 在途时进入终结：换台侧已发出的 Stop 不撤回，释放
       writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 10_000, sessionClosed(S1, 1, "confirmed", 10)),
     ], released);
     assert.deepStrictEqual(out, RELEASED, released);
+    assert.deepStrictEqual(h.logs, [], released);
   }
 });
 
@@ -938,6 +977,7 @@ test("获取期找回并已确认停止的孤儿会话：终结不再查它、�
     writtenAt(T0 + 125_400, { ...sessionClosed(CURRENT, 2, "confirmed", 120), providerMinutes: minutes }),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan")]);
 });
 
 test("获取期找回而没能确认停止的孤儿会话：释放阶段按同一 Stop 规则再处理——确认即 confirmed、到线仍未确认即 unconfirmed，各恰一条 session_closed，observedS 止点为获取期第一次发出 Stop", async () => {
@@ -975,6 +1015,15 @@ test("获取期找回而没能确认停止的孤儿会话：释放阶段按同�
       writtenAt(end, sessionClosed(CURRENT, 2, "confirmed", 60)),
     ], String(confirmsAtRelease));
     assert.deepStrictEqual(out, { releaseFailed: !confirmsAtRelease, sessionEventLost: false }, String(confirmsAtRelease));
+    // 获取侧的那次处理记两行；释放阶段两次 Stop 都报错时各记一行，仍未确认再记一行要人手动停止
+    const serverError = "InternalServiceException: InternalServiceException";
+    const atRelease = confirmsAtRelease ? [] : [logStopFailed("arn:orphan", serverError), logStopFailed("arn:orphan", serverError), logUnconfirmed(1, "arn:orphan")];
+    assert.deepStrictEqual(h.logs, [
+      logUnknown(1), logFound("arn:orphan"),
+      `worker: 停止按名找回的远程访问会话 arn:orphan 时出错，补查一次状态：${serverError}`,
+      "worker: 按名找回的远程访问会话 arn:orphan 还没有确认停止，收尾时会再核对一次",
+      ...atRelease,
+    ], String(confirmsAtRelease));
   }
 });
 
@@ -1008,6 +1057,7 @@ test("获取期按名核对扫到分页结束：后页同名的会话同样随�
     writtenAt(T0 + 5_000, sessionClosed(CURRENT, 2, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphanA"), logFound("arn:orphanB")]);
 });
 
 test("获取期按名核对的 session_opened 写出期间进入终结：写完之后不再列举下一页，找回的会话由释放阶段停止，恰一对 discovered / confirmed", async () => {
@@ -1041,6 +1091,7 @@ test("获取期按名核对的 session_opened 写出期间进入终结：写完�
       writtenAt(T0 + 8_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 8_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
     ], what);
     assert.deepStrictEqual(out, RELEASED, what);
+    assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan")], what);
   }
 });
 
@@ -1069,6 +1120,7 @@ test("不重复 Stop：获取侧对孤儿会话的 Get 在途时进入终结，�
     writtenAt(T0 + 5_000, sessionOpened("arn:orphan", 1, "discovered", NO_DEVICE)), writtenAt(T0 + 5_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(out, RELEASED);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan")]);
 });
 
 // ---- 等到 RUNNING 期间会话已结束（ADR 0051 决策 4 的会话丢失行与决策 5 的 Stop 规则）----
@@ -1100,6 +1152,8 @@ test("等到 RUNNING 期间读到 STOPPING / COMPLETED：获取侧即记确认�
         writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 4_000, { ...sessionClosed(S1, 1, "confirmed", 1), providerMinutes: minutes }),
       ], what);
       assert.deepStrictEqual(out, RELEASED, what);
+      // 只有获取侧读到停止状态的那一行；释放阶段没有调用，也没有出错的日志
+      assert.deepStrictEqual(h.logs, [logEndedBeforeReady(S1, status)], what);
     }
   }
 });
@@ -1134,6 +1188,8 @@ test("等到 RUNNING 的查询在进入终结之后才返回停止状态：获�
     writtenAt(T0, sessionOpened(S1, 2, "created")), writtenAt(T0 + 5_000, attemptedOpened(1)), writtenAt(T0 + 5_000, attemptedClosed(1)),
     writtenAt(T0 + 5_000, sessionClosed(S1, 2, "confirmed", 5)),
   ]);
+  // 晚到的查询照常记下读到的状态；终结核对的列举在截止线上被单次超时中止，记为这次核对没有完成
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logEndedBeforeReady(S1, "STOPPING"), logReconcileFailed(TIMED_OUT), logUnverified(1)]);
 });
 
 test("只进入一次：信号重复到达、超时与信号交叠时返回同一个结果，Get / Stop 与事件都只有一份", async () => {
@@ -1153,6 +1209,8 @@ test("只进入一次：信号重复到达、超时与信号交叠时返回同�
     writtenAt(T0, sessionClosed(S1, 1, "confirmed", 0)),
   ]);
   assert.deepStrictEqual(await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS)), RELEASE_FAILED);
+  // 要人核对的那一行也只有一份
+  assert.deepStrictEqual(h.logs, [logUnknown(2), logUnverified(2)]);
 });
 
 // ---- 会话事件没能写出（ADR 0051 决策 5 的退出码）----
@@ -1195,6 +1253,7 @@ test("会话事件没能写出：获取期按名找回的会话 session_opened(d
     writtenAt(T0 + 5_000, sessionOpened(CURRENT, 2, "created")), writtenAt(T0 + 5_000, sessionClosed("arn:orphan", 1, "confirmed", 0)),
     writtenAt(T0 + 5_000, sessionClosed(CURRENT, 2, "confirmed", 0)),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan"), logEventLost("session_opened", 1)]);
 });
 
 test("会话事件没能写出：终结核对找回的会话 session_opened(discovered) 写失败只给出 sessionEventLost；attempted 一对写失败时 releaseFailed 与 sessionEventLost 都为真", async () => {
@@ -1206,6 +1265,7 @@ test("会话事件没能写出：终结核对找回的会话 session_opened(disc
     assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listCall(T0), getCall(T0, "arn:orphan"), stopCall(T0, "arn:orphan")]);
     assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionClosed("arn:orphan", 1, "confirmed", 0))]);
     assert.deepEqual(out, { releaseFailed: false, sessionEventLost: true });
+    assert.deepStrictEqual(h.logs, [logUnknown(1), logFound("arn:orphan"), logEventLost("session_opened", 1)]);
   }
   {
     const h = setup({ emitFails: (e) => e.sessionId === null });
@@ -1213,6 +1273,9 @@ test("会话事件没能写出：终结核对找回的会话 session_opened(disc
     const out = await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
     assert.deepStrictEqual(h.failed, [attemptedOpened(1), attemptedClosed(1)]);
     assert.deepEqual(out, { releaseFailed: true, sessionEventLost: true });
+    assert.deepStrictEqual(h.logs, [
+      logUnknown(1), logUnverified(1), logEventLost("session_opened", 1), logEventLost("session_closed", 1),
+    ]);
   }
 });
 
@@ -1231,6 +1294,7 @@ test("observedS：起点为 Create 返回（不是发出 Create），止点为�
     writtenAt(T0 + 4_000, sessionOpened("arn:s", 1, "created")),
     writtenAt(T0 + 64_000, { ...sessionClosed("arn:s", 1, "confirmed", 60), providerMinutes: { total: 2.16, metered: 2.16, unmetered: 0 } }),
   ]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("observedS：已停止的会话（如被外部停止）不发 Stop，止点为确认停止的时刻", async () => {
@@ -1241,4 +1305,5 @@ test("observedS：已停止的会话（如被外部停止）不发 Stop，止点
   await h.clock.run(h.finalizer.finalize("interrupt", NO_HOOKS));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0 + 90_000, S1)]);
   assert.deepStrictEqual(h.emitted, [writtenAt(T0, sessionOpened(S1, 1, "created")), writtenAt(T0 + 90_200, sessionClosed(S1, 1, "confirmed", 90.2))]);
+  assert.deepStrictEqual(h.logs, []);
 });

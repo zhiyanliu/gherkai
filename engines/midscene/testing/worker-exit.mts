@@ -1,14 +1,20 @@
 // 用例从使用者所用的入口进入、取回整份出口的共用辅助（Midscene 一侧）：经 tsx 以真实子进程执行 src/bin.mts（与 CLI 起 worker 的
 // 入口相同），取回退出码、整个标准输出与整个标准错误，使一条用例写成一次整份相等；另有读被测代码写下的文件、读它发出的请求体、
-// 逐行读 JSON、读一个 JSON 值、进程内取标准错误、取抛出物的可比形态、记下进程内假 AWS 客户端收到的调用与在测试进程里隔离宿主 AWS
-// 配置的辅助。Python 一侧对应的辅助在 cli/tests/_exits.py。
+// 逐行读 JSON、读一个 JSON 值、进程内取标准错误、取抛出物的可比形态、记下进程内假 AWS 客户端收到的调用与在测试进程里隔离宿主的
+// worker 环境变量与 AWS 配置的辅助。Python 一侧对应的辅助在 cli/tests/_exits.py。
+//
+// 测试进程经预先载入的 testing/isolate-host-env.mts 在载入任何测试文件与被测模块之前执行 isolateHostEnv：生产代码读的环境变量
+// （WORKER_ENV）与 AWS SDK 读的宿主配置都从进程环境里去掉，用例的结果因此不随执行测试的 shell 里为 worker 设的变量而变；用例自己要用
+// 的变量自己设、结束后还原。本模块经 testing/preload-check.mts 在载入时核对测试进程带上了那个模块，没有带上时以说明怎样执行的错误
+// 失败，不悄悄地不隔离。
 //
 // 读法一律无损且严格：字节收齐之后用同一个解码器一次解码，不是 UTF-8 时抛出（不把坏字节换成 U+FFFD），开头的 U+FEFF 留在文本里
 // （缺省的 TextDecoder 会把它去掉）；不 trim、不滤空行。按文本相比的用例里，被测代码多写出或写坏的任何一个字符因此都落在与期望相比
 // 的文本里。JSON 一律按同一条规则读：恰是一个完整的 JSON 值，首尾没有 JSON 空白，同一个对象里的键不重复（JSON.parse 对这三项都不
 // 作声）；读成值再比的用例比的是值，值内部的空白、键的先后与同一个数或字符串的不同写法不在比较之内。
 //
-// 放在 src 之外：tsc 只编译 src，这里的文件不进 dist、也不随包发布；测试文件经相对路径导入，例如 src/worker 下：
+// 放在 src 之外：npm run build 只编译 src，这里的文件不进 dist、也不随包发布（类型检查见 tsconfig.test.json）；测试文件经相对
+// 路径导入，例如 src/worker 下：
 //   import { midsceneWorkerExit, workerEnv } from "../../testing/worker-exit.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -17,6 +23,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { TestContext } from "node:test";
 import { inspect } from "node:util";
+// 先于本模块的语句执行：测试进程没有带上预先载入的模块时，在这里失败
+import "./preload-check.mjs";
+
+/** 生产代码（src 下的非测试文件）读的全部环境变量，按名字排序。测试进程在载入被测模块之前把它们从进程环境里去掉（isolateHostEnv），
+ *  用例要用的自己设上、结束后还原。这张清单与生产代码里读环境变量的位置逐项对应，由 src/worker/host-env.test.mts 按类型检查核对：
+ *  生产代码新读一个变量，先把它加进这里。 */
+export const WORKER_ENV: readonly string[] = [
+  "ARTIFACT_S3_BUCKET", "ARTIFACT_S3_PREFIX", "AWS_REGION", "EVENTS_DDB_TABLE", "EVENTS_FD", "GHERKAI_EXTRA_HTTP_HEADERS",
+  "GHERKAI_NO_ARTIFACTS", "GHERKAI_PARENT_PID", "GHERKAI_SESSION_WARMUP_URL", "GHERKAI_STEPS_DIR", "JOB_S3_URI", "MIDSCENE_MODEL_FAMILY",
+  "MIDSCENE_MODEL_ID", "MIDSCENE_REPLANNING_CYCLE_LIMIT", "MIDSCENE_RUN_DIR", "RUN_ID", "SCOPE_ID",
+];
 
 /** 真实子进程的整份出口：退出码（被信号结束时为 null）、结束它的信号、标准输出与标准错误的全文（都按 UTF-8 严格解码）。 */
 export interface WorkerExit {
@@ -186,18 +203,20 @@ function shown(bytes: Buffer): string {
 
 export const BIN = path.resolve(import.meta.dirname, "..", "src", "bin.mts");
 
-/** 在测试进程里隔离宿主的 AWS 配置，用于在进程内构造 AWS SDK 客户端、把请求或地址整份比对的测试文件：移除 AWS_ 开头的环境变量，
- *  共享的配置文件与凭证文件指向空设备；交回还原宿主原值的函数。SDK 从这些变量与文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、
- *  自定义端点、区域、凭证），它们改变请求的主机名与预签名地址的查询串，结果因此会随执行测试的机器而变。
- *  例：在测试文件的顶层写 after(isolateHostAws()); */
-export function isolateHostAws(): () => void {
-  const host = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("AWS_")));
-  for (const name of Object.keys(host)) delete process.env[name];
+/** 在测试进程里隔离宿主的 AWS 配置：移除 AWS_ 开头的环境变量，共享的配置文件与凭证文件指向空设备。SDK 从这些变量与文件补全没有
+ *  显式给出的客户端选项（双栈与 FIPS 端点、自定义端点、区域、凭证），它们改变请求的主机名与预签名地址的查询串，在进程内构造 AWS SDK
+ *  客户端、把请求或地址整份比对的用例的结果因此会随执行测试的机器而变。只由 isolateHostEnv 调用，不还原，理由同那里。 */
+function isolateHostAws(): void {
+  for (const name of Object.keys(process.env)) if (name.startsWith("AWS_")) delete process.env[name];
   Object.assign(process.env, { AWS_CONFIG_FILE: os.devNull, AWS_SHARED_CREDENTIALS_FILE: os.devNull });
-  return () => {
-    for (const name of Object.keys(process.env)) if (name.startsWith("AWS_")) delete process.env[name];
-    Object.assign(process.env, host);
-  };
+}
+
+/** 把宿主为 worker 设的环境从测试进程里去掉：删除 WORKER_ENV 里的每一个变量，再隔离宿主的 AWS 配置（isolateHostAws）。测试进程
+ *  只经预先载入的 testing/isolate-host-env.mts 调用它一次，在载入任何测试文件与被测模块之前；不还原，测试进程结束时这些改动随之
+ *  消失。被测模块有的在载入时读环境变量（模型名、--no-report 方式的开关），所以在用例里删掉已经晚了。 */
+export function isolateHostEnv(): void {
+  for (const name of WORKER_ENV) delete process.env[name];
+  isolateHostAws();
 }
 
 /** 以真实子进程执行 Midscene 的 worker：node [nodeArgs] --import tsx src/bin.mts [args]，取回整份出口。tsx 按本文件的位置解析，结果
@@ -379,7 +398,7 @@ export function webdriverErrorOf(e: unknown): WebdriverErrorParts {
 
 /** 进程内假 AWS 客户端记下的一次 send：命令的类名、命令的入参（command.input）与 send 在命令之后收到的全部实参。实参是带 abortSignal
  *  的对象、而这个信号由 fakeAwsClient 替换后的 AbortSignal.timeout 造出时，这个实参记成换下信号的副本，信号记成 { timeoutMs: 毫秒数 }；
- *  别的实参与别的信号照原样记下（信号是对象，按同一性核）。 */
+ *  别的实参与别的信号照原样记下（信号是对象，按同一性核）。recordingAwsClient 与 fakeAwsClient 都这样记。 */
 export interface SentCommand {
   command: string;
   input: unknown;
@@ -403,20 +422,11 @@ function recordedArg(arg: unknown): unknown {
     ? { ...arg, abortSignal: { timeoutMs: timeoutSignals.get(signal) } } : arg;
 }
 
-/** 造一个进程内的假 AWS 客户端：每次 send 先整份记下这一次调用（SentCommand），再由 reply 定结果，reply 交回的值（或它兑现的值）即
- *  send 的结果，reply 抛出或拒绝即 send 拒绝；缺省交回 {}。同时在用例 t 里替换 AbortSignal.timeout：交回一个不会自行中止的信号并记下
- *  毫秒数，被测代码给单次调用设的超时因此进入整份比对；用例结束时 node:test 还原它。
- *  例：const aws = fakeAwsClient(t); (sink as any).client = aws.client; await sink.emit(ev);
- *  assert.deepStrictEqual(aws.sent, [{ command: "PutItemCommand", input: { … }, args: [{ abortSignal: { timeoutMs: 10_000 } }] }]) */
-export function fakeAwsClient(t: TestContext, reply: (call: SentCommand) => unknown = () => ({})): FakeAwsClient {
-  if (!timeoutReplaced.has(t)) {
-    timeoutReplaced.add(t);
-    t.mock.method(AbortSignal, "timeout", (ms: number) => {
-      const signal = new AbortController().signal;
-      timeoutSignals.set(signal, ms);
-      return signal;
-    });
-  }
+/** 造一个进程内的假 AWS 客户端，不替换 AbortSignal.timeout：每次 send 先整份记下这一次调用（SentCommand），再由 reply 定结果，reply
+ *  交回的值（或它兑现的值）即 send 的结果，reply 抛出或拒绝即 send 拒绝；缺省交回 {}。不要用例的上下文，在拿不到它的辅助里也能构造；
+ *  被测代码给单次调用设了超时、要把毫秒数比进去时用 fakeAwsClient。
+ *  例：const aws = recordingAwsClient((call) => (call.command === "StopBrowserSessionCommand" ? {} : { sessionId: "s" })) */
+export function recordingAwsClient(reply: (call: SentCommand) => unknown = () => ({})): FakeAwsClient {
   const sent: SentCommand[] = [];
   const client = {
     async send(command: unknown, ...args: unknown[]): Promise<unknown> {
@@ -428,4 +438,20 @@ export function fakeAwsClient(t: TestContext, reply: (call: SentCommand) => unkn
     },
   };
   return { client, sent };
+}
+
+/** 造一个进程内的假 AWS 客户端，记法与结果同 recordingAwsClient；另在用例 t 里替换 AbortSignal.timeout：交回一个不会自行中止的信号
+ *  并记下毫秒数，被测代码给单次调用设的超时因此进入整份比对；用例结束时 node:test 还原它。
+ *  例：const aws = fakeAwsClient(t); (sink as any).client = aws.client; await sink.emit(ev);
+ *  assert.deepStrictEqual(aws.sent, [{ command: "PutItemCommand", input: { … }, args: [{ abortSignal: { timeoutMs: 10_000 } }] }]) */
+export function fakeAwsClient(t: TestContext, reply?: (call: SentCommand) => unknown): FakeAwsClient {
+  if (!timeoutReplaced.has(t)) {
+    timeoutReplaced.add(t);
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      const signal = new AbortController().signal;
+      timeoutSignals.set(signal, ms);
+      return signal;
+    });
+  }
+  return recordingAwsClient(reply);
 }

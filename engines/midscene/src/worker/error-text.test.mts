@@ -1,5 +1,5 @@
 // lib/error-text.mts 的一行有界原因文本的边界单测（ADR 0042 决策一映射表 `act.error` / 决策三 `step_done.message`）。
-// 运行：npm test（node --import tsx --test "src/**/*.test.mts"）。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 一行化规则本身由跨语言夹具 engines/fixtures/one-line-text-cases.json 锁住（ADR 0042 决策一「一行化规则」）：oneLineError 是
 // Midscene 唯一一份一行化实现，本文件对它的夹具测试与 Nova 两份实现的测试读同一个文件、逐条相等。主路径（多行超长 → 首个非空行 + 折叠空白 + 封顶）在
@@ -12,6 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorText, oneLineError } from "../lib/error-text.mjs";
+import "../../testing/preload-check.mjs";
 
 const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/one-line-text-cases.json");
 const CASES = (JSON.parse(fs.readFileSync(FIXTURE, "utf-8")) as { cases: Array<{ input: string; max: number; expected: string }> }).cases;

@@ -1,7 +1,8 @@
-// 所属进程核验单测（ADR 0024 终止契约「父进程消失」条）。运行：node --import tsx --test。
+// 所属进程核验单测（ADR 0024 终止契约「父进程消失」条）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ownerPidFromEnv, processAlive, startParentWatchdog } from "../lib/parent-watchdog.mjs";
+import "../../testing/preload-check.mjs";
 
 const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

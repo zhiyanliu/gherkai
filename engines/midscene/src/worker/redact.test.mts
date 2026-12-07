@@ -1,4 +1,4 @@
-// 凭据脱敏三条规则的单测（Midscene worker 的那份实现，ADR 0035 决策 5；0051 决策 11）。运行：npm test。
+// 凭据脱敏三条规则的单测（Midscene worker 的那份实现，ADR 0035 决策 5；0051 决策 11）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 // 用例表只有一份：engines/fixtures/redaction-cases.json，与 core、Nova 三份实现各自读它、逐条断言。本实现只收字符串，故没有 None 那一条。
 // 文件后半是出口级用例：规则由用例表守，出口级用例守的是 worker 自己写 stderr 的几处出口与设备目标的两处写盘出口（原始控件树、device-session.json）都接上了规则。
 import { test } from "node:test";

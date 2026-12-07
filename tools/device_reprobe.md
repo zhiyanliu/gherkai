@@ -151,7 +151,7 @@ page-source.xml                                本工具自己取的那次原始
 
 ## 类型检查
 
-本工具不在 `tsc` 的编译范围内（`engines/midscene/tsconfig.json` 只含 `src/`），改设备模块的导出时同步改它，并在 `engines/midscene/` 下核对它仍能通过类型检查：
+本工具不在 `tsc` 的编译范围内（`engines/midscene/` 下的 `tsconfig.json` 只含 `src/`，`tsconfig.test.json` 另含 `testing/`），改设备模块的导出时同步改它，并在 `engines/midscene/` 下核对它仍能通过类型检查：
 
 ```bash
 npx tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --target es2022 --types node \

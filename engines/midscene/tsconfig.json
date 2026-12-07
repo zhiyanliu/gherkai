@@ -27,7 +27,7 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true
   },
-  // 只编译 src；测试与 spikes 不进 dist（测试 colocate 在 src 内，故按 glob 排除）。
+  // 只编译 src；测试与 spikes 不进 dist（测试 colocate 在 src 内，故按 glob 排除）。测试与 testing/ 的类型检查见 tsconfig.test.json。
   "include": ["src/**/*.mts"],
   "exclude": ["src/**/*.test.mts", "node_modules", "dist"]
 }

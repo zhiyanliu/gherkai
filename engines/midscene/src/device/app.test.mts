@@ -1,11 +1,11 @@
-// 应用启停的单测（ADR 0051 决策 9、14；ADR 0052 决策 3「应用启停」块）。运行：npx tsx --test src/device/app.test.mts。
+// 应用启停的单测（ADR 0051 决策 9、14；ADR 0052 决策 3「应用启停」块）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 两层：存在性检查与预签名用真的 S3Client，只把网络层换成本地的请求处理器（离线、不连 AWS），这样 HeadObject 的错误形态（含
 // 跨区域的 301 与响应头）与预签名地址的形态都是 SDK 的真实行为，不是 fake 自己说了算。预签名由官方 presigner 生成：用例固定签名
 // 时刻，把整个地址与字面量相比（按区域的主机名与签名范围、有效期、只签 host、查询串里没有记账类参数）；期望里的签名值写下之前
 // 按 SigV4 的规则另行算过，测试里不复算，签名与请求形态的一致性由维护 SDK 的一方负责（ADR 0051 决策 9）。启动与重启用记录调用
 // 序列的假 driver。
-import { after, test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { Readable } from "node:stream";
@@ -18,12 +18,7 @@ import {
 import { APP_PRESIGN_EXPIRES_S, LAUNCH_SAMPLE_COUNT, LAUNCH_SAMPLE_INTERVAL_MS } from "./limits.mjs";
 import { attachClassification, readClassification, type StepClassification } from "../worker/surface.mjs";
 import { redactSecrets } from "../lib/redact.mjs";
-import { errorShape, isolateHostAws, plainError } from "../../testing/worker-exit.mjs";
-
-// 本文件里的 S3 客户端不读宿主的 AWS 配置：SDK 从 AWS_ 开头的环境变量与共享配置文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、
-// 自定义端点、响应校验和等），它们改变请求的主机名与预签名地址的查询串，整份比对的结果因此会随执行测试的机器而变。载入时隔离宿主的
-// AWS 配置（区域与凭证由用例构造客户端时显式给出），结束时还原宿主的值。
-after(isolateHostAws());
+import { errorShape, plainError } from "../../testing/worker-exit.mjs";
 
 const LOC = { bucket: "gherkai-artifacts-123456789012-us-west-2", key: "apps/9f2c/shop-debug (1).apk" };
 const FAKE_CREDS = { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" };

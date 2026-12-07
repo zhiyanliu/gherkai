@@ -1,5 +1,5 @@
 // 使用方 steps/ 目录加载的单测（ADR 0037 决策 4）——遍历规则 + 两条 fail-loud。
-// 运行：npm test（node --import tsx --test "src/**/*.test.mts"）。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // **分两层，刻意**：
 //   - 纯逻辑层（遍历排序/扩展名过滤、注入 importer+size 后的 fail-loud 判定）→ 注入依赖、不碰真 ESM 加载器；

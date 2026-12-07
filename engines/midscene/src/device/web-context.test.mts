@@ -1,4 +1,4 @@
-// 网页上下文重新定位的单测（ADR 0052 决策 5；ADR 0050 决策 2 的 withWebContext）。运行：npx tsx --test src/device/web-context.test.mts。
+// 网页上下文重新定位的单测（ADR 0052 决策 5；ADR 0050 决策 2 的 withWebContext）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 两层：
 //   - 定位规则与 Appium 会话的三个入口（withWebContext、设备上的导航、为 evidence 读地址）：假客户端按脚本回上下文列表，核对多候选与
@@ -206,7 +206,7 @@ test("readWebAddress：多候选与零候选都只给出读不到的原因 error
     [[["NATIVE_APP", "WEBVIEW_1", "WEBVIEW_2"]], ["exec.getContexts"]],
     [[["NATIVE_APP"], ["NATIVE_APP"]], ["exec.getContexts", "exec.getContexts"]],
   ] as const) {
-    const { s, calls } = session("ios", { contexts: [...contexts] });
+    const { s, calls } = session("ios", { contexts: contexts.map((list) => [...list]) });
     assert.deepEqual(await s.readWebAddress(AbortSignal.timeout(10_000)), { missing: "error" });
     assert.deepStrictEqual(calls, listed);
   }

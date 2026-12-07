@@ -1,5 +1,5 @@
 // agentcore-sigv4 单测（ADR 0033 / 0016 决策 C：Midscene region 全可配、不再硬编码 us-east-1）。
-// 运行：node --import tsx --test worker/agentcore-sigv4.test.ts。纯逻辑、不连 AWS。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。纯逻辑、不连 AWS。
 //
 // 锁住三点：① getBaseUrl/getRegion 跟 process.env.AWS_REGION 走（证明 region 不再硬编码 east——注入 west
 // 就该拿到 west 的 endpoint）；② 缺 AWS_REGION → fail-loud（对齐 Nova region=None→NoRegionError）；

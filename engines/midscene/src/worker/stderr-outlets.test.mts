@@ -1,4 +1,4 @@
-// Midscene worker 写 stderr 的出口清单的静态差集（ADR 0051 决策 11、ADR 0035 决策 5）。运行：npx tsx --test src/worker/stderr-outlets.test.mts。
+// Midscene worker 写 stderr 的出口清单的静态差集（ADR 0051 决策 11、ADR 0035 决策 5）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // worker 自己写 stderr 的出口都在写出时经 lib/redact.mts 的 redactSecrets：云端没有 core 的转发层，worker 的 stderr 原样进入
 // CloudWatch。出口恰为五处：bin.mts 的 worker fatal 行与运行时下限的说明、ArtifactUploader 的缺省 logFn、loadUserSteps 的缺省 logFn、run-scope 的
@@ -64,6 +64,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import "../../testing/preload-check.mjs";
 
 const SRC = path.resolve(import.meta.dirname, "..");
 

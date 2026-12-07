@@ -9,7 +9,7 @@
 
 | 文件 | 触发 | 作用 |
 |---|---|---|
-| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag `v99.0.0`、不 push：先执行版本号递增的检查，再构建，版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 经镜像构建 action 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
+| `ci.yml` | push 任意分支 / 所有 PR / 手动 | ① `uv sync --locked` + 根 `pytest`（全 workspace 成员，含 deploy_aws 的 CDK synth 测试）；② midscene `npm ci && npm run build && npm run typecheck:test && npm test`，再 `npm pack` 出 tarball；③ `uv build --all-packages` smoke + 产物校验 + 发布 gate 演练（打本地临时 tag `v99.0.0`、不 push：先执行版本号递增的检查，再构建，版本必须逐字等于 tag）；④ 镜像 gate：用 ② 的 tarball 与 ③ 的 wheel 经镜像构建 action 按 local 态构建两个基础镜像（不推送），每次都运行、不按路径过滤 |
 | `release.yml` | push tag `v*` | gate（tag 形态 + 版本号大于已有的正式发行 tag + CHANGELOG.md 有本版节 + 根 README 的 skill 安装命令钉本版 tag + 产物校验：算出的版本与 tag 一致等，断言清单见 `.github/scripts/check_dist_metadata.py` 的文件头）→ 镜像 gate（用将要发布的 wheel 与 tarball 按 local 态构建两个基础镜像，不推送）→ ① PyPI → ② npm → ③ GHCR 基础镜像 → ④ GitHub Release（正文由 `.github/scripts/release_notes.py` 从 CHANGELOG.md 渲染） |
 | `pages.yml` | push 改动 `docs/diagrams/**` 或 `pages.yml` 自身（只在默认分支部署）/ 手动 | 只把 `docs/diagrams/` 原样上传 GitHub Pages（`index.html` + 已入库的可交互 HTML + SVG，不做任何构建）；Pages 的 build type 已切为 workflow，不再从分支根目录做 Jekyll 构建（ADR 0045 决策七） |
 

@@ -3,9 +3,9 @@
 // 命令起不来时不拒绝、后代进程持有输出管道时一直不落定、迟于时限落定或替用例结束了后代进程、向已经结束的子进程报超时、写 stdin 时的 EPIPE
 // 冒成未处理的错误或别的写入错误被吞掉、关不掉标准错误的读端、给了 env 仍与 workerEnv 合并、附加描述符只交出第一个、读请求体时逐块解码
 // 或接受已经解码过的块、一段 JSON 首尾的空白或重复的键被放过、抛出物的类名、自有字段或 cause 漏比、自有的 name、message、stack 或 cause
-// 混进 fields、没有抛出却交回形态、假 AWS 客户端漏记实参或单次超时、用例结束后 AbortSignal.timeout 没有还原、隔离宿主 AWS 配置时漏掉
-// 变量、不还原或留下隔离期间设的变量，这里的用例都会失败。
-// 运行：node --import tsx --test。
+// 混进 fields、没有抛出却交回形态、假 AWS 客户端漏记实参或单次超时、不要用例上下文的那一种替换了 AbortSignal.timeout、用例结束后
+// AbortSignal.timeout 没有还原，这里的用例都会失败。在测试进程里隔离宿主环境的 isolateHostEnv 由 host-env.test.mts 核。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess } from "node:child_process";
@@ -17,8 +17,8 @@ import * as path from "node:path";
 import { Readable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
-  captureStderr, decodeText, errorShape, fakeAwsClient, isolateHostAws, jsonLines, jsonValue, midsceneWorkerExit, plainError, processExit,
-  readText, rejected, streamText, thrown, webdriverErrorOf, workerEnv, type ThrownShape,
+  captureStderr, decodeText, errorShape, fakeAwsClient, jsonLines, jsonValue, midsceneWorkerExit, plainError, processExit, readText,
+  recordingAwsClient, rejected, streamText, thrown, webdriverErrorOf, workerEnv, type ThrownShape,
 } from "../../testing/worker-exit.mjs";
 
 const ECHO = [
@@ -360,28 +360,6 @@ test("workerEnv 只继承列出的变量，关掉实例元数据的凭证查询�
 test("workerEnv 不继承测试进程里设着的 AWS 凭证与 RUN_ID", () => {
   const got = withHostEnv({ ...INHERITED, AWS_ACCESS_KEY_ID: "AKIAHOSTEXAMPLE", RUN_ID: "host" }, () => workerEnv());
   assert.deepStrictEqual(got, { ...INHERITED, AWS_EC2_METADATA_DISABLED: "true" });
-});
-
-test("isolateHostAws 移除测试进程里 AWS_ 开头的变量、把共享的配置文件与凭证文件指向空设备；交回的函数还原宿主原来的值，删掉隔离期间设上的变量", () => {
-  // 用例先把测试进程里 AWS_ 开头的变量换成固定的一组，期望因此是字面量、不随执行测试的 shell 而变：宿主有 AWS_CONFIG_FILE、没有
-  // AWS_SHARED_CREDENTIALS_FILE，隔离改写前者、新设后者；隔离期间用例再改 AWS_REGION、新设 AWS_PROFILE，还原之后都回到宿主的样子
-  const awsEnv = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name.startsWith("AWS_")).sort());
-  const shell = awsEnv();
-  for (const name of Object.keys(shell)) delete process.env[name];
-  Object.assign(process.env, { AWS_REGION: "eu-north-1", AWS_USE_FIPS_ENDPOINT: "true", AWS_CONFIG_FILE: "/h/.aws/config" });
-  try {
-    const restore = isolateHostAws();
-    const isolated = awsEnv();
-    Object.assign(process.env, { AWS_REGION: "us-west-2", AWS_PROFILE: "set-while-isolated" });
-    restore();
-    assert.deepStrictEqual({ isolated, restored: awsEnv() }, {
-      isolated: { AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null" },
-      restored: { AWS_CONFIG_FILE: "/h/.aws/config", AWS_REGION: "eu-north-1", AWS_USE_FIPS_ENDPOINT: "true" },
-    });
-  } finally {
-    for (const name of Object.keys(awsEnv())) delete process.env[name];
-    Object.assign(process.env, shell);
-  }
 });
 
 test("midsceneWorkerExit 执行真实的 bin.mts：匹配查询的输入不合形态时以 2 退出、标准输出为空、标准错误恰是那一句", async () => {
@@ -737,7 +715,7 @@ test("webdriverErrorOf 给出类名、整句、请求地址的字符串与其余
   });
 });
 
-// ---- fakeAwsClient ----
+// ---- recordingAwsClient 与 fakeAwsClient ----
 
 /** 假的 AWS SDK 命令：类名与入参，与 SDK 的命令对象一样经 constructor.name 与 input 读出。 */
 class PutItemCommand {
@@ -753,23 +731,47 @@ test("fakeAwsClient 记下命令的类名、入参与其后的全部实参：Abo
   });
 });
 
-test("fakeAwsClient 的 reply 交回的值即 send 的结果，reply 拿到的是记下的这一次调用", async (t) => {
+test("recordingAwsClient 的 reply 交回的值即 send 的结果，reply 拿到的是记下的这一次调用；不给 reply 时交回 {}", async () => {
   const seen: unknown[] = [];
-  const aws = fakeAwsClient(t, async (call) => { seen.push(call); return { Body: "第一行\n" }; });
+  const aws = recordingAwsClient(async (call) => { seen.push(call); return { Body: "第一行\n" }; });
   const got = await aws.client.send(new PutItemCommand({ Key: "k" }));
   assert.deepStrictEqual({ got, seen, sent: aws.sent }, {
     got: { Body: "第一行\n" },
     seen: [{ command: "PutItemCommand", input: { Key: "k" }, args: [] }],
     sent: [{ command: "PutItemCommand", input: { Key: "k" }, args: [] }],
   });
+  const plain = recordingAwsClient();
+  assert.deepStrictEqual({ got: await plain.client.send(new PutItemCommand({ n: 1 }), "实参"), sent: plain.sent },
+    { got: {}, sent: [{ command: "PutItemCommand", input: { n: 1 }, args: ["实参"] }] });
 });
 
-test("fakeAwsClient 的 reply 抛出时 send 以那个错误拒绝，这一次调用照样记下", async (t) => {
+test("fakeAwsClient 的 reply 抛出时 send 以那个错误拒绝，这一次调用照样记下（超时记成毫秒数）", async (t) => {
   const aws = fakeAwsClient(t, () => { throw new Error("s3 fail"); });
   const error = await rejected(aws.client.send(new PutItemCommand({ Key: "k" }), { abortSignal: AbortSignal.timeout(3_000) }));
   assert.deepStrictEqual({ error, sent: aws.sent }, {
     error: plainError("s3 fail"),
     sent: [{ command: "PutItemCommand", input: { Key: "k" }, args: [{ abortSignal: { timeoutMs: 3_000 } }] }],
+  });
+});
+
+test("recordingAwsClient 的 reply 拒绝时 send 以那个错误拒绝，这一次调用照样记下", async () => {
+  const aws = recordingAwsClient(async () => { throw new Error("s3 fail"); });
+  const error = await rejected(aws.client.send(new PutItemCommand({ Key: "k" })));
+  assert.deepStrictEqual({ error, sent: aws.sent }, {
+    error: plainError("s3 fail"), sent: [{ command: "PutItemCommand", input: { Key: "k" }, args: [] }],
+  });
+});
+
+test("recordingAwsClient 不替换 AbortSignal.timeout：它造出的信号照原样记下，是交给 send 的那一个对象", async () => {
+  const original = AbortSignal.timeout;
+  const aws = recordingAwsClient();
+  const signal = AbortSignal.timeout(60_000);
+  await aws.client.send(new PutItemCommand({ Key: "k" }), { abortSignal: signal });
+  const [call] = aws.sent;
+  assert.deepStrictEqual({
+    sent: aws.sent, same: (call.args[0] as { abortSignal: unknown }).abortSignal === signal, untouched: AbortSignal.timeout === original,
+  }, {
+    sent: [{ command: "PutItemCommand", input: { Key: "k" }, args: [{ abortSignal: signal }] }], same: true, untouched: true,
   });
 });
 

@@ -6,7 +6,7 @@
 
 - **提 issue**：报告缺陷时附上可复现的最小 `.feature`、完整命令行与 `--json` 输出（`plan` / `run` / `status` / `explain` 均有机读形态）；提需求先写场景，再写期望的命令面。
 - **提 PR**：本仓库没有常驻 `main`，开发在版本线分支上（当前分支用 `git branch -a` 查看，命名形如 `feat/v<主版本>.<次版本>-<主题>`，即下文版本线表里状态为施工中的那一条）；从该分支切出或 fork，PR 同样提回该分支；一个 PR 只做一件事。CI（`.github/workflows/ci.yml`）在 push 与 PR 上运行四项检查，清单与触发面见下文「发布与版本」节末。
-- **提交前必过**：仓库根 `uv run pytest` 与 `engines/midscene` 下 `npm test` 全部通过。人读文本（注释、docstring、文档、用户可见字符串）的措辞标准在 [ADR 0045](./docs/adr/0045-documentation-layering-and-placement.md) 决策六，护栏 `cli/tests/test_code_comments.py`（注释与 docstring）、`test_technical_docs.py`（技术文档）、`test_user_docs.py` / `test_skill.py` / `test_package_readmes.py`（用户文档、skill、包页）、`test_user_facing_messages.py`（用户可见字符串）随 `uv run pytest` 一并执行。单测通过不等于结论正确：结论一旦依赖 mock 之外的真实行为（进程与信号、并发时序、真实 IO 与网络、真 AWS），按 [`CLAUDE.md`](./CLAUDE.md)「代码纪律」把验证升级为真实运行或对抗核查。
+- **提交前必过**：仓库根 `uv run pytest` 与 `engines/midscene` 下 `npm run typecheck:test`、`npm test` 全部通过。人读文本（注释、docstring、文档、用户可见字符串）的措辞标准在 [ADR 0045](./docs/adr/0045-documentation-layering-and-placement.md) 决策六，护栏 `cli/tests/test_code_comments.py`（注释与 docstring）、`test_technical_docs.py`（技术文档）、`test_user_docs.py` / `test_skill.py` / `test_package_readmes.py`（用户文档、skill、包页）、`test_user_facing_messages.py`（用户可见字符串）随 `uv run pytest` 一并执行。单测通过不等于结论正确：结论一旦依赖 mock 之外的真实行为（进程与信号、并发时序、真实 IO 与网络、真 AWS），按 [`CLAUDE.md`](./CLAUDE.md)「代码纪律」把验证升级为真实运行或对抗核查。
 - **commit 信息用中文、按逻辑批次**：一个成块的功能或一轮修正收口、测试通过后再提交，不为每次小改动提交；多行信息用 `git commit -F <文件>`。push 的时机由操作者决定（仓库公开）。
 - **改 code 前先对齐决策**：先确认相关 ADR（[`docs/adr/`](./docs/adr/)）里的契约与不变量；需要新决策时先落 ADR，再写实现。
 - **设计类改动先过独立复核**：新增或反转 ADR、改契约与不变量，以及把待审批事项交人裁定之前，按 [`docs/ai-eng/peer-review.md`](./docs/ai-eng/peer-review.md) 做一次独立复核、分歧裁决与闭合确认；成批 code 落地之后也做一次，核对实现是否落实了 ADR 的设计。用 AI agent 起草方案的，首选请与起草所用模型不同厂商的只读 CLI 做同僚复核（本仓库用 Codex CLI）；没有可用的或决定不采用时，按该文的替代方式做。提交说明里写明复核方式与未采用首选方式的原因（经 PR 提交的也写进 PR 说明）。机制本身不依赖任一工具。
@@ -133,6 +133,7 @@ ssh <host> 'cd ~/<repo-copy> && export PATH=$PATH:~/.local/bin && AWS_REGION=<re
 ```bash
 uv run pytest                                    # 全部 workspace 成员的单测（根 pyproject 的 testpaths；-m 'not integration'）
 (cd engines/midscene && npm test)                # Midscene worker 单测
+(cd engines/midscene && npm run typecheck:test)  # Midscene worker 测试文件与 testing/ 的类型检查
 uv run pytest core/tests -m integration          # 集成测试：假定真表/桶已预建（见 core/tests/README.md）
 ```
 
@@ -140,7 +141,7 @@ uv run pytest core/tests -m integration          # 集成测试：假定真表/�
 
 **文件操作、起进程与目录快照各只有一份辅助**，都在 `_exits.py`：某个目录之下的文件操作（打开文件与目录、列举、SQLite 的连接、改名删除建目录这类名字空间的改动）用 `file_ops`，按描述符给出、目标落在这个目录之下的操作让用例失败；测试进程起的进程用 `spawns`，「这条用例不许起子进程」的守卫都用它的 `refuse`；某个目录的整份快照用 `tree`（全部层级、条目带类型、不跟随符号链接，核「没有被碰过」时加 `stat=True`）。`file_ops` 与 `spawns` 挂在进程级的审计钩子上，没有审计事件的操作（`os.stat` 一类）与子进程里的操作看不到。经 botocore 发出的请求的整份序列用同一个文件里的 `aws_requests` 取；有的测试文件另有自己记下请求的办法（替换 `_make_api_call`、在 botocore 的事件上登记）。被测代码写下的文件取字节、按 UTF-8 严格解码再与期望相比。submit 起的两种后台进程在多数用例里经 `cli/tests/_inline_children.py` 换成线程，线程里执行生产的入口函数；`cli/tests/test_submit_background_process.py` 不换，起一次真实的后台推进进程。
 
-**用例的写法由工具查**：用例的形态里能按语法判定的部分由 `cli/tests/_case_forms.py` 查——直接调用命令行、Lambda 或 worker 的入口函数而不经共用辅助，自己读测试框架捕获的输出，自己起子进程取输出，对共用入口的出口只比一部分，用 `pytest.raises` 核异常，用宽松的读法读 JSON 或以文本方式读被测代码写下的文件，期望里的生产数据类没有按关键字列全字段，期望里的生产常量没有字面量钉住。在仓库根目录执行 `uv run python cli/tests/_case_forms.py <文件或目录…>` 逐条列出命中（`--summary` 按文件与规则计数，`--json` 给出机读的清单）；各规则的短名、判定的边界与工具判定不了、只能靠读的写法，写在它的模块头。护栏 `cli/tests/test_case_forms.py` 要求五个测试目录里每个 Python 文件的命中数与 `cli/tests/case_forms_pending.txt` 的登记逐项相等：登记的数只许降，不在表里的文件没有命中，新写的测试文件因此不带旧写法。确有理由保留的写法按「文件、规则、理由」登记在 `_case_forms.py` 的 `REGISTERED` 里。
+**用例的写法由工具查**：用例的形态里能按语法判定的部分由 `cli/tests/_case_forms.py` 查——直接调用命令行、Lambda 或 worker 的入口函数而不经共用辅助，自己读测试框架捕获的输出，自己起子进程取输出，对共用入口的出口只比一部分，用 `pytest.raises` 核异常，用宽松的读法读 JSON 或以文本方式读被测代码写下的文件，期望里的生产数据类没有按关键字列全字段，期望里的生产常量没有字面量钉住。在仓库根目录执行 `uv run python cli/tests/_case_forms.py <文件或目录…>` 逐条列出命中（`--summary` 按文件与规则计数，`--json` 给出机读的清单）；各规则的短名、判定的边界与工具判定不了、只能靠读的写法，写在它的模块头。护栏 `cli/tests/test_case_forms.py` 要求五个测试目录里每个 Python 文件的命中数与 `cli/tests/case_forms_pending.txt` 的登记逐项相等：登记的数只许降，不在表里的文件没有命中，新写的测试文件因此不带旧写法。确有理由保留的写法按「文件、规则、理由」登记在 `_case_forms.py` 的 `REGISTERED` 里。Midscene 一侧的同类护栏在 `engines/midscene/src/worker/case-forms.test.mts`，随 `npm test` 执行，规则、登记与「尚有旧写法」的登记表见 [`engines/midscene/DEVELOPMENT.md`](./engines/midscene/DEVELOPMENT.md)「测试」一节。
 
 **各包同一套测试环境**：每条用例都生效的环境布置（去掉凭证类环境变量、AWS 的配置文件与凭证文件指向空文件、关掉实例元数据、去掉项目配置文件与隧道令牌的环境变量、人读渲染关色且不按终端取宽）在 `cli/tests/_test_environment.py`，cli、core、runtime、deploy_aws 与 engines/novaact 的 `conftest.py` 都导入它的夹具，同一个命令行入口在各包的测试目录下拿到的环境相同；用例自己要的凭证（moto 的假凭证）在它之后设下。固定的只有列出的这几项：命令行读的别的环境变量（如 `GHERKAI_STEPS_DIR`、`GHERKAI_WORKER_<引擎>_CMD`、`GHERKAI_CONTAINER_ENGINE`）不去掉，执行测试的 shell 里设了它们时，读到它们的用例的结论会随之变化。在真实账户上执行 `deploy_aws/tests/test_workers.py` 的装置 `tools/workers_real_aws/` 另把这几个夹具复制进自己的模块，真实账户模式下不做凭证隔离那一项（见它的 README「前置」节的凭证一条）。
 
@@ -230,7 +231,7 @@ git tag vX.Y.Z && git push origin vX.Y.Z   # GitHub Actions 接手：gate（tag 
 
 另一项是 Midscene 的真机验收矩阵，按条件触发而不是每版必做：升级 Midscene SDK 或 WebdriverIO，或 Device Farm 的 Appium 服务端版本变化时，由人在真机上执行一轮——Android 加两代 iOS、网页目标加应用目标、故障演练，iOS 26 的整条链路单列一行。执行矩阵之前先用 `tools/device_reprobe.mts` 在每个平台上重新探测一次，差集不为空时先修适配器与快照。矩阵、每一行的判据与结论回写到哪条 ADR，见 [`engines/midscene/DEVELOPMENT.md`](./engines/midscene/DEVELOPMENT.md)「真机验收矩阵」节；它需要远程访问会话与模型费用、失败要人判断是平台变化还是用例问题，所以不进 CI（ADR 0052 决策 8）。
 
-CI（任意分支的 push、PR、手动触发）运行四项检查：全成员 `pytest`、midscene 的 `npm ci && npm run build && npm test`、`uv build --all-packages` 的打包元数据 smoke + 发布 gate 演练（打本地 tag `v99.0.0` 之后先执行版本号递增的检查，再构建并校验版本与 tag 一致），以及用后两项的产物按 local 态构建两个基础镜像的镜像 gate（与发布链同一道，两处 gate 与发布链推送基础镜像都经镜像构建 action `.github/actions/build-worker-image`）。一次性人工前置（PyPI trusted publisher、npm trusted publisher、GHCR 可见性核对）、TestPyPI 演练，以及**不推 tag 也可做的本地静态校验**，全在 [`.github/workflows/README.md`](./.github/workflows/README.md)；决策与理由在 [ADR 0037 决策 8](./docs/adr/0037-distribution-and-packaging.md)。
+CI（任意分支的 push、PR、手动触发）运行四项检查：全成员 `pytest`、midscene 的 `npm ci && npm run build && npm run typecheck:test && npm test`、`uv build --all-packages` 的打包元数据 smoke + 发布 gate 演练（打本地 tag `v99.0.0` 之后先执行版本号递增的检查，再构建并校验版本与 tag 一致），以及用后两项的产物按 local 态构建两个基础镜像的镜像 gate（与发布链同一道，两处 gate 与发布链推送基础镜像都经镜像构建 action `.github/actions/build-worker-image`）。一次性人工前置（PyPI trusted publisher、npm trusted publisher、GHCR 可见性核对）、TestPyPI 演练，以及**不推 tag 也可做的本地静态校验**，全在 [`.github/workflows/README.md`](./.github/workflows/README.md)；决策与理由在 [ADR 0037 决策 8](./docs/adr/0037-distribution-and-packaging.md)。
 
 ## 文档去哪读
 

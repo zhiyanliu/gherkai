@@ -1,0 +1,12 @@
+{
+  // 测试的类型检查：tsconfig.json 只编译要发布的 src（按 glob 排除 *.test.mts），测试文件与 testing/ 下的共用辅助因此不经它检查。
+  // 这份配置沿用它的全部编译选项，收入 src 下的全部 .mts（含测试）与 testing/，不产出文件；执行 npm run typecheck:test。
+  // rootDir 放宽到包目录，因为 testing/ 在 src 之外。spikes/ 是分段自检脚本，不在这里。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.mts", "testing/**/*.mts"],
+  "exclude": ["node_modules", "dist"]
+}

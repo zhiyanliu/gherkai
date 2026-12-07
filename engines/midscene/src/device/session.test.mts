@@ -1,4 +1,4 @@
-// Device Farm 会话块的单测（ADR 0051 决策 2、3、4、7、10；ADR 0052 决策 3）。运行：npx tsx --test src/device/session.test.mts。
+// Device Farm 会话块的单测（ADR 0051 决策 2、3、4、7、10；ADR 0052 决策 3）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // Device Farm 换成假的 API（不连 AWS），时钟与计时器换成虚拟时钟：设备解析的版本族、静态过滤、排序与完整分页，零候选重列与繁忙
 // 退避，Create 的尝试序号与会话名、限流重试、结果未知的待核（含任何 HTTP 5xx，按名核对仍没找到时终结按 attempted 上报；Get 与
@@ -8,7 +8,7 @@
 // 替换的会话，session_opened 写失败时获取照常进行、登记记下有会话事件没能写出。另有一组用真的 DeviceFarmClient（网络层换成本地处理器）核对区域、单次尝试、每次调用都带中止信号，以及 Create 的
 // 响应体没读完、服务端返回 500 与网关返回 502 的失败归结果未知。会话年龄的后备由接缝按 createRequestedAt 计算
 // （device/surface.mts），这里只核对这个起点是发出 Create 的时刻。
-import { after, test } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough, Readable } from "node:stream";
 import { ArgumentException, InternalServiceException, type Device as FarmDevice, type RemoteAccessSession } from "@aws-sdk/client-device-farm";
@@ -21,12 +21,7 @@ import { encode, RUN_ID_ENV } from "./session-name.mjs";
 import { sessionEventSink } from "./device-session.mjs";
 import type { AcquireBudget, DevicePartsEnv } from "./surface.mjs";
 import type { Job } from "../lib/job-source.mjs";
-import { decodeText, errorShape, isolateHostAws, jsonValue, plainError, rejected, thrown } from "../../testing/worker-exit.mjs";
-
-// 本文件在进程内构造真实的 AWS SDK 客户端（只换掉网络层），整份比对它发出的请求：SDK 从宿主 AWS_ 开头的环境变量与共享配置文件补全
-// 没有显式给出的客户端选项（双栈与 FIPS 端点、自定义端点等），它们改变请求的主机名，结果因此会随执行测试的机器而变。载入时隔离宿主的
-// AWS 配置，结束时还原宿主的值。
-after(isolateHostAws());
+import { decodeText, errorShape, jsonValue, plainError, rejected, thrown } from "../../testing/worker-exit.mjs";
 
 // ---- 虚拟时钟 ----
 
@@ -247,6 +242,13 @@ const logUnknown = (attempt: number, cause: string): string =>
   `worker: 建立远程访问会话的请求没有得到完整的回应（会话名 ${nameOf(attempt)}），会话是否已建立未知，之后按会话名核对：${cause}`;
 const logFound = (arn: string): string =>
   `worker: 按会话名找到了一个结果未知的建会话请求所建立的远程访问会话 ${arn}，这个会话不会用于执行，随即停止它`;
+const logReconcileFailed = (cause: string): string => `worker: 按会话名核对结果未知的建会话请求时出错，这次核对没有完成：${cause}`;
+const logListRetry = (cause: string): string => `worker: 列举 Device Farm 设备时出错，稍后重试：${cause}`;
+const logThrottled = (cause: string): string => `worker: 建立远程访问会话的请求被限流，稍后重试：${cause}`;
+const LOG_BUSY = "worker: 符合条件的 iOS 设备都在使用中，等待空闲设备";
+const SERVER_ERROR = "InternalServiceException: InternalServiceException";
+// 虚拟时钟的单次超时到点时中止原因的文字（timeoutReason）
+const TIMED_OUT = "TimeoutError: The operation was aborted due to timeout";
 
 // ---- 版本族与版本比较（ADR 0051 决策 3）----
 
@@ -289,6 +291,7 @@ test("设备解析：静态过滤平台、手机、远程访问与公共设备�
   ]];
   const got = await h.clock.run(h.block.resolve(h.budget));
   assert.deepEqual(got, { ok: true, value: { deviceArn: "arn:aws:devicefarm:us-west-2::device:A", model: "iPhone A", osVersion: "18.6" } });
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("设备解析：版本号高优先于可用性（同族里 18.6 AVAILABLE 先于 18.1 HIGHLY_AVAILABLE）", async () => {
@@ -296,6 +299,16 @@ test("设备解析：版本号高优先于可用性（同族里 18.6 AVAILABLE �
   h.farm.devicePages = [[dev("LOW", "18.1", "HIGHLY_AVAILABLE"), dev("HIGH", "18.6", "AVAILABLE")]];
   const got = await h.clock.run(h.block.resolve(h.budget));
   assert.deepStrictEqual(got, { ok: true, value: { deviceArn: "arn:aws:devicefarm:us-west-2::device:HIGH", model: "iPhone HIGH", osVersion: "18.6" } });
+  assert.deepStrictEqual(h.logs, []);
+});
+
+test("设备解析：选中的设备只有设备名（name）、没有机型（model）时，返回的机型取设备名（两项都有时取机型）", async () => {
+  const h = setup({ osVersion: "18" });
+  h.farm.devicePages = [[dev("A", "18.6", "AVAILABLE", { model: undefined })]];
+  const got = await h.clock.run(h.block.resolve(h.budget));
+  assert.deepStrictEqual(got, { ok: true, value: { deviceArn: DEVICE_A, model: "Apple iPhone A", osVersion: "18.6" } });
+  assert.deepStrictEqual(h.farm.calls, [listDevicesCall(T0)]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("设备解析：完整分页（带 nextToken 读完每一页），最合适的设备在最后一页也能选中，每次调用都带中止信号", async () => {
@@ -308,6 +321,38 @@ test("设备解析：完整分页（带 nextToken 读完每一页），最合适
   const reason = new Error("在等待时间内没有拿到可用设备");
   h.budget.abort(reason);
   assert.deepStrictEqual(h.farm.signals.map((s) => s instanceof AbortSignal && s.reason === reason), [true, true, true]);
+  assert.deepStrictEqual(h.logs, []);
+});
+
+test("设备解析：一次列举挂住时由这次调用自己的 10 秒超时结束（不等获取预算），记一行日志、退避 5 秒后从第一页重新完整列举，只按重列的结果选设备", async () => {
+  const h = setup({ osVersion: "18" });
+  // 两页的设备池，第一轮列到第二页时挂住；重列时设备池已有变动：第一轮第一页上最合适的 A 转为繁忙，第一页多出一台 C
+  let n = 0;
+  h.farm.listDevicesImpl = (nextToken, signal) => {
+    n += 1;
+    if (n === 1) return Promise.resolve({ devices: [dev("A", "18.6", "AVAILABLE")], nextToken: "page-1" });
+    if (n === 2) return hang(signal);
+    return Promise.resolve(nextToken === undefined
+      ? { devices: [dev("A", "18.6", "BUSY"), dev("C", "18.2", "AVAILABLE")], nextToken: "page-1" }
+      : { devices: [dev("B", "18.1", "AVAILABLE")] });
+  };
+  const got = await h.clock.run(h.block.resolve(h.budget));
+  assert.deepStrictEqual(got, { ok: true, value: { deviceArn: "arn:aws:devicefarm:us-west-2::device:C", model: "iPhone C", osVersion: "18.2" } });
+  // 第二页的列举等满 10 秒的单次超时，退避 5 秒后从第一页重列到分页结束
+  assert.deepStrictEqual(h.farm.calls, [
+    listDevicesCall(T0), listDevicesCall(T0, "page-1"), listDevicesCall(T0 + 15_000), listDevicesCall(T0 + 15_000, "page-1"),
+  ]);
+  assert.deepStrictEqual(h.logs, [logListRetry(TIMED_OUT)]);
+  // 交给每次列举的信号是被测代码构造的对象、写不成字面量，按要素比：已中止的比中止原因的可比形态，中止原因是获取预算的那一个时
+  // 记作 "budget"，没有中止的记作 null。获取期间预算一直没有中止：第一轮的两次列举在第 10 秒由各自的单次超时中止（第一页那次
+  // 此时早已返回，中止对它没有作用；挂住的第二页因此结束），重列的两次的信号仍在等待
+  const reason = new Error("在等待时间内没有拿到可用设备");
+  const state = () => h.farm.signals.map((s) => (!s.aborted ? null : s.reason === reason ? "budget" : errorShape(s.reason)));
+  const timedOut = { type: "DOMException", name: "TimeoutError", message: "The operation was aborted due to timeout", fields: {} };
+  assert.deepStrictEqual(state(), [timedOut, timedOut, null, null]);
+  // 重列的信号同样接着获取预算：预算中止即以预算的中止原因中止（已因单次超时中止的两个不变）
+  h.budget.abort(reason);
+  assert.deepStrictEqual(state(), [timedOut, timedOut, "budget", "budget"]);
 });
 
 test("设备解析：首轮零候选间隔 2 秒再列一次，仍为零即 precheck_failed，消息给出条件与最接近的可用版本", async () => {
@@ -324,6 +369,7 @@ test("设备解析：首轮零候选间隔 2 秒再列一次，仍为零即 prec
     },
   });
   assert.deepStrictEqual(h.farm.calls, [listDevicesCall(T0), listDevicesCall(T0 + 2_000)]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("设备解析：没有任何同平台的手机时，零候选的消息不编造版本", async () => {
@@ -338,6 +384,7 @@ test("设备解析：没有任何同平台的手机时，零候选的消息不�
         "设备池里没有支持远程访问的 Android 手机，请换一个平台，或稍后重试",
     },
   });
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("设备解析：首轮零候选、重列后出现候选即选中", async () => {
@@ -346,6 +393,7 @@ test("设备解析：首轮零候选、重列后出现候选即选中", async ()
   h.farm.listDevicesImpl = async () => ({ devices: round++ === 0 ? [] : [dev("A", "18.6", "AVAILABLE")] });
   const got = await h.clock.run(h.block.resolve(h.budget));
   assert.deepStrictEqual(got, { ok: true, value: { deviceArn: DEVICE_A, model: "iPhone A", osVersion: "18.6" } });
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("设备解析：全部繁忙时在预算内等待，重列间隔 5、10、20 秒递增、封顶 30 秒；等待期间候选变空不改判", async () => {
@@ -364,6 +412,8 @@ test("设备解析：全部繁忙时在预算内等待，重列间隔 5、10、2
   assert.deepStrictEqual(got, { ok: true, value: { deviceArn: DEVICE_A, model: "iPhone A", osVersion: "18.6" } });
   // 相邻两次列举相隔 5、10、20、30、30 秒
   assert.deepStrictEqual(h.farm.calls, [0, 5_000, 15_000, 35_000, 65_000, 95_000].map((t) => listDevicesCall(T0 + t)));
+  // 等待空闲设备只在开始等待时记一行，之后每次重列不再记
+  assert.deepStrictEqual(h.logs, [LOG_BUSY]);
 });
 
 test("设备解析：繁忙等待中预算到期或进入终结，等待立即中止并把中止原因抛给调用方，不再列举", async () => {
@@ -375,6 +425,7 @@ test("设备解析：繁忙等待中预算到期或进入终结，等待立即�
   h.budget.abort(reason);
   await assert.rejects(h.clock.run(pending), (e) => e === reason);
   assert.deepStrictEqual(h.farm.calls, [listDevicesCall(T0)]);
+  assert.deepStrictEqual(h.logs, [LOG_BUSY]);
 });
 
 test("设备解析：列举被拒（非限流的 4xx）直接报错；限流与服务端错误在预算内退避后重列", async () => {
@@ -383,6 +434,7 @@ test("设备解析：列举被拒（非限流的 4xx）直接报错；限流与�
   assert.deepStrictEqual(await rejected(denied.clock.run(denied.block.resolve(denied.budget))),
     plainError("列举 Device Farm 设备时出错：AccessDeniedException: AccessDeniedException"));
   assert.deepStrictEqual(denied.farm.calls, [listDevicesCall(T0)]);
+  assert.deepStrictEqual(denied.logs, []);  // 直接报错的不再记「稍后重试」
 
   const throttled = setup({ osVersion: "18" });
   let n = 0;
@@ -396,6 +448,10 @@ test("设备解析：列举被拒（非限流的 4xx）直接报错；限流与�
   const got = await throttled.clock.run(throttled.block.resolve(throttled.budget));
   assert.deepStrictEqual(got, { ok: true, value: { deviceArn: DEVICE_A, model: "iPhone A", osVersion: "18.6" } });
   assert.deepStrictEqual(throttled.farm.calls, [0, 5_000, 15_000, 35_000].map((t) => listDevicesCall(T0 + t)));
+  assert.deepStrictEqual(throttled.logs, [
+    logListRetry("ThrottlingException: ThrottlingException"), logListRetry(SERVER_ERROR),
+    logListRetry("ServiceUnavailableException: ServiceUnavailableException"),
+  ]);
 });
 
 test("设备解析：直接给 ARN 时不列举、不做静态过滤", async () => {
@@ -403,6 +459,7 @@ test("设备解析：直接给 ARN 时不列举、不做静态过滤", async () 
   const got = await h.clock.run(h.block.resolve(h.budget));
   assert.deepEqual(got, { ok: true, value: { deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED", model: null, osVersion: null } });
   assert.deepStrictEqual(h.farm.calls, []);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 // ---- Create ----
@@ -426,6 +483,7 @@ test("Create：尝试序号从 1 起、每次请求递增（含限流重试）�
   assert.deepStrictEqual(h.emitted, [openedEvent(T0 + 15_000, "arn:session:3", nameOf(3), "created", device)]);
   // 限流也不登记待核
   assert.deepEqual([...h.block.registry.pending.keys()], []);
+  assert.deepStrictEqual(h.logs, [logThrottled("LimitExceededException: LimitExceededException"), logThrottled("ThrottlingException: ThrottlingException")]);
 });
 
 test("Create：会话年龄的起点 createRequestedAt 是发出 Create 的时刻，不是它返回的时刻", async () => {
@@ -435,6 +493,7 @@ test("Create：会话年龄的起点 createRequestedAt 是发出 Create 的时�
   const got = await h.clock.run(h.block.create(CHOICE, h.budget));
   assert.deepStrictEqual(got, createdOk("arn:session:1", 1, T0));
   assert.equal(h.clock.t, sentAt + 4_000);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("Create：请求超时即记为待核；重试前按名列举，列举为空不构成排除，待核保留到终结", async () => {
@@ -449,6 +508,8 @@ test("Create：请求超时即记为待核；重试前按名列举，列举为�
   // 第一次 Create 等满 10 秒的单次超时，退避 5 秒后先按名列举一次、再发第二次
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listSessionsCall(T0 + 15_000), createCall(T0 + 15_000, 2)]);
   assert.deepEqual([...h.block.registry.pending.keys()], [nameOf(1)]);
+  // 列举为空没有结论，不另记日志
+  assert.deepStrictEqual(h.logs, [logUnknown(1, TIMED_OUT)]);
 });
 
 // 500 与 502 / 503 / 504 同样处理；503 带限流类错误名也记待核（只看状态码）
@@ -504,6 +565,7 @@ test("Create：在途的 Create 不因获取预算到期而被中止（结果未
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1)]);
   assert.deepStrictEqual(h.farm.signals.map((s) => s.aborted), [false]);
   assert.deepEqual([...h.block.registry.pending.keys()], []);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("Create：连接中断记为待核；按名列举（含分页）命中即登记待清理并发 session_opened(discovered)，待核消除", async () => {
@@ -534,6 +596,41 @@ test("Create：连接中断记为待核；按名列举（含分页）命中即�
   ]);
   // 当前执行所用的会话是新建的那个，孤儿只进待清理集
   assert.equal(h.block.registry.current?.arn, "arn:session:2");
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
+});
+
+test("Create：获取期按名找回的会话，session_opened(discovered).device 取列举结果里的设备描述：只有设备名（name）时机型取设备名，机型（model）与设备名都有时取机型，系统版本取 os，设备单元取 instanceArn", async () => {
+  const devices = {
+    nameOnly: { name: "Apple iPhone 15 Pro", os: "17.5" },
+    modelAndName: { model: "iPhone 15", name: "Apple iPhone 15 Pro", os: "17.5" },
+  };
+  const outcomes: Record<string, unknown> = {};
+  for (const [label, device] of Object.entries(devices)) {
+    const h = setup();
+    let n = 0;
+    h.farm.createImpl = async (input) => {
+      n += 1;
+      if (n === 1) throw connectionReset();
+      return { arn: "arn:session:2", name: input.name, status: "PENDING" };
+    };
+    h.farm.sessionPages = [[{ arn: "arn:orphan", name: encode(RUN_ID, SCOPE_ID, 1), status: "PENDING", device, instanceArn: "arn:unit:9" }]];
+    const got = await h.clock.run(h.block.create(CHOICE, h.budget));
+    outcomes[label] = { got, emitted: h.emitted, calls: h.farm.calls, logs: h.logs };
+  }
+  // 两格只差找回的会话的机型：新建的会话照旧取选中的设备 A 的描述，调用与日志同「连接中断记为待核」那条
+  const expected = (model: string) => ({
+    got: createdOk("arn:session:2", 2, T0 + 5_000),
+    emitted: [
+      openedEvent(T0 + 5_000, "arn:orphan", nameOf(1), "discovered", { platform: "ios", model, osVersion: "17.5", unit: "arn:unit:9" }),
+      openedEvent(T0 + 5_000, "arn:session:2", nameOf(2), "created", DEVICE_A_INFO),
+    ],
+    calls: [
+      createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_000, "arn:orphan"),
+      createCall(T0 + 5_000, 2),
+    ],
+    logs: [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")],
+  });
+  assert.deepStrictEqual(outcomes, { nameOnly: expected("Apple iPhone 15 Pro"), modelAndName: expected("iPhone 15") });
 });
 
 test("Create：按名列举的分页没扫完视为未核对，待核保留（即使已扫的页里没有命中）", async () => {
@@ -553,6 +650,7 @@ test("Create：按名列举的分页没扫完视为未核对，待核保留（�
     createCall(T0, 1), listSessionsCall(T0 + 5_000), listSessionsCall(T0 + 5_000, "page-1"), createCall(T0 + 5_000, 2),
   ]);
   assert.deepEqual([...h.block.registry.pending.keys()], [nameOf(1)]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logReconcileFailed(SERVER_ERROR)]);
 });
 
 test("Create：按名核对以进入时的待核名字为准扫页——首页命中一个名字后仍翻页找其余名字，后页出错时命中的已登记并消除、没命中的保留待核", async () => {
@@ -583,6 +681,10 @@ test("Create：按名核对以进入时的待核名字为准扫页——首页�
   assert.deepStrictEqual(h.emitted, [
     openedEvent(T0 + 15_000, "arn:orphan1", nameOf(1), "discovered", NO_DEVICE_INFO),
     openedEvent(T0 + 15_000, "arn:session:3", nameOf(3), "created", DEVICE_A_INFO),
+  ]);
+  assert.deepStrictEqual(h.logs, [
+    logUnknown(1, "Error: socket hang up"), logReconcileFailed(SERVER_ERROR),
+    logUnknown(2, "Error: socket hang up"), logFound("arn:orphan1"), logReconcileFailed(SERVER_ERROR),
   ]);
 });
 
@@ -615,6 +717,7 @@ test("Create：按名核对扫到分页结束——首页已命中全部待核�
     openedEvent(T0 + 5_000, "arn:dupB", nameOf(1), "discovered", NO_DEVICE_INFO),
     openedEvent(T0 + 5_000, "arn:session:2", nameOf(2), "created", DEVICE_A_INFO),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:dupA"), logFound("arn:dupB")]);
 });
 
 test("Create：按名核对逐 ARN 登记——同一页里同名的两个会话都进待清理集、各发一条 session_opened(discovered)", async () => {
@@ -639,6 +742,35 @@ test("Create：按名核对逐 ARN 登记——同一页里同名的两个会话
     createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:dupA"), getCall(T0 + 5_000, "arn:dupB"),
     stopCall(T0 + 5_000, "arn:dupA"), stopCall(T0 + 5_000, "arn:dupB"), createCall(T0 + 5_000, 2),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:dupA"), logFound("arn:dupB")]);
+});
+
+test("Create：一次按名核对里同一个会话列出两次（翻页期间列表有变动，后页又列出前页的会话）时只登记一次——一条 session_opened(discovered)、一次 Get / Stop、一行「找到了」", async () => {
+  const h = setup();
+  const name1 = encode(RUN_ID, SCOPE_ID, 1);
+  let n = 0;
+  h.farm.createImpl = async (input) => {
+    n += 1;
+    if (n === 1) throw connectionReset();
+    return { arn: "arn:session:2", name: input.name, status: "PENDING" };
+  };
+  h.farm.sessionPages = [
+    [{ arn: "arn:orphan", name: name1, status: "RUNNING" }],
+    [{ arn: "arn:orphan", name: name1, status: "RUNNING" }],
+  ];
+  const got = await h.clock.run(h.block.create(CHOICE, h.budget));
+  assert.deepStrictEqual(got, createdOk("arn:session:2", 2, T0 + 5_000));
+  // 后页再列出同一个 ARN 时不再登记、不再 Get / Stop；分页仍扫到结束
+  assert.deepStrictEqual(h.farm.calls, [
+    createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 5_000, "arn:orphan"),
+    listSessionsCall(T0 + 5_000, "page-1"), createCall(T0 + 5_000, 2),
+  ]);
+  assert.deepEqual([...h.block.registry.sessions.keys()], ["arn:orphan", "arn:session:2"]);
+  assert.deepStrictEqual(h.emitted, [
+    openedEvent(T0 + 5_000, "arn:orphan", nameOf(1), "discovered", NO_DEVICE_INFO),
+    openedEvent(T0 + 5_000, "arn:session:2", nameOf(2), "created", DEVICE_A_INFO),
+  ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("按名核对：待核集为空时不列举即返回，不依赖调用方先判断待核集（获取期与终结两种调用形态都如此）；有待核名字时照常列举", async () => {
@@ -652,6 +784,10 @@ test("按名核对：待核集为空时不列举即返回，不依赖调用方�
   await h.clock.run(h.block.reconcile({ deadline: null, outer: h.budget.signal }));
   assert.deepStrictEqual(h.farm.calls, [listSessionsCall(T0)]);
   assert.deepEqual([...h.block.registry.pending.keys()], [nameOf(1)]);
+  // 只有记下待核时的那一行（说明与原因是这条用例给的）；列举为空不另记
+  assert.deepStrictEqual(h.logs, [
+    `worker: 建立远程访问会话的请求没有得到完整的回应（会话名 ${nameOf(1)}），会话是否已建立未知，之后按会话名核对`,
+  ]);
 });
 
 // ---- 获取期按名找回的孤儿会话：找回即按 Stop 规则停止，不等到终结 ----
@@ -704,6 +840,7 @@ test("获取期找回的孤儿会话：session_opened(discovered) 写出之后�
   assert.deepStrictEqual(h.farm.signals.map((s) => [s.aborted, s.reason === reason]), [
     [false, false], [true, true], [true, true], [true, true], [false, false],
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("session_opened 写出失败不中断获取：Create 照常返回会话、找回的会话照常按 Stop 规则停止；登记记下有会话事件没能写出，日志写明退出码将为 1 与核对用的会话名", async () => {
@@ -745,6 +882,7 @@ test("获取期找回的孤儿会话：session_opened 写出后即开始按 Stop
     listSessionsCall(T0 + 5_000, "page-1"), createCall(T0 + 14_000, 2),
   ]);
   assert.equal(h.block.registry.sessions.get("arn:orphan")!.confirmedAt, T0 + 5_000);  // Stop 的返回体是 STOPPING，返回即确认
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("获取期找回的孤儿会话：事件出口写入变慢时，Get 在这个会话的 session_opened 写完之后才发出", async () => {
@@ -759,6 +897,7 @@ test("获取期找回的孤儿会话：事件出口写入变慢时，Get 在这�
     createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 6_500, "arn:orphan"), stopCall(T0 + 6_500, "arn:orphan"),
     createCall(T0 + 6_500, 2),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("获取期找回的孤儿会话：同一页找回两个会话时各自在自己的 session_opened 写出后即开始处理，不等同页其余会话的事件写完", async () => {
@@ -782,6 +921,7 @@ test("获取期找回的孤儿会话：同一页找回两个会话时各自在�
     createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:fast"), stopCall(T0 + 5_000, "arn:fast"),
     getCall(T0 + 8_000, "arn:slow"), stopCall(T0 + 8_000, "arn:slow"), createCall(T0 + 8_000, 2),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:fast"), logFound("arn:slow")]);
 });
 
 test("获取期找回的孤儿会话：分页扫完时停止还没处理完，下一次 Create 等它处理完才发出", async () => {
@@ -796,6 +936,7 @@ test("获取期找回的孤儿会话：分页扫完时停止还没处理完，�
     createCall(T0, 1), listSessionsCall(T0 + 5_000), getCall(T0 + 5_000, "arn:orphan"), stopCall(T0 + 10_000, "arn:orphan"),
     createCall(T0 + 10_000, 2),
   ]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("获取期找回的孤儿会话：Get 已是 STOPPING / COMPLETED 即确认，不发 Stop", async () => {
@@ -808,6 +949,7 @@ test("获取期找回的孤儿会话：Get 已是 STOPPING / COMPLETED 即确认
     assert.equal(orphan.confirmedAt, T0 + 5_000, status);  // Get 返回即确认
     assert.equal(orphan.stopSentAt, null, status);
     assert.deepEqual(orphan.providerMinutes, { total: 1 }, status);
+    assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")], status);
   }
 });
 
@@ -857,6 +999,10 @@ test("获取期找回的孤儿会话：不重复 Stop——之后的重试再按
     openedEvent(T0 + 5_000, "arn:orphan1", nameOf(1), "discovered", NO_DEVICE_INFO),
     openedEvent(T0 + 15_000, "arn:session:3", nameOf(3), "created", DEVICE_A_INFO),
   ]);
+  // 第二次核对又列出 arn:orphan1 时不再记「找到了」
+  assert.deepStrictEqual(h.logs, [
+    logUnknown(1, "Error: socket hang up"), logFound("arn:orphan1"), logUnknown(2, "Error: socket hang up"),
+  ]);
 });
 
 test("获取期找回的孤儿会话：处理中获取预算中止（到期或进入终结）即停——在途的 Get 随之中止，不再发 Stop，会话留在待清理集交给终结", async () => {
@@ -867,6 +1013,8 @@ test("获取期找回的孤儿会话：处理中获取预算中止（到期或�
   const orphan = h.block.registry.sessions.get("arn:orphan")!;
   assert.equal(orphan.stopSentAt, null);
   assert.equal(orphan.confirmedAt, null);
+  // 交给终结之后不再记「还没有确认停止」
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("获取期按名核对：本页 session_opened 写出期间获取预算中止，写完之后不再列举下一页，中止原因原样抛给调用方，找回的会话不再 Get / Stop、留在待清理集交给终结", async () => {
@@ -886,6 +1034,7 @@ test("获取期按名核对：本页 session_opened 写出期间获取预算中�
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), listSessionsCall(T0 + 5_000)]);
   assert.deepEqual([...h.block.registry.sessions.keys()], ["arn:orphan"]);
   assert.deepStrictEqual(h.emitted, [openedEvent(T0 + 8_000, "arn:orphan", nameOf(1), "discovered", NO_DEVICE_INFO)]);
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up"), logFound("arn:orphan")]);
 });
 
 test("Create：返回了却没带会话 ARN 时记为待核，并写一行日志说明原因与会话名", async () => {
@@ -917,12 +1066,14 @@ test("Create：指定 ARN 被同步拒绝（非限流的 4xx）记 precheck_fail
   });
   assert.deepStrictEqual(fixed.farm.calls, [createCall(T0, 1, "arn:aws:devicefarm:us-west-2::device:GONE")]);
   assert.deepStrictEqual(fixed.emitted, []);
+  assert.deepStrictEqual(fixed.logs, []);  // 明确的拒绝不记为待核，也不记「被限流」
 
   const filtered = setup();
   filtered.farm.createImpl = async () => { throw sdkError("NotEligibleException", 400, "not eligible"); };
   assert.deepStrictEqual(await rejected(filtered.clock.run(filtered.block.create(CHOICE, filtered.budget))), plainError(
     "Device Farm 拒绝建立远程访问会话：NotEligibleException: not eligible；若是权限或凭证问题，请核对运行凭证对这个 Device Farm 项目的权限",
   ));
+  assert.deepStrictEqual(filtered.logs, []);
 });
 
 test("Create：指定 ARN 时权限或凭证类的拒绝不归 precheck_failed（不是设备被拒），报错交接缝归类并提示核对权限", async () => {
@@ -943,6 +1094,7 @@ test("Create：指定 ARN 时权限或凭证类的拒绝不归 precheck_failed�
     const choice = { deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED", model: null, osVersion: null };
     assert.deepStrictEqual(await rejected(h.clock.run(h.block.create(choice, h.budget))), plainError(message));
     assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1, "arn:aws:devicefarm:us-west-2::device:FIXED")], error.name);
+    assert.deepStrictEqual(h.logs, [], error.name);
   }
 });
 
@@ -960,6 +1112,35 @@ test("Create：直接给 ARN 时 session_opened.device 的机型与系统版本�
   const device = { platform: "ios", model: "Pixel 8", osVersion: "14", unit: null };
   assert.deepStrictEqual(got, createdOk("arn:session:1", 1, T0, device));
   assert.deepStrictEqual(h.emitted, [openedEvent(T0, "arn:session:1", nameOf(1), "created", device)]);
+  assert.deepStrictEqual(h.logs, []);
+});
+
+test("Create：直接给 ARN 时 session_opened.device 的机型先取 Create 返回的设备描述里的机型（model），没有机型时取设备名（name）", async () => {
+  const cases: [string, { model?: string; name: string; os: string }, string][] = [
+    ["两项都有且不同", { model: "Pixel 8", name: "Google Pixel 8 Pro", os: "14" }, "Pixel 8"],
+    ["只有设备名", { name: "Google Pixel 8 Pro", os: "14" }, "Google Pixel 8 Pro"],
+  ];
+  for (const [what, returned, model] of cases) {
+    const h = setup({ deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED" });
+    h.farm.createImpl = async (input) => ({ arn: "arn:session:1", name: input.name, status: "PENDING", device: returned });
+    const got = await h.clock.run(h.block.create({ deviceArn: "arn:aws:devicefarm:us-west-2::device:FIXED", model: null, osVersion: null }, h.budget));
+    const device = { platform: "ios", model, osVersion: "14", unit: null };
+    assert.deepStrictEqual(got, createdOk("arn:session:1", 1, T0, device), what);
+    assert.deepStrictEqual(h.emitted, [openedEvent(T0, "arn:session:1", nameOf(1), "created", device)], what);
+    assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1, "arn:aws:devicefarm:us-west-2::device:FIXED")], what);
+    assert.deepStrictEqual(h.logs, [], what);
+  }
+});
+
+test("Create：按条件选出的设备与 Create 返回的设备描述给出不同的机型与系统版本时，session_opened.device 取选中设备的两项", async () => {
+  const h = setup();
+  h.farm.createImpl = async (input) => ({
+    arn: "arn:session:1", name: input.name, status: "PENDING", device: { model: "iPhone 15", name: "Apple iPhone 15 Pro", os: "17.5" },
+  });
+  const got = await h.clock.run(h.block.create(CHOICE, h.budget));
+  assert.deepStrictEqual(got, createdOk("arn:session:1", 1, T0, DEVICE_A_INFO));
+  assert.deepStrictEqual(h.emitted, [openedEvent(T0, "arn:session:1", nameOf(1), "created", DEVICE_A_INFO)]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("Create：重试等待中预算中止即停，不再发新的 Create", async () => {
@@ -970,6 +1151,7 @@ test("Create：重试等待中预算中止即停，不再发新的 Create", asyn
   h.budget.abort();
   assert.deepStrictEqual(await rejected(h.clock.run(pending)), plainError(BUDGET_SPENT));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1)]);
+  assert.deepStrictEqual(h.logs, [logThrottled("ThrottlingException: ThrottlingException")]);
 });
 
 // ---- 等到 RUNNING、查状态、换台 ----
@@ -993,6 +1175,7 @@ test("waitRunning：排队与准备中继续等，RUNNING 且端点可用才返�
   assert.deepEqual(got, { ok: true, value: { endpoint, unit: "arn:unit:7" } });
   // 每 2 秒查一次，共六次
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), ...[0, 2_000, 4_000, 6_000, 8_000, 10_000].map((t) => getCall(T0 + t, SESSION_1))]);
+  assert.deepStrictEqual(h.logs, []);  // 偶发的查询失败照常重试，不记日志
 });
 
 test("waitRunning：就绪之前读到 STOPPING / COMPLETED 即按会话丢失终止——消息用准备阶段那句，状态与 Device Farm 的说明只进 worker 日志，不再查询、不发 Stop，在会话登记里记下确认的时刻与设备分钟", async () => {
@@ -1051,6 +1234,7 @@ test("waitRunning：就绪之前读到 COMPLETED 且 result 为 SKIPPED / FAILED
     h.farm.getImpl = (_arn, signal) => h.clock.timers.sleep(300, signal).then(() => ({ status: "STOPPING", result, message: reason }));
     const got = await h.clock.run(h.block.waitRunning(created.value, h.budget));
     assert.deepEqual(got, { ok: false, termination: { errorType: "session_lost", message: LOST_BEFORE_START_MESSAGE } }, `STOPPING+${result}`);
+    assert.deepStrictEqual(h.logs, [`worker: 远程访问会话 ${SESSION_1} 在就绪之前就结束了（状态 STOPPING，结果 ${result}：${reason}）`], `STOPPING+${result}`);
   }
 });
 
@@ -1065,6 +1249,7 @@ test("waitRunning：预算中止即停（停止信号穿透查询之间的等待
   h.budget.abort();
   assert.deepStrictEqual(await rejected(h.clock.run(pending)), plainError(BUDGET_SPENT));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, SESSION_1)]);
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("status：返回 Get 的状态值，请求带 10 秒超时；查询失败返回 null", async () => {
@@ -1075,6 +1260,7 @@ test("status：返回 Get 的状态值，请求带 10 秒超时；查询失败�
   const started = h.clock.t;
   assert.equal(await h.clock.run(h.block.status("arn:session:1")), null);
   assert.equal(h.clock.t - started, 10_000);
+  assert.deepStrictEqual(h.logs, []);  // 查询失败只交回 null，不记日志
 });
 
 test("换台：被替换的会话按 Stop 规则先 Get，仍在运行即发一次 Stop（3 秒超时）、出错补查一次 Get，不重试、不等到确认；再按同一规则重新解析与 Create，两个会话都留在待清理集", async () => {
@@ -1124,6 +1310,7 @@ test("换台：Get 读到 STOPPING / COMPLETED 即确认，不发 Stop", async (
     assert.equal(tracked.confirmedAt, T0, status);  // Get 返回即确认
     assert.equal(tracked.stopSentAt, null, status);
     assert.deepEqual(tracked.providerMinutes, { total: 1.5 }, status);
+    assert.deepStrictEqual(h.logs, [], status);
   }
 });
 
@@ -1139,6 +1326,7 @@ test("换台：Get 失败时照常发 Stop，Stop 的返回体已是 STOPPING �
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, SESSION_1), stopCall(T0 + 10_000, SESSION_1)]);
   // Stop 的返回体是 STOPPING，返回即确认
   assert.equal(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, T0 + 10_000);
+  assert.deepStrictEqual(h.logs, []);  // Get 失败不记日志，照常发 Stop
 });
 
 test("换台：Get 读到运行中的状态即发 Stop，返回体为 STOPPING 时确认", async () => {
@@ -1150,6 +1338,7 @@ test("换台：Get 读到运行中的状态即发 Stop，返回体为 STOPPING �
   await h.clock.run(h.block.retire(first.value.arn));
   assert.deepStrictEqual(h.farm.calls, [createCall(T0, 1), getCall(T0, SESSION_1), stopCall(T0, SESSION_1)]);
   assert.equal(h.block.registry.sessions.get(first.value.arn)!.confirmedAt, T0);  // Stop 返回即确认
+  assert.deepStrictEqual(h.logs, []);
 });
 
 test("换台：Stop 报错或返回体不是 STOPPING / COMPLETED 时补查一次 Get，读到 COMPLETED 即确认；补查仍在运行则留给收尾，不再发 Stop", async () => {
@@ -1321,9 +1510,9 @@ test("Device Farm 客户端：只尝试一次（服务端 500 不在 SDK 内重�
   assert.equal(classifyCallFailure(err), "retryable");
   assert.equal(classifyCreateFailure(err), "unknown");
 
-  const rejected: SeenRequest[] = [];
+  const deniedSeen: SeenRequest[] = [];
   const api2 = deviceFarmApi({
-    requestHandler: offlineHandler(rejected, () => ({ status: 400, body: { __type: "ArgumentException", message: "Invalid parameter RemoteAccessSession" } })) as never,
+    requestHandler: offlineHandler(deniedSeen, () => ({ status: 400, body: { __type: "ArgumentException", message: "Invalid parameter RemoteAccessSession" } })) as never,
     credentials: FAKE_CREDS,
   });
   const err2 = await api2.stopRemoteAccessSession("arn:s", AbortSignal.timeout(60_000)).then(() => null, (e: unknown) => e);
@@ -1332,7 +1521,7 @@ test("Device Farm 客户端：只尝试一次（服务端 500 不在 SDK 内重�
     type: ArgumentException, name: "ArgumentException", message: "Invalid parameter RemoteAccessSession", metadata: oneAttempt(400),
   });
   assert.equal(classifyCallFailure(err2), "definitive");
-  assert.deepStrictEqual(rejected, [{ hostname: FARM_HOST, target: "DeviceFarm_20150623.StopRemoteAccessSession", body: { arn: "arn:s" } }]);
+  assert.deepStrictEqual(deniedSeen, [{ hostname: FARM_HOST, target: "DeviceFarm_20150623.StopRemoteAccessSession", body: { arn: "arn:s" } }]);
 });
 
 test("Device Farm 客户端：Create 收到服务端的 500 与网关的 502（响应体不是 JSON）时都只尝试一次，错误带状态码、按 Create 的归类为结果未知", async () => {
@@ -1419,4 +1608,6 @@ test("Device Farm 客户端：Create 收到 200 响应头后读响应体时连�
   assert.deepEqual([...block.registry.pending.keys()], [nameOf(1)]);
   assert.equal(block.registry.sessions.size, 0);
   assert.deepStrictEqual(h.emitted, []);
+  // 日志的原因只取说明的第一行（SDK 另起一行附的那一句不进日志）
+  assert.deepStrictEqual(h.logs, [logUnknown(1, "Error: socket hang up")]);
 });

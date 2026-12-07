@@ -1,4 +1,4 @@
-// Appium 建连与上下文切换的单测（ADR 0052 决策 3、5、6；ADR 0051 决策 3、9、11）。运行：npx tsx --test src/device/appium.test.mts。
+// Appium 建连与上下文切换的单测（ADR 0052 决策 3、5、6；ADR 0051 决策 3、9、11）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 两层：
 //   - 编排层：WebdriverIO 的 remote / attach 换成记录调用的假入口，核对能力集按目标的字段清单、三个实例各自的超时与重试、执行实例先于
@@ -479,7 +479,7 @@ const execTimeout = (): Error => Object.assign(
 function scriptedSession(failures: Record<string, Error[]> = {}, device: "android" | "ios" = "ios") {
   const calls: string[] = [];
   const queues = new Map(Object.entries(failures).map(([k, v]) => [k, [...v]]));
-  const run = <T>(name: string, value: T) => async (...args: unknown[]): Promise<T> => {
+  const run = <T,>(name: string, value: T) => async (...args: unknown[]): Promise<T> => {
     calls.push(callOf(name, args));
     const next = queues.get(name)?.shift();
     if (next !== undefined) throw next;

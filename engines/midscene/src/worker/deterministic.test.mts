@@ -1,5 +1,5 @@
 // 确定性注册表单测（ADR 0022）——node:test via tsx，不连 AWS、不起浏览器。
-// 运行：npm test（node --import tsx --test "src/**/*.test.mts"）
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";

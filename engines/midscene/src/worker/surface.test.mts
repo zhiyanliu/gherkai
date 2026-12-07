@@ -1,5 +1,5 @@
 // 界面接缝契约里唯一有运行期行为的部分：执行异常归类标记的读写（ADR 0052 决策 6「执行异常的归类由守卫带给 runStep」）。
-// 运行：npm test（node --import tsx --test "src/**/*.test.mts"）。接口与类型本身由 `npm run build` 的类型检查守住。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。接口与类型本身由 `npm run build` 的类型检查守住。
 //
 // 锁住的是 runStep 依赖的几条读法：标记挂上后原样读回、不改异常对外的文本与可枚举键；沿 cause 链向内找，最外层的标记优先
 // （执行窗口把守卫记下的归类重新挂到 Midscene 包装后的异常上时，读到的必须是这一层）；不认封闭集合之外的类别；
@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import {
   STEP_ERROR_TYPES, attachClassification, readClassification, type StepClassification, type StepFailure,
 } from "./surface.mjs";
+import "../../testing/preload-check.mjs";
 
 const lost: StepFailure = { errorType: "session_lost", message: "远程访问会话在执行中途结束" };
 const unknownResult: StepFailure = { errorType: "engine_error", message: "设备在等待时间内没有回应，这一步可能已执行也可能未执行" };

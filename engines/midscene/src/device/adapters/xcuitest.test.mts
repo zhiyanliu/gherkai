@@ -1,6 +1,6 @@
 // XCUITest 适配器的收起键盘原语（ADR 0052 决策 4）：从原生控件树里选收起控件（键盘子树里收起语义的键，或紧贴键盘上方工具栏里的
 // 收起按钮），经类链查询取句柄后点击元素，多个句柄按矩形核对。夹具是四份真机控件树：Safari 与示例应用在 iOS 18.6 / 26.3.1 上键盘
-// 显示时采集（fixtures/ios*-keyboard.xml）。运行：node --import tsx --test。
+// 显示时采集（fixtures/ios*-keyboard.xml）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";

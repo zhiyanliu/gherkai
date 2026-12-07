@@ -4,7 +4,7 @@
 // 决策 1 的固定规则推出（desktop → playwright，设备 → webdriver）。Nova 的行与表格结构由 cli/tests/test_engines_matrix.py
 // 在 pytest 里核；两侧分开是因为 pytest 的 CI job 装不出 Midscene 的 dist。**真起子进程**：矩阵对的是实际会自报的值，
 // in-process 读常量证不到「自报的就是这个」。用例先把子进程的整份出口与测试共用的期望 CAPABILITIES（testing/capabilities.mts，worker
-// 无覆盖时的整份自述）相比，再由 CAPABILITIES 推出矩阵行。
+// 无覆盖时的整份自述）相比，再由 CAPABILITIES 推出矩阵行。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";

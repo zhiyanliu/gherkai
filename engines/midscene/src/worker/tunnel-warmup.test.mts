@@ -1,4 +1,4 @@
-// 隧道会话预热（ADR 0051 决策 13；ADR 0035「边界与不变量」）——Midscene worker 侧。运行：npm test。
+// 隧道会话预热（ADR 0051 决策 13；ADR 0035「边界与不变量」）——Midscene worker 侧。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 // 纯逻辑部分（三种可见结果的归因、有界重试）用假 page 覆盖；主入口的完整性判据用真子进程验（建会话之前即拒、零 AWS）。
 // 真边界（AgentCore 浏览器上 Set-Cookie 真写进 cookie 库、业务请求真带上）在跳板机上真实执行核对。
 import { test } from "node:test";

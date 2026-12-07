@@ -1,4 +1,4 @@
-// 设备侧界面接缝的编排单测（ADR 0052 决策 2、3；ADR 0051 决策 4、5、8、9；ADR 0050 决策 2）。运行：npx tsx --test src/device/surface.test.mts。
+// 设备侧界面接缝的编排单测（ADR 0052 决策 2、3；ADR 0051 决策 4、5、8、9；ADR 0050 决策 2）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 各设备模块换成记录调用序列的假部件（会话、终结、Appium、探测、适配器、守卫、界面实现、预热、安装包存储），只验本模块的编排：
 // 获取期的次序（存在性检查先于 Create；404 / 403 时 Create 零调用）、获取预算到期归 acquire_timeout、安装包准备（存在性检查与
@@ -13,7 +13,7 @@
 // 永不返回的真实 S3 客户端构造（SDK 在等凭据时不响应中止信号）；「会话事件没能写出」的主流程用例经 runScope 的四个出口执行，
 // 会话块与终结块是真实实现，核对事件写失败时照常释放、退出码为 1、device-session.json 的 release_failed 只记释放本身。文件末尾另验缺省装配（device/parts.mts）接上的是各块的真实实现，
 // 以及接缝模块的静态加载闭包带到三项设备依赖。
-import { after, afterEach, test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -45,16 +45,7 @@ import { runScope } from "../worker/run-scope.mjs";
 import { DeterministicAssertion, match, selectHandler, type SelectedHandler, type WebdriverCtx } from "../worker/deterministic.mjs";
 import "../worker/deterministic.steps.mjs";
 import type { Job } from "../lib/job-source.mjs";
-import { captureStderr, errorShape, isolateHostAws, plainError, readText, thrown } from "../../testing/worker-exit.mjs";
-
-// 本文件有用例在进程内构造真实的 AWS SDK 客户端（预签名挂住的那一条），整份比对它的结果：SDK 从宿主 AWS_ 开头的环境变量与共享配置
-// 文件补全没有显式给出的客户端选项（双栈与 FIPS 端点、自定义端点等），它们改变请求的主机名与预签名地址，结果因此会随执行测试的机器
-// 而变。载入时隔离宿主的 AWS 配置，结束时还原宿主的值。
-after(isolateHostAws());
-
-// runScope 在执行时读 MIDSCENE_RUN_DIR（evidence 落点、诊断日志目录与整目录 flush 的根）：执行测试的 shell 里设了它，step_done 会多带
-// evidence 链接，evidence 也会写进那个目录。这里的用例都不要运行目录，所以在文件开头删掉它
-delete process.env.MIDSCENE_RUN_DIR;
+import { captureStderr, errorShape, plainError, readText, thrown } from "../../testing/worker-exit.mjs";
 
 // ---- 假部件 ----
 
@@ -831,6 +822,17 @@ test("设备单元拒装驱动辅助包：剩余预算足够时停掉被替换�
     OPENED_ARN1,
     { ...OPENED_ARN1, sessionId: ARN2, name: "gherkai:run-1:abcd:2:features%2Fshop" },
   ]);
+  const out = await h.surface.release("normal");
+  assert.deepStrictEqual(out, { releaseFailed: false, reportRefs: [{ kind: "device_session", ref: "s3://bucket/device-session.json" }] });
+  // 换台记一行（带拒装原因），就绪记一行；诊断文件里执行所用的是新建的会话，被替换的会话连同会话名与拒装原因记在 replaced_sessions
+  assert.deepStrictEqual(h.logs, [
+    "worker: 设备拒绝安装驱动辅助程序，换一台设备重新建立会话：INSTALL_FAILED_USER_RESTRICTED", READY_WEB_LOG,
+  ]);
+  assert.strictEqual(readText(path.join(h.deviceDir!, "device-session.json")), sessionFileText({
+    ...READY_WEB_DOC,
+    session: { ...READY_WEB_DOC.session, arn: ARN2, name: "gherkai:run-1:abcd:2:features%2Fshop" },
+    replaced_sessions: [{ arn: ARN1, name: "gherkai:run-1:abcd:1:features%2Fshop", reason: "INSTALL_FAILED_USER_RESTRICTED" }],
+  }));
 });
 
 test("换过一次仍拒装，或剩余预算不足 150 秒，记 precheck_failed、不再换台", async () => {

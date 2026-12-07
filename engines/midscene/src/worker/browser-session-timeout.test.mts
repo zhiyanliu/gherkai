@@ -1,10 +1,11 @@
 // AgentCore 浏览器会话超时的取值规则（ADR 0024 终止契约「泄漏兜底」条）：与 Nova 桌面 worker 经 engines/fixtures/browser-session-timeout.json 对拍。
-// 运行：node --import tsx --test。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { BROWSER_SESSION_TIMEOUT, browserSessionTimeoutS } from "./surface-desktop.mjs";
+import "../../testing/preload-check.mjs";
 
 const fixture = JSON.parse(fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", "..", "fixtures", "browser-session-timeout.json"), "utf-8"));
 

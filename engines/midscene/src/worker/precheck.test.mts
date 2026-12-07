@@ -1,5 +1,5 @@
 // 建会话前的自检（ADR 0049 决策 7；0048 决策 3、4；0024「worker 协议版本与 job 行的键」）：对称 Nova 的 test_precheck.py，job 行从原始
-// 字节读起，拒绝说明与它读同一份跨语言夹具 engines/fixtures/worker-refusals.json、逐字相等。运行：node --import tsx --test。
+// 字节读起，拒绝说明与它读同一份跨语言夹具 engines/fixtures/worker-refusals.json、逐字相等。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { constants as bufferConstants } from "node:buffer";
@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { MAX_JOB_NESTING, MAX_NUMBER_LITERAL_CHARS, precheckJob, precheckTarget, Refusal, targetLabel, type TargetEntry } from "../lib/precheck.mjs";
 import { JobSource, WORKER_PROTOCOL_VERSION } from "../lib/job-source.mjs";
 import { WORKER_TARGETS } from "./run-scope.mjs";
-import { jsonValue, midsceneWorkerExit, streamText, workerEnv } from "../../testing/worker-exit.mjs";
+import { decodeText, jsonValue, midsceneWorkerExit, streamText, workerEnv } from "../../testing/worker-exit.mjs";
 
 const DEVICE_TARGETS = [{ device: "desktop", ui_kinds: ["web"] }, { device: "android", ui_kinds: ["web", "app"], max_session_s: 8000 }];
 // 只声明桌面网页的 worker（如 Nova Act，或不带设备目标的旧版本）：拒绝分支的消息形态与具体 worker 无关，用注入的 targets 测。
@@ -114,6 +114,22 @@ function caseNamed(name: string): JobCase {
   return c;
 }
 
+// 通过的几条 job 行用了 jsonValue 不接受、标准 JSON 解析接受的写法（行尾多一个空白，或同一个键出现两次、取后一个）：它们解析出的
+// job 与 job-lines.json 里名为这个值的那一份相同
+const LENIENT_PASSES: Record<string, string> = {
+  passes_version_duplicate_key_later_is_integer: "desktop",
+  passes_trailing_space: "desktop",
+  passes_trailing_tab: "desktop",
+  passes_trailing_carriage_return: "desktop",
+};
+
+/** 通过时自检应交回的 job：LENIENT_PASSES 里的取对应的那一份 golden；其余的只能由这一行本身得出（行由夹具的生成规则拼出，2.0、
+ *  3e2、-0 这类写法解析之后的值要读这一行才知道），按 jsonValue 读。 */
+function expectedJob(c: JobCase, line: Buffer): unknown {
+  const golden = LENIENT_PASSES[c.name];
+  return golden !== undefined ? GOLDEN[golden] : jsonValue(decodeText(line, c.name));
+}
+
 test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝时同一句（跨语言夹具逐条相等）：解析之前的文本预检按文本从前往后报先遇到的嵌套过深或数字过长，各一句；不是 JSON 对象一句；版本不同只在两边都有值时说，没有记下与不是整数各是一句；先核协议版本、再核形态、最后核目标与预算；整数按原始行里的字面量判断；形态违约点名缺了哪个键或不合哪一条", () => {
   assert.ok(REFUSALS.job_cases.length > 0);
   for (const c of REFUSALS.job_cases) {
@@ -121,7 +137,7 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
     const got = precheckJob(line, REFUSALS.targets);
     if (c.message === null) {
       // 通过时交回解析出的 job，主流程读的就是它；按类型严格比：assert.deepEqual 按 == 比，1 与 "1"、1 与 true 照样相等
-      assert.deepStrictEqual(got, JSON.parse(line.toString("utf-8")), c.name);
+      assert.deepStrictEqual(got, expectedJob(c, line), c.name);
     } else {
       // 拒绝时交回的 scopeId 与夹具定下的那一个整份相等；夹具定下的须是事件核对接受的值：能按 UTF-8 编码的非空字符串
       const scopeId = expectedScopeId(c);
@@ -131,19 +147,36 @@ test("同一行 job 交给两个 worker 得到同一个放行或拒绝、拒绝�
   }
 });
 
-test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），不经解析抹平；golden 里的数照原样写回（1500.0 不写成 1500）；分隔与 core 写 job 行的相同；nested_arrays 写成嵌套的数组，long_integers 写成给定位数的整数，escaped_newlines 写成由 \\n 转义组成的字符串", () => {
-  assert.ok(caseLine(caseNamed("passes_string_of_8000000_escapes")).toString("utf-8").includes(`"futureKey": "${"\\n".repeat(8_000_000)}"`));
-  assert.match(caseLine(caseNamed("version_decimal_point")).toString("utf-8"), /"schemaVersion": 2\.0[,}]/);
-  assert.match(caseLine(caseNamed("version_exponent")).toString("utf-8"), /"schemaVersion": 2e0[,}]/);
-  assert.match(caseLine(caseNamed("step_index_decimal_point")).toString("utf-8"), /"index": 1\.0[,}]/);
-  assert.match(caseLine(caseNamed("scope_id_lone_surrogate")).toString("utf-8"), /"id": "a\\ud800"[,}]/);
-  assert.match(caseLine(caseNamed("nesting_beyond_both_parsers")).toString("utf-8"), /"x": \[{1000}/);
-  assert.match(caseLine(caseNamed("integer_5000_digits_in_unknown_key")).toString("utf-8"), /"futureKey": 1{5000}[,}]/);
-  assert.match(caseLine(caseNamed("nesting_33_levels_mixed")).toString("utf-8"), /"futureKey": \{"k":\[\{"k":\[/);
-  // golden 里写成带小数点的数：timeoutS 与 deviceRequest.acquireTimeoutS 原样到达自检，与 Nova 一侧生成的字节相同
-  const androidWeb = caseLine(caseNamed("passes_android_web")).toString("utf-8");
-  assert.match(androidWeb, /"timeoutS": 1500\.0[,}]/);
-  assert.match(androidWeb, /"acquireTimeoutS": 600\.0[,}]/);
+/** job-lines.json 里 desktop 那份 job 按 core 写 job 行的写法写出的一行；几处位置换成给出的写法（原样拼进去），step0 与 top 拼在
+ *  第 0 步与整个 job 的末尾。 */
+function desktopLine(at: { schemaVersion?: string; scopeId?: string; step1Index?: string; step0?: string; top?: string } = {}): string {
+  return `{"schemaVersion": ${at.schemaVersion ?? "2"}, "scope": {"id": ${at.scopeId ?? '"web"'}, "name": "web"}, "engine": "novaact", `
+    + `"scenarios": [{"id": "f.feature:3", "name": "s", "steps": [{"index": 0, "keyword": "Given", "text": "https://x/"${at.step0 ?? ""}}, `
+    + `{"index": ${at.step1Index ?? "1"}, "keyword": "Then", "text": "看到标题"}]}], "assertionVotes": 1, "timeoutS": null, `
+    + `"target": {"device": "desktop", "uiKind": "web"}, "deviceRequest": null${at.top ?? ""}}`;
+}
+
+test("夹具里要紧的写法确实到了原始字节：literal 的位置保留 2.0、2e0、\\ud800 这类写法（序列化之后再替换），不经解析抹平；golden 里的数照原样写回（1500.0 不写成 1500）；分隔与 core 写 job 行的相同；nested_arrays 写成嵌套的数组，long_integers 写成给定位数的整数，escaped_newlines 写成由 \\n 转义组成的字符串；新加的键排在所在对象的末尾", () => {
+  const names = [
+    "passes_string_of_8000000_escapes", "version_decimal_point", "version_exponent", "step_index_decimal_point", "scope_id_lone_surrogate",
+    "nesting_beyond_both_parsers", "integer_5000_digits_in_unknown_key", "nesting_33_levels_mixed", "passes_android_web",
+  ];
+  assert.deepStrictEqual(Object.fromEntries(names.map((name) => [name, decodeText(caseLine(caseNamed(name)), name)])), {
+    passes_string_of_8000000_escapes: desktopLine({ top: `, "futureKey": "${"\\n".repeat(8_000_000)}"` }),
+    version_decimal_point: desktopLine({ schemaVersion: "2.0" }),
+    version_exponent: desktopLine({ schemaVersion: "2e0" }),
+    step_index_decimal_point: desktopLine({ step1Index: "1.0" }),
+    scope_id_lone_surrogate: desktopLine({ scopeId: '"a\\ud800"' }),
+    nesting_beyond_both_parsers: desktopLine({ top: `, "x": ${"[".repeat(1_000_000)}${"]".repeat(1_000_000)}` }),
+    integer_5000_digits_in_unknown_key: desktopLine({ top: `, "futureKey": ${"1".repeat(5000)}` }),
+    nesting_33_levels_mixed: desktopLine({ step0: `, "futureKey": ${'{"k":['.repeat(14)}${"]}".repeat(14)}` }),
+    // golden 里写成带小数点的数：timeoutS 与 deviceRequest.acquireTimeoutS 原样到达自检，与 Nova 一侧生成的字节相同
+    passes_android_web: '{"schemaVersion": 2, "scope": {"id": "aw", "name": "aw"}, "engine": "midscene", "scenarios": [{"id": "f.feature:3", '
+      + '"name": "s", "steps": [{"index": 0, "keyword": "Given", "text": "https://x/"}, {"index": 1, "keyword": "Then", "text": "看到标题"}]}], '
+      + '"assertionVotes": 3, "timeoutS": 1500.0, "target": {"device": "android", "uiKind": "web"}, "deviceRequest": {"provider": '
+      + '"aws-device-farm", "billingMethod": "METERED", "projectArn": "arn:aws:devicefarm:us-west-2:123456789012:project:p", '
+      + '"acquireTimeoutS": 600.0, "osVersion": "15"}}',
+  });
 });
 
 test("job 行解出的字符数超过运行时的字符串长度上限时读不成文本，与不是 UTF-8 的行同一句、scopeId 记 unknown，不抛出", () => {

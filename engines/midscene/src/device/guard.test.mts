@@ -1,5 +1,5 @@
 // 命令守卫的护栏测试（ADR 0052 决策 6「命令守卫」「执行期关闭传输层自动重试」「执行异常的归类由守卫带给 runStep」「结果未知的
-// 命令」、决策 8「命令守卫的护栏测试」；ADR 0051 决策 4「会话丢失的判定靠查状态」）。运行：npx tsx --test src/device/guard.test.mts。
+// 命令」、决策 8「命令守卫的护栏测试」；ADR 0051 决策 4「会话丢失的判定靠查状态」）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 两组用例：
 //   - 假客户端组：执行实例换成记录发出命令的假对象，逐条验 ADR 列出的拒绝情形（旧令牌、step 结束后保留的引用、解构或先取后调的
@@ -237,7 +237,7 @@ test("缓存的元素句柄：上一个 step 取得的元素在下一个 step �
   const h = harness();
   let cached: { click(): Promise<unknown>; parent: Browser } | null = null;
   await inStep(h.guard, async () => {
-    cached = await h.driver.$("~login") as never;
+    cached = await h.driver.$("~login") as unknown as NonNullable<typeof cached>;
     await cached!.click();
   });
   const later = await inStep(h.guard, async () => {
@@ -252,12 +252,12 @@ test("缓存的元素句柄：上一个 step 取得的元素在下一个 step �
 
 test("从代理提取出的方法：同一 step 内可用，解构或先取后调的引用带进下一个 step 即被拒绝", async () => {
   const h = harness();
-  let taken: { takeScreenshot: () => Promise<unknown>; execute: Browser["execute"]; bound: () => Promise<unknown> } | null = null;
+  let taken: { takeScreenshot: () => Promise<unknown>; execute: (script: string, ...args: unknown[]) => Promise<unknown>; bound: () => Promise<unknown> } | null = null;
   await inStep(h.guard, async () => {
     const { takeScreenshot, execute } = h.driver;
     const keys = h.driver.keys;
     await takeScreenshot();
-    await keys.call(undefined, "x");
+    await keys.call(undefined as never, "x");
     taken = { takeScreenshot, execute, bound: h.driver.getPageSource.bind(h.driver) };
   });
   await inStep(h.guard, async () => {
@@ -790,7 +790,7 @@ test("真实 WebdriverIO：链式查询、元素句柄与元素的 parent 都在
     assert.equal(first.error, undefined, String(first.error));
     await inStep(guard, async () => {
       await rejectsWith(el!.click(), STALE, staleFailure);
-      await rejectsWith(el!.parent.takeScreenshot(), STALE, staleFailure);
+      await rejectsWith((el!.parent as Browser).takeScreenshot(), STALE, staleFailure);
     });
     // 建会话之后发出的请求依次整份比对：两次点击都在第一个 step 里，第二个 step 里被拒的点击与截图一个请求也没有发出
     assert.deepStrictEqual(server.hits, [findAll("login"), CLICK_EL1, findAll("login"), CLICK_EL1]);

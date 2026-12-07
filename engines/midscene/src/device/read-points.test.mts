@@ -1,4 +1,4 @@
-// 设备模块的读取点与依赖位置护栏（ADR 0052 决策 1、3、4、8；ADR 0051 决策 10）。运行：npx tsx --test src/device/read-points.test.mts。
+// 设备模块的读取点与依赖位置护栏（ADR 0052 决策 1、3、4、8；ADR 0051 决策 10）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 用 TypeScript 编译器的语法树扫 src/ 下全部非测试源文件（测试文件不在扫描范围内），四条差集：
 //   1. `mobile:` 命令字面量只出现在 device/adapters/ 下（决策 4）：看字符串、模板与正则字面量，注释不算；
@@ -26,6 +26,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import "../../testing/preload-check.mjs";
 
 const SRC = path.resolve(import.meta.dirname, "..");
 

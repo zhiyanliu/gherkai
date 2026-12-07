@@ -1,5 +1,5 @@
 // 驱动适配器的命令契约快照与失败归类（ADR 0052 决策 4、8；ADR 0048 决策 7；ADR 0051 决策 4、8），以及界面实现把 Midscene 的
-// 动作翻成适配器原语的方式（ADR 0052 决策 7）。运行：npx tsx --test src/device/adapters/adapters.contract.test.mts。
+// 动作翻成适配器原语的方式（ADR 0052 决策 7）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 快照在 fixtures/<适配器>.commands.json：每个用例给出原语名（call）、输入（input）、原语执行时的上下文（context：坐标比例与 iOS
 // 的输入上下文）、假 driver 的应答（responses，可缺），以及适配器经 driver 发出的命令序列（commands：方法名与参数；在网页上下文
@@ -639,6 +639,23 @@ test("Android 控件摘要：类型取 class、id 取 resource-id、文本取 te
   });
 });
 
+// fixtures/ios-page-source.xml 的全文。它保持真机控件树的根节点形态（XML 声明之后是 AppiumAUT，其下第一个节点是
+// XCUIElementTypeApplication），下面讲根节点的用例与之整份相比
+const IOS_PAGE_SOURCE = `<?xml version="1.0" encoding="UTF-8"?>
+<AppiumAUT>
+  <XCUIElementTypeApplication type="XCUIElementTypeApplication" name="示例商店" label="示例商店" enabled="true" visible="true" accessible="false" x="0" y="0" width="390" height="844" index="0">
+    <XCUIElementTypeWindow type="XCUIElementTypeWindow" enabled="true" visible="true" accessible="false" x="0" y="0" width="390" height="844" index="0">
+      <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="true" accessible="false" x="0" y="0" width="390" height="844" index="0">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" name="login_button" label="登录" enabled="true" visible="true" accessible="true" x="20" y="700" width="350" height="44" index="0"/>
+        <XCUIElementTypeTextField type="XCUIElementTypeTextField" name="email_field" label="" value="a@b.com" enabled="true" visible="true" accessible="true" x="20" y="300" width="350" height="44" index="1"/>
+        <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" value="欢迎 &lt;新用户&gt; &apos;回来&apos;" enabled="true" visible="true" accessible="true" x="20" y="200" width="350" height="20" index="2"/>
+        <XCUIElementTypeCell type="XCUIElementTypeCell" name="offscreen_cell" label="屏幕外" enabled="true" visible="false" accessible="true" x="0" y="2000" width="390" height="44" index="3"/>
+      </XCUIElementTypeOther>
+    </XCUIElementTypeWindow>
+  </XCUIElementTypeApplication>
+</AppiumAUT>
+`;
+
 // fixtures/ios-page-source.xml 的控件摘要（两条用例共用）
 const IOS_PAGE_SOURCE_CONTROLS = {
   items: [
@@ -658,7 +675,7 @@ test("iOS 控件摘要：类型取 type、文本取 label 其次 value、无障�
 
 test("iOS 控件树的根为 AppiumAUT（真机形态）：根不计为控件，第一个控件是 XCUIElementTypeApplication，窗口长边取它的宽与高", () => {
   const xml = fs.readFileSync(path.join(FIXTURES, "ios-page-source.xml"), "utf-8");
-  assert.match(xml, /^<\?xml[^>]*>\s*<AppiumAUT>\s*<XCUIElementTypeApplication\b/, "样例保持真机控件树的根节点形态");
+  assert.equal(xml, IOS_PAGE_SOURCE, "样例保持真机控件树的根节点形态");
   // 摘要整份比对：第一个控件是 XCUIElementTypeApplication，AppiumAUT 不在其中
   assert.deepEqual(extractIosControls(xml), IOS_PAGE_SOURCE_CONTROLS);
   assert.equal(applicationLongEdge(xml), 844);
@@ -871,7 +888,7 @@ test("Input 动作：autoDismissKeyboard 的参数说明换成「用例要求输
   };
   for (const { label, make } of KEYBOARD_INTERFACES) {
     const input = action(make().ui, "Input");
-    const shape = (input.paramSchema as { shape: Record<string, { description?: string }> }).shape;
+    const shape = (input.paramSchema as unknown as { shape: Record<string, { description?: string }> }).shape;
     assert.deepEqual(Object.fromEntries(Object.entries(shape).map(([key, param]) => [key, param.description])), {
       value: "The text to input. Provide the final content for replace mode, only the inserted characters for typeOnly mode, or an empty string "
         + "when using clear mode to remove existing text.",

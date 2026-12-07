@@ -1,5 +1,5 @@
 // lib/event-bounds.mts 的单测：发出事件之前对说明与设备描述的截断（ADR 0024「字段语义」节「单条事件的大小」条）。
-// 运行：npm test（node --import tsx --test "src/**/*.test.mts"）。
+// 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 规则由跨语言夹具 engines/fixtures/event-truncation-cases.json 锁住，Nova 的 lib/event_bounds.py 的测试读同一个文件、逐条相等；
 // 本文件另核对按真实上限的边界、事件出口的两种通道与 message 截断时写进 worker 日志的完整文字。
@@ -92,9 +92,11 @@ test("凭据跨过 8192 字节的边界：先脱敏再截断，口令片段不�
   const secret = "https://admin:hunter2hunter2@h.example/login";
   const head = "x".repeat(MESSAGE_MAX_BYTES - 20);
   const { lines, log } = logs();
-  const out = boundEvent({ type: "step_done", message: head + secret }, log).message as string;
-  assert.ok(!out.includes("admin") && !out.includes("hunter2"), out.slice(-40));
-  assert.equal(out, (head + redactSecrets(secret)).slice(0, MESSAGE_MAX_BYTES));
+  // 发出的说明恰是 8192 字节：8172 个 x 加脱敏之后的地址的前 20 字节，用户名与口令都不在其中
+  assert.deepStrictEqual(boundEvent({ type: "step_done", message: head + secret }, log),
+    { type: "step_done", message: "x".repeat(8172) + "https://***@h.exampl" });
+  // 这条事件不带 scenarioId 与 stepIndex，日志那一行写成「scenario undefined 的 step undefined」：这一句等生产代码改过措辞之后再整份
+  // 钉住，在那之前只核其中的完整说明已脱敏
   assert.ok(!lines[0].includes("hunter2") && lines[0].includes(redactSecrets(secret)));
 });
 
@@ -129,11 +131,12 @@ test("截断点正好落在 `X-Amz-Signature=` 之后：截断改为退到 `=` �
 
 test("message 不是字符串：先转成字符串再截断", () => {
   const { lines, log } = logs();
-  const out = boundEvent({ type: "step_done", message: { toString: () => "原因".repeat(2000) } }, log).message;
-  assert.equal(out, "原因".repeat(1365), "再多一个字就是 8193 字节");
-  assert.equal(size(out as string), 8190);
+  // 发出的说明是 1365 个「原因」，8190 字节：再多一个字就是 8193 字节
+  assert.deepStrictEqual(boundEvent({ type: "step_done", message: { toString: () => "原因".repeat(2000) } }, log),
+    { type: "step_done", message: "原因".repeat(1365) });
+  // 日志那一行同样写成「scenario undefined 的 step undefined」，等生产代码改过措辞之后再整份钉住，在那之前只核写了一行
   assert.equal(lines.length, 1);
-  assert.equal(boundEvent({ type: "scope_done", message: { a: 1 } }, noLog).message, "[object Object]");
+  assert.deepStrictEqual(boundEvent({ type: "scope_done", message: { a: 1 } }, noLog), { type: "scope_done", message: "[object Object]" });
 });
 
 function sessionOpened(): { type: string; scopeId: string; sessionId: string; name: string; origin: string; device: Record<string, string> } {

@@ -1,4 +1,4 @@
-// 能力探测的单测（ADR 0052 决策 5；决策 2 的失败归级）。运行：npx tsx --test src/device/probe.test.mts。
+// 能力探测的单测（ADR 0052 决策 5；决策 2 的失败归级）。运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 假客户端按脚本回结果，覆盖：网页上下文三类结论的归类真值表（重试后零候选、切入成功后只读命令持续失败、切入本身失败、列上下文
 // 失败、传输层错误、原生只读命令也失败时先查会话状态）、只认属于被测对象的候选、应用目标不探测网页上下文、探测命令只经探测实例发出且不自设放弃式
@@ -14,6 +14,7 @@ import type { Browser } from "webdriverio";
 import { SCALE_UNKNOWN_MESSAGE, applicationLongEdge, createCapabilityProbe, pngLongEdge, type ProbeDeps } from "./probe.mjs";
 import type { AcquireBudget, AppiumSession, ProbeConclusion } from "./surface.mjs";
 import { PROBE_TIMEOUT_MS, WEB_CONTEXT_RELIST_DELAY_MS } from "./limits.mjs";
+import "../../testing/preload-check.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
