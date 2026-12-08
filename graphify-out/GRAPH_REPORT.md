@@ -1,17 +1,17 @@
 # Graph Report - yaozhou  (2026-12-08)
 
 ## Corpus Check
-- 581 files · ~1,532,626 words
+- 581 files · ~1,532,730 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 31 file(s) not represented in the graph (top: (none) 17, .feature 7, .xml 6)
 
 ## Summary
-- 24711 nodes · 67001 edges · 646 communities (450 shown, 196 thin omitted)
+- 24711 nodes · 67002 edges · 647 communities (450 shown, 197 thin omitted)
 - Extraction: 89% EXTRACTED · 11% INFERRED · 0% AMBIGUOUS · INFERRED: 7128 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `d1a7d1ba`
+- Built from commit: `abb9b1db`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -636,6 +636,7 @@
 - WDIO_LOGGER
 - WDIO_MASKING_PATTERNS
 - stage_artifact.sh
+- _longest_record_size
 
 ## God Nodes (most connected - your core abstractions)
 1. `typed()` - 1191 edges
@@ -709,7 +710,7 @@
 - **云端一次改动的传播：载体 → 镜像真值源 → 证据落点** — docs_internals_cloud_backend_carriers, docs_internals_cloud_backend_carriers_revision_pinning, docs_internals_deterministic_step_lifecycle_registry, docs_internals_artifacts_and_evidence_evidence_deref [INFERRED 0.70]
 - **agent 驾驭面：机读输出 + 证据 + 教材 + 文案纪律** — docs_adr_0041_agent_facing_cli_affordances_json_contract, docs_adr_0042_step_evidence_and_explain_explain, docs_adr_0043_agent_skill_for_driving_gherkai_derived_copy, docs_adr_0039_user_facing_surfaces_no_internal_references_message_guardrail [INFERRED 0.80]
 
-## Communities (646 total, 196 thin omitted)
+## Communities (647 total, 197 thin omitted)
 
 ### Community 0 - "guard.mts"
 Cohesion: 0.07
@@ -1152,8 +1153,8 @@ Cohesion: 0.05
 Nodes (37): gherkai_release(), _is_han(), release_text(), _spaced(), _clipped(), format_mismatch_reason(), format_mismatch_settle_reason(), format_mismatch_view_message() (+29 more)
 
 ### Community 114 - "cli.py"
-Cohesion: 0.02
-Nodes (36): readonly_flag_conflict(), _base_image_precondition_unmet(), cdk_command(), check_cdk(), check_node(), context_cache_path(), _count_live_runs(), _count_read_failure() (+28 more)
+Cohesion: 0.03
+Nodes (25): readonly_flag_conflict(), _base_image_precondition_unmet(), cdk_command(), check_cdk(), check_node(), context_cache_path(), _has_aws_credentials(), _make_cfn_client() (+17 more)
 
 ### Community 115 - "06-devicefarm-appium.mts"
 Cohesion: 0.10
@@ -1912,8 +1913,8 @@ Cohesion: 0.33
 Nodes (3): explain_to_dict(), _recovery_hint_prefix(), test_explain_to_dict_takes_the_session_source_of_every_scope_from_the_caller()
 
 ### Community 330 - "test_retired_at_of_the_replaced_revision_is_read_after_the_mapping_write"
-Cohesion: 0.22
-Nodes (7): _fail_default_pointer(), _failing_default_pointer_put(), before_put(), after_put(), test_writing_the_mapping_is_followed_by_removing_retired_at_from_the_new_revision(), before_put(), tag_just_before_write()
+Cohesion: 0.33
+Nodes (5): before_put(), after_put(), test_writing_the_mapping_is_followed_by_removing_retired_at_from_the_new_revision(), before_put(), tag_just_before_write()
 
 ### Community 331 - "test_report_dir_utf8.py"
 Cohesion: 0.24
@@ -2013,7 +2014,7 @@ Nodes (4): _by_thread(), _FullEventLog, test_the_cutoff_is_compared_with_the_mom
 
 ### Community 357 - "test_container.py"
 Cohesion: 0.02
-Nodes (61): ContainerEngine, ContainerError, _copy_lines(), _copy_window_size(), ImageInfo, _labels_of(), LocalImageNotFound, _output_goes_to_a_terminal() (+53 more)
+Nodes (73): _count_live_runs(), _count_read_failure(), _error_code(), _index_not_countable(), _is_credential_error(), _is_network_error(), LiveRuns, LiveRunsCountFailed (+65 more)
 
 ### Community 361 - "worker_env"
 Cohesion: 0.04
@@ -2316,8 +2317,8 @@ Cohesion: 0.09
 Nodes (23): TunnelInfo, _cookie_in(), _expected_policy(), _FakeSdk, _fixed_secrets(), _start(), test_a_second_close_waits_until_the_first_one_has_finished(), test_close_disconnects_once_and_later_calls_do_nothing() (+15 more)
 
 ### Community 452 - "_Timeline"
-Cohesion: 0.20
-Nodes (4): wrapped(), _Timeline, __getattr__(), __getattr__()
+Cohesion: 0.25
+Nodes (3): wrapped(), _Timeline, __getattr__()
 
 ### Community 454 - "移动真机支持（1.5）：实施进度总纲"
 Cohesion: 0.09
@@ -2530,21 +2531,21 @@ Nodes (3): source, description, required
 ## Knowledge Gaps
 - **501 isolated node(s):** `SurfaceConfig`, `DeviceSurfaceOptions`, `ConnectRequest`, `RemoteSession`, `DevicePartsEnv` (+496 more)
   These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 11405 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **196 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **197 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `typed()` connect `typed` to `test_ending_and_commit_writes.py`, `test_terminal.py`, `test_ddb_run_store.py`, `test_run_state_common_part.py`, `test_schedule.py`, `test_settle.py`, `_plan`, `test_ddb_write_seq.py`, `test_run_step.py`, `test_lambda_handlers.py`, `test_stack.py`, `test_provider.py`, `二、按已有规则直接修的`, `cli_exit`, `test_inprocess_entries.py`, `_invalid_choice`, `Status`, `outcome`, `test_definition_schema.py`, `compose.py`, `test_module_caches_cleared_resets_the_worker_stop_state_and_the_default_boto3_session_on_entering_and_leaving`, `json`, `test_report_dir_length_commands.py`, `test_the_background_writes_both_groups_in_one_statement`, `typed`, `test_each_run_isolates_a_failing_run_and_fails_the_invocation_after_all`, `test_a_paused_advancer_past_the_overdue_time_is_settled_and_its_writes_fail_after_resuming`, `test_status_group.py`, `WorkerExit`, `test_deploy_cmd.py`, `os`, `ensure_workflow_definition`, `pathlib`, `test_exits.py`, `test_interrupt_model.py`, `test_the_handler_paths_use_every_listed_grant`, `test_sqlite_event_log.py`, `Raised`, `test_render.py`, `tree`, `test_compose.py`, `instant_from_iso`, `LocalRunStore`, `json_lines`, `lambda_exit`, `_exits.py`, `test_case_forms.py`, `test_ddb_capacity.py`, `LocalResultStore`, `test_run_dir.py`, `Any`, `test_codex_review.py`, `test_cloud_worker_image.py`, `assemble_local_run`, `test_persist.py`, `test_run_status.py`, `novaact/tests/test_session_events.py`, `test_settle_runs.py`, `environment_guard`, `Table`, `_state_item`, `test_evidence.py`, `test_fargate_engine.py`, `test_list_runs.py`, `test_app_upload.py`, `test_adr_hygiene.py`, `_stopped_detail`, `RunningProcess`, `render_table`, `test_subprocess_engine.py`, `Job`, `test_every_fixture_file_is_tracked`, `plan`, `test_inline_children.py`, `DdbEventLog`, `StepDone`, `process_exit`, `test_cloud_integration.py`, `test_output_under_interrupts.py`, `_fields`, `test_precheck.py`, `_own_job`, `test_tunnel_host.py`, `test_user_facing_messages.py`, `test_job_source.py`, `sys`, `world`, `config.py`, `test_a_run_the_user_side_settles_after_the_gate_is_swept_by_the_call_that_rereads_it`, `write_report_from_record`, `map_origin_in_jobs`, `json`, `_when`, `_policy`, `_RecUploader`, `local_target`, `cdk`, `Target`, `_submitted_run`, `test_a_truncation_after_the_timeout_stop_gets_the_same_verdict_on_both_sides`, `check_run_list_index`, `test_finished_and_unreadable_runs_are_decided_without_opening_the_run_dir`, `event_from_line`, `_FakeSchedulerClient`, `test_records_reads_events_and_exits_from_one_snapshot`, `_StubHandle`, `_make_api_call`, `cli_exit`, `explain_to_dict`, `test_report_dir_utf8.py`, `WorkerExit`, `test_the_reader_does_not_read_the_file_alone_when_a_non_empty_wal_has_no_shm_beside_it`, `call_exit`, `test_eval_shim.py`, `test_container.py`, `worker_env`, `record_capability_labels`, `ReportRef`, `test_workers.py`, `sys`, `test_process_entries.py`, `test_names_worker.py`, `test_reconcile.py`, `_InterposedDirs`, `test_project.py`, `deterministic.py`, `installed_as`, `job_to_json`, `JobResult`, `test_test_environment.py`, `session_request_name`, `_run`, `test_run_size_caps_are_core_constants`, `test_tunnel.py`, `settings.py`, `Exit`, `Template`, `_deploy_data_version_sentences`, `test_the_reader_reads_events_and_exits_from_one_snapshot`?**
-  _High betweenness centrality (0.114) - this node is a cross-community bridge._
+- **Why does `runStep()` connect `./run-scope.mjs` to `Status`, `现在做不了、到时机要做的事项`?**
+  _High betweenness centrality (0.134) - this node is a cross-community bridge._
 - **Are the 893 inferred relationships involving `typed()` (e.g. with `test_concurrent_reader_never_sees_empty_or_truncated_text()` and `test_failed_replace_leaves_no_tmp_behind()`) actually correct?**
   _`typed()` has 893 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `SurfaceConfig`, `DeviceSurfaceOptions`, `ConnectRequest` to the rest of the system?**
   _501 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `guard.mts` be split into smaller, more focused modules?**
   _Cohesion score 0.07301587301587302 - nodes in this community are weakly interconnected._
-- **Why does `runStep()` connect `./run-scope.mjs` to `Status`, `现在做不了、到时机要做的事项`?**
-  _High betweenness centrality (0.107) - this node is a cross-community bridge._
+- **Why does `实装` connect `Status` to `test_terminal.py`, `_Backend`, `new_result_id`, `./run-scope.mjs`, `test_reconcile.py`, `workers.py`, `.of`, `_InterruptState`, `RunListIndexUnavailable`, `test_project.py`, `test_subprocess_engine.py`, `test_named_details.py`, `Job`, `RetryingResultStore`, `compose.py`, `JobResult`, `typed`, `DdbEventLog`, `check_run_list_index`, `_handle_timeout`, `现在做不了、到时机要做的事项`, `test_status_group.py`, `StepDone`, `gherkai_cli/__main__.py`, `kicker_handler`, `overdue_at`, `移动真机支持（1.5）：实施进度总纲`, `test_compose.py`, `LocalRunStore`, `test_termination_parity.py`, `LocalResultStore`, `test_cli_json_contract.py`, `write_report_from_record`, `test_persist.py`, `RunResult`, `_cmd_list_engines`?**
+  _High betweenness centrality (0.110) - this node is a cross-community bridge._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

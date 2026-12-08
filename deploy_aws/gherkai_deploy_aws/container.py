@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -54,7 +55,7 @@ TARGET_PLATFORM = f"{TARGET_OS}/{TARGET_ARCH}"
 _PUSH_RESULT = re.compile(r"(?P<tag>\S+): digest: (?P<digest>sha256:[0-9a-f]{64}) size: [0-9]+")
 # 终端控制序列（CSI 序列与两个字符的 ESC 序列）：伪终端下的推送输出带着它们，找结果行之前去掉
 _TERMINAL_CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
-# 伪终端上读不到输出时，隔多久再看一次容器引擎是否已结束（秒）
+# 伪终端上读不到输出时，隔多久再读一次、再看一次容器引擎是否已结束（秒）
 _PTY_IDLE_SECONDS = 0.05
 # 本地没有某个引用时引擎报错里的那一句（`docker tag` 与 `docker image inspect` 相同，两种镜像存储下都是退出码 1）
 _NO_SUCH_IMAGE = ("No such image", "no such image")
@@ -285,11 +286,12 @@ class ContainerEngine:
 
         本进程一直留着伪终端的从属端，直到容器引擎已结束、主端上此刻也读不出输出才关：使用者的终端读得慢时，转写停在往它写的那一步，
         容器引擎写出的结果行还在伪终端里；这时容器引擎结束、从属端若已全部关闭，macOS 会丢掉主端上还没有读出的输出，摘要就取不到了。
-        读的一方因此不靠主端读到结束来停：可读就读，读不到且容器引擎已结束则停（它的后代还留着从属端时同样在这里停）。"""
+        读的一方因此不靠主端读到结束来停：主端设成非阻塞，有输出就读，读不到且容器引擎已结束则停（它的后代还留着从属端时同样在这里
+        停）。不用 select 等主端可读：它只收编号小于 1024 的描述符。"""
         import pty
-        import select
 
         master, slave = pty.openpty()
+        os.set_blocking(master, False)
         try:
             _copy_window_size(slave)
             proc = subprocess.Popen([self.binary, *argv], stdout=slave, stderr=subprocess.PIPE, text=True, encoding="utf-8",
@@ -306,14 +308,15 @@ class ContainerEngine:
         shown: list[str] = []
         try:
             while True:
-                # 先判定容器引擎是否已结束、再看主端可不可读：判定为已结束时它写出的都已在伪终端里，此后读不到即是读完了
+                # 先判定容器引擎是否已结束、再读主端：判定为已结束时它写出的都已在伪终端里，此后读不到即是读完了
                 ended = proc.poll() is not None
-                if not select.select([master], [], [], _PTY_IDLE_SECONDS)[0]:
-                    if ended:
-                        break
-                    continue
                 try:
                     chunk = os.read(master, 65536)
+                except BlockingIOError:  # 主端上此刻没有输出
+                    if ended:
+                        break
+                    time.sleep(_PTY_IDLE_SECONDS)
+                    continue
                 except OSError as exc:  # 从属端由本进程留着，照理读不到这一种；Linux 上从属端都关闭之后读主端报 EIO
                     if exc.errno != errno.EIO:
                         raise
