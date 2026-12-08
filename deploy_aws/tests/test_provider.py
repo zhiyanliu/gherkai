@@ -1082,14 +1082,17 @@ def test_guard_mismatch_allowed(cdk, df, monkeypatch):
 
 def test_guard_unexpected_read_error_exits_2_not_traceback(cdk, df, monkeypatch):
     """凭证/权限/网络故障 → 退出码 2 + 一句话（对用户是「先修凭证」，与 Node 缺失同一类），不抛 traceback。注入的错误文字不含动作名：
-    所需的权限由说明自己点名，原错误（网络、凭证一类）里往往没有它。"""
+    所需的权限由说明自己点名，原错误（网络、凭证一类）里往往没有它。读 stack 的句柄取的是这次命令的区域与 profile。"""
+    opened: list = []
+
     def boom(**kw):
+        opened.append(("cloudformation", kw))
         raise _ClientError("AccessDenied", "User is not authorized")
-    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: boom())
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", boom)
     assert _run("deploy", "--vpc", "new", "--region", "us-east-1") == Exit(2, "", (
         "读不到后端 stack BackendStack-gherkai：An error occurred (AccessDenied): User is not authorized\n"
         "需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。\n"))
-    assert cdk.calls == [] and df.resolves == []
+    assert (opened, cdk.calls, df.resolves) == ([("cloudformation", {"region": "us-east-1", "profile": None})], [], [])
 
 
 def test_a_bad_profile_exits_2_at_the_entry_not_a_traceback(cdk, df):
@@ -1581,27 +1584,52 @@ def test_a_prefix_over_the_length_limit_is_refused_before_any_device_farm_projec
 
 
 def test_bootstrap_does_not_use_the_prefix_and_runs_with_one_against_the_rule(cdk, df, monkeypatch):
-    """`--bootstrap` 是账户级动作、不用前缀，不核前缀的规则：带不合规则的前缀照常执行 cdk bootstrap，以 cdk 的 0 结束、两条流为空。"""
+    """`--bootstrap` 是账户级动作、不用前缀，不核前缀的规则：带不合规则的前缀照常执行 cdk bootstrap，以 cdk 的 0 结束、两条流为空。出口
+    整份比对：AWS 一侧恰是建一个 STS 句柄（没有给区域与 profile）、取一次调用者身份，没有建别的句柄；cdk 恰调用一次，在新建的空工作目录
+    里（没有 cdk.json），环境是执行命令之前的环境加上 region 两项；Device Farm 没有碰。"""
+    aws: list = []   # 建句柄（服务，收到的参数）与发出的请求，按先后
+
     class _Sts:
         class meta:
             region_name = "us-east-1"
 
         @staticmethod
         def get_caller_identity():
+            aws.append("GetCallerIdentity")
             return {"Account": "123456789012"}
 
-    monkeypatch.setattr(provider_cli, "_make_sts_client", lambda **kw: _Sts())
+    def _opens(service: str, make):
+        def _open(**kw):
+            aws.append((service, kw))
+            return make()
+        return _open
+
+    monkeypatch.setattr(provider_cli, "_make_sts_client", _opens("sts", _Sts))
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", _opens("cloudformation", lambda: _Cfn(False, calls=aws)))
+    monkeypatch.setattr(provider_cli, "_make_ssm_client", _opens("ssm", lambda: _Ssm(calls=aws)))
+    inherited = dict(os.environ)
     assert _run("deploy", "--bootstrap", "--prefix", _BAD_PREFIX) == Exit(0, "", "")
-    assert _argv(cdk) == ["cdk-stub", "bootstrap", "aws://123456789012/us-east-1"]
-    assert df.reads == [] and df.resolves == []
+    assert typed((aws, cdk.calls, cdk.files, df.reads, df.verifies, df.resolves)) == typed((
+        [("sts", {"region": None, "profile": None}), "GetCallerIdentity"],
+        [{"argv": ["cdk-stub", "bootstrap", "aws://123456789012/us-east-1"], "cwd": matching_text(r".*/gherkai-deploy-[^/]+"),
+          "env": {**inherited, "AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1"}}],
+        [{}], [], [], []))
 
 
 def test_deploy_help_states_the_prefix_rule_and_the_limit(monkeypatch):
     """`gherkai deploy --help` 里 `--prefix` 一项写明取值规则与上限（ADR 0033「命名」节「prefix 的取值规则」条与长度上限一条）：只许
     小写字母、数字与连字符，至多 47 个字符。从命令行入口执行，前端发现并加载本 provider、贴上它的选项再打帮助；终端宽度固定为 1000 列，
-    每一项的帮助各占一行、不折行。出口整份比对：退出码 0、标准输出是整份帮助、标准错误为空。"""
+    每一项的帮助各占一行、不折行。出口整份比对：退出码 0、标准输出是整份帮助、标准错误为空；没有 AWS 请求，没有建 AWS 句柄与容器引擎，
+    没有调 Device Farm 与 cdk。"""
     monkeypatch.setenv("COLUMNS", "1000")
-    assert deploy_main(["deploy", "--help"], release=VERSION, entry_point=FRONT_NAME) == Exit(0, (
+    _production_backend(monkeypatch)
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME)
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(["deploy", "--help"])
+        seen = list(requests)
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built, rig.engines_built) == ([], [], [], [], [])
+    assert got == Exit(0, (
         "usage: gherkai deploy [-h] [--provider NAME] [--diff | --synth-only DIR | --bootstrap] [--prefix P] [--vpc 取值] "
         "[--stop-timeout N] [--refresh-context] [--allow-vpc-change] [--allow-data-version-change] "
         "[--require-approval {never,any-change,broadening}] [--region R] [--profile P] [--container-engine 名] [子命令] ...\n"
@@ -2605,17 +2633,18 @@ def test_the_vpc_guard_blocking_first_reads_no_data_versions(cdk, df, monkeypatc
 
 def test_reading_the_stack_fails_exits_2_before_any_other_read(cdk, df, monkeypatch):
     """读 stack 失败（权限、凭证、网络）以退出码 2 结束：VPC 取值与数据版本都不读、不调 cdk，说明自己点名 DescribeStacks 权限（注入的
-    错误文字不含动作名，看到的不是回显的原错误）。"""
+    错误文字不含动作名，看到的不是回显的原错误）。建读 stack 的句柄时就失败；句柄取的是这次命令的区域与 profile。"""
     calls = _stub_backend(monkeypatch, stack_exists=True, stored="default")
 
     def denied(**kw):
+        calls.append(("cloudformation", kw))
         raise _ClientError("AccessDenied", "User is not authorized")
 
     monkeypatch.setattr(provider_cli, "_make_cfn_client", denied)
     for run in (_deploy, lambda: _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")):
         assert run() == Exit(2, "", "读不到后端 stack BackendStack-vfy：An error occurred (AccessDenied): User is not authorized\n"
                                     "需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。\n")
-    assert calls == [] and cdk.calls == [] and df.reads == []
+    assert (calls, cdk.calls, df.reads, df.resolves) == ([("cloudformation", {"region": "us-east-1", "profile": None})] * 2, [], [], [])
 
 
 class _FailingCfn:
@@ -2665,13 +2694,20 @@ def test_reading_the_stack_gives_the_remedy_only_for_credential_permission_or_ne
                                                                                            remedy, said):
     """deploy 与 --diff 开头读 stack 失败：以退出码 2 结束，说明点名读的是哪个 stack、照录原话；只有认得出是凭证、权限或网络一类的错误
     （过期的令牌、没有权限、没有凭证、连不上端点、读超时）另给「需要 DescribeStacks 权限，以及可用的凭证与 region」那一句，参数校验与限流
-    一类只照录原话，不猜原因、不给建议。两条命令给同一句；VPC 取值与数据版本都不读、不找回或建立项目、不调 cdk。"""
+    一类只照录原话，不猜原因、不给建议。两条命令给同一句；读 stack 的句柄取的是这次命令的区域与 profile，只读这一次，VPC 取值与数据版本
+    都不读、不找回或建立项目、不调 cdk。"""
     calls = _stub_backend(monkeypatch, stack_exists=True, stored="default")
-    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _FailingCfn(error, calls))
+
+    def _open(**kw):
+        calls.append(("cloudformation", kw))
+        return _FailingCfn(error, calls)
+
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", _open)
     tail = "\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。" if remedy else ""
     assert _run("deploy", *verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-") == Exit(
         2, "", f"读不到后端 stack BackendStack-vfy：{said}{tail}\n")
-    assert calls == [_STACK_READ] and cdk.calls == [] and df.reads == [] and df.resolves == []
+    assert (calls, cdk.calls, df.reads, df.resolves) == (
+        [("cloudformation", {"region": "us-east-1", "profile": None}), _STACK_READ], [], [], [])
 
 
 def test_network_error_names_exist_in_botocore_and_cover_its_connection_failures():

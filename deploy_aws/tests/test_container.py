@@ -2,7 +2,8 @@
 
 **两层证据，分清边界**：
 - 大部分用一个**假 docker**（记 argv/stdin 的 python 脚本）——验的是「拼出的命令与 stdin 用法」、怎样从推送输出里取摘要、怎样读标注，
-  这层纯逻辑；假 docker 的输出照真实引擎的形态写（推送结果那一行、本地没有源引用时 `tag` 的退出码与报错）。
+  这层纯逻辑；假 docker 的输出照真实引擎的形态写（推送结果那一行、本地没有源引用时 `tag` 的退出码与报错）。其中「使用者的终端读得慢」
+  一条另依赖伪终端的真实行为（容器引擎结束时伪终端里还没有读出的输出怎样处理，各平台不同），使用者的标准错误用一个真实的伪终端。
 - 末尾三条用**真 docker**（`skipif` 保护）——验只有真引擎才给得出的形态：打成 ECR 目标引用之后从它读出的标注与构建时写入的相同
   （两种镜像存储下，多平台索引经目标平台的视图）、本地没有源引用时 `tag` 失败、`--platform linux/arm64` 拉下来的镜像会被架构判据拒。
   这些 mock 不出来（「绿≠对」）。
@@ -43,7 +44,7 @@ ECR_REPO = "000000000000.dkr.ecr.us-east-1.amazonaws.com/gherkai-novaact-worker"
 # 假 docker：把每次调用（argv + login 的 stdin）追加到 FAKE_DOCKER_LOG，按 FAKE_DOCKER_SPEC 决定 rc/输出。
 # **只有 login 读 stdin**：无条件 read 会在继承 pytest 的 fd 0 时挂住。
 _SHIM = '''#!/usr/bin/env python3
-import json, os, stat, sys
+import json, os, stat, sys, termios
 entry = {"argv": sys.argv[1:], "stdin": None}
 if sys.argv[1:2] == ["login"]:
     entry["stdin"] = sys.stdin.read()
@@ -60,8 +61,17 @@ on_pipe = stat.S_ISFIFO(os.fstat(1).st_mode) and "stdout_on_pipe" in r
 # "report_size"：标准输出是终端时先写一行它的列数与行数（被测的一方交给伪终端的窗口大小）
 if r.get("report_size") and os.isatty(1):
     sys.stdout.write("%dx%d\\n" % tuple(os.get_terminal_size(1)))
-sys.stdout.write(r["stdout_on_terminal"] if on_terminal else r["stdout_on_pipe"] if on_pipe else r.get("stdout", ""))
+out = r["stdout_on_terminal"] if on_terminal else r["stdout_on_pipe"] if on_pipe else r.get("stdout", "")
+# 标准输出是终端时可把输出给成几段（列表）：每段写完，等读的一方把它从伪终端上读走（tcdrain）之后再写下一段
+for i, part in enumerate(out if isinstance(out, list) else [out]):
+    if i:
+        termios.tcdrain(1)
+    sys.stdout.write(part)
+    sys.stdout.flush()
 sys.stderr.write(r.get("stderr", ""))
+# "exit_marker"：输出都写完、就要结束时建这个文件，用例据此知道容器引擎已到结束的时候
+if r.get("exit_marker"):
+    open(r["exit_marker"], "w").close()
 sys.exit(int(r.get("rc", 0)))
 '''
 
@@ -360,10 +370,15 @@ def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_dige
         CallExit(D2, "", _interleaved(list(shown_on_terminal.replace("\n", "\r\n")), ["a warning\n"])))
 
 
+# 假 docker 的标准输出既不是终端也不是管道（接成了文件、套接字一类）时给出的输出：没有结果行，接错了即照得出
+_NEITHER_TERMINAL_NOR_PIPE = "容器引擎的标准输出既不是终端也不是管道\n"
+
+
 def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch):
     """使用者的标准错误不是终端时（`call_exit` 把它接在一个文件上），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份，
-    转到使用者的标准错误上。"""
-    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
+    转到使用者的标准错误上。假 docker 在终端上、在管道上与在别的描述符上各给一份不同的输出，接成别的即照得出。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _NEITHER_TERMINAL_NOR_PIPE,
+                                                  "stdout_on_pipe": _push_stdout(digest=D1),
                                                   "stdout_on_terminal": _terminal_push_output(digest=D2)}})
     assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, "", _push_stdout(digest=D1))
 
@@ -421,8 +436,9 @@ def test_a_terminal_on_the_users_standard_error_puts_the_engines_standard_output
 
 def test_a_terminal_only_on_the_users_standard_output_gives_the_engine_a_pipe(tmp_path, monkeypatch):
     """使用者的标准输出是终端、标准错误不是（标准错误重定向到了文件）时，容器引擎的标准输出接管道：推送输出转去的标准错误不是终端，
-    它输出的是不带进度的那一份，转到标准错误上；标准输出上什么也没有。"""
-    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
+    它输出的是不带进度的那一份，转到标准错误上；标准输出上什么也没有。假 docker 在终端上、在管道上与在别的描述符上各给一份不同的输出。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _NEITHER_TERMINAL_NOR_PIPE,
+                                                  "stdout_on_pipe": _push_stdout(digest=D1),
                                                   "stdout_on_terminal": _terminal_push_output(digest=D2)}})
     stderr, stdout = _NotATerminal(), _TerminalStream()
     monkeypatch.setattr(container.sys, "stderr", stderr)
@@ -459,6 +475,61 @@ def test_the_pseudo_terminal_takes_the_window_size_of_the_users_standard_error(t
     finally:
         for fd in terminals:
             os.close(fd)
+
+
+def test_push_takes_the_digest_when_the_users_terminal_reads_slowly(tmp_path, monkeypatch):
+    """使用者的标准错误是一个真实的终端、读得慢：它的输出缓冲区已满，转写的一方往它写时停住；容器引擎这时写出结果行、以 0 结束，此后
+    过一段时间使用者的终端才开始读。`push` 仍返回结果行里的摘要，使用者的终端上读到的是先前填满缓冲区的内容之后接容器引擎写出的两行；
+    使用者的标准输出上什么也没有。容器引擎是真实子进程、使用者的终端是真实的伪终端：这一格依赖伪终端在容器引擎结束时怎样处理还没有
+    读出的输出，替换不出来。"""
+    pty = pytest.importorskip("pty", reason="这个平台没有伪终端（pty 模块导入不了），推送输出只接管道")
+    import fcntl
+    import os
+    import select
+    import threading
+    import time
+
+    exited = tmp_path / "engine-exited"
+    # 先写层状态那一行，等转写的一方把它读走（这时它正往写满的终端写、停在那里）再写结果行
+    fake = _Fake(tmp_path, monkeypatch, {"push": {
+        "rc": 0, "stdout_on_terminal": ["5f70bf18a086: Pushed \n", f"login: digest: {D2} size: 741\n"],
+        "exit_marker": str(exited)}})
+    master, slave = pty.openpty()
+    try:
+        # 填满使用者终端的输出缓冲区：非阻塞地写到写不进为止，记下写进去多少
+        flags = fcntl.fcntl(slave, fcntl.F_GETFL)
+        fcntl.fcntl(slave, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+        filled = 0
+        try:
+            while True:
+                filled += os.write(slave, b"." * 1024)
+        except BlockingIOError:
+            pass
+        finally:
+            fcntl.fcntl(slave, fcntl.F_SETFL, flags)
+        stdout = _NotATerminal()
+        monkeypatch.setattr(container.sys, "stderr", open(slave, "w", encoding="utf-8", closefd=False))
+        monkeypatch.setattr(container.sys, "stdout", stdout)
+        monkeypatch.setattr(container.sys, "stdin", _NotATerminal())
+        pushed: list = []
+        caller = threading.Thread(target=lambda: pushed.append(outcome(fake.engine.push, f"{ECR_REPO}:login")), daemon=True)
+        caller.start()
+        deadline = time.monotonic() + 30
+        while not exited.exists():
+            assert time.monotonic() < deadline, "容器引擎替身 30 秒内没有写完输出"
+            time.sleep(0.01)
+        time.sleep(1)   # 容器引擎已结束，使用者的终端再过 1 秒才开始读
+        read = b""
+        while caller.is_alive() or select.select([master], [], [], 0)[0]:
+            assert time.monotonic() < deadline + 30, "使用者的终端开始读之后 30 秒内 push 没有结束"
+            if select.select([master], [], [], 0.05)[0]:
+                read += os.read(master, 65536)
+        # 容器引擎写的换行在伪终端上成了回车加换行，转写到使用者的终端上又经它同样转换一次
+        assert typed((pushed, read.decode("utf-8"), stdout.getvalue())) == typed(
+            ([D2], "." * filled + "5f70bf18a086: Pushed \r\r\n" + f"login: digest: {D2} size: 741\r\r\n", ""))
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def test_push_failure_on_a_terminal_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):

@@ -54,6 +54,8 @@ TARGET_PLATFORM = f"{TARGET_OS}/{TARGET_ARCH}"
 _PUSH_RESULT = re.compile(r"(?P<tag>\S+): digest: (?P<digest>sha256:[0-9a-f]{64}) size: [0-9]+")
 # 终端控制序列（CSI 序列与两个字符的 ESC 序列）：伪终端下的推送输出带着它们，找结果行之前去掉
 _TERMINAL_CONTROL = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+# 伪终端上读不到输出时，隔多久再看一次容器引擎是否已结束（秒）
+_PTY_IDLE_SECONDS = 0.05
 # 本地没有某个引用时引擎报错里的那一句（`docker tag` 与 `docker image inspect` 相同，两种镜像存储下都是退出码 1）
 _NO_SUCH_IMAGE = ("No such image", "no such image")
 
@@ -279,8 +281,13 @@ class ContainerEngine:
     def _tee_on_terminal(self, argv: list[str]) -> tuple[int, list[str], list[str]]:
         """长命令的标准输出接在伪终端上：容器引擎照在终端里那样输出（上传进度在原地改写），原样转到使用者的标准错误、同时留下。返回的
         形态同 `_tee`；标准输出各行是去掉终端控制序列之后按回车与换行切开的。它的标准错误照旧经管道逐行转到使用者的标准错误。容器引擎
-        只是标准输出换成了伪终端，仍在使用者终端的前台进程组里，中断键照常到达它。"""
+        只是标准输出换成了伪终端，仍在使用者终端的前台进程组里，中断键照常到达它。
+
+        本进程一直留着伪终端的从属端，直到容器引擎已结束、主端上此刻也读不出输出才关：使用者的终端读得慢时，转写停在往它写的那一步，
+        容器引擎写出的结果行还在伪终端里；这时容器引擎结束、从属端若已全部关闭，macOS 会丢掉主端上还没有读出的输出，摘要就取不到了。
+        读的一方因此不靠主端读到结束来停：可读就读，读不到且容器引擎已结束则停（它的后代还留着从属端时同样在这里停）。"""
         import pty
+        import select
 
         master, slave = pty.openpty()
         try:
@@ -289,9 +296,8 @@ class ContainerEngine:
                                     errors="replace")
         except OSError as exc:
             os.close(master)
-            raise ContainerError(f"无法启动 `{self.binary} {argv[0]}`：{exc}") from exc
-        finally:
             os.close(slave)
+            raise ContainerError(f"无法启动 `{self.binary} {argv[0]}`：{exc}") from exc
         stderr = sys.stderr
         err_lines: list[str] = []
         reader = threading.Thread(target=_copy_lines, args=(proc.stderr, stderr, err_lines), daemon=True)
@@ -300,13 +306,19 @@ class ContainerEngine:
         shown: list[str] = []
         try:
             while True:
+                # 先判定容器引擎是否已结束、再看主端可不可读：判定为已结束时它写出的都已在伪终端里，此后读不到即是读完了
+                ended = proc.poll() is not None
+                if not select.select([master], [], [], _PTY_IDLE_SECONDS)[0]:
+                    if ended:
+                        break
+                    continue
                 try:
                     chunk = os.read(master, 65536)
-                except OSError as exc:  # Linux 上从属端都关闭之后读主端报 EIO，别的平台读到空
+                except OSError as exc:  # 从属端由本进程留着，照理读不到这一种；Linux 上从属端都关闭之后读主端报 EIO
                     if exc.errno != errno.EIO:
                         raise
                     break
-                if not chunk:
+                if not chunk:  # 同上：主端读到结束
                     break
                 text = decoder.decode(chunk)
                 stderr.write(text)
@@ -314,6 +326,7 @@ class ContainerEngine:
                 shown.append(text)
         finally:
             os.close(master)
+            os.close(slave)
         rc = proc.wait()
         reader.join()
         plain = _TERMINAL_CONTROL.sub("", "".join(shown))
