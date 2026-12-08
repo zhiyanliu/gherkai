@@ -99,9 +99,11 @@ class BackendStack(Stack):
     LIFECYCLE_EXPIRE_APPS = "expire-apps"
 
     def __init__(self, scope: Construct, construct_id: str, *, prefix: str, **kwargs) -> None:
+        # 先于构造库的初始化：stack 名由 prefix 推出（`app.main`），构造库初始化时按自己的规则校验 stack 名；prefix 带 stack 名不收的
+        # 字符时它先抛出，只说 stack 名不合它的正则。先核 prefix，绕过命令直接合成的人得到的是 prefix 的规则那一句
+        self._validate_prefix(prefix)
         super().__init__(scope, construct_id, **kwargs)
         self.prefix = prefix
-        self._validate_prefix()
         self.stop_timeout_s = self._resolve_stop_timeout()
         self.version = self._resolve_version()
         self.device_farm_project_arn = self._resolve_device_farm_project()  # None 即不启用设备支持
@@ -119,25 +121,19 @@ class BackendStack(Stack):
         # 必须是最后一步：两个参数声明依赖此前建好的全部子 construct，之后再建的资源不在它们的依赖里
         self._ssm_version_params()  # 版本戳与数据版本参数（ADR 0037 决策 6，整次更新的末尾才变）
 
-    # ---- prefix 长度校验（ADR 0033「命名」节护栏）----
-    def _validate_prefix(self) -> None:
-        """**synth 期 fail-fast**：prefix 超过 `names.prefix_max_len()` 时拒绝合成（ADR 0033「命名」节护栏）。
+    # ---- prefix 的取值规则（ADR 0033「命名」节「prefix 的取值规则」条）----
+    @staticmethod
+    def _validate_prefix(prefix: str) -> None:
+        """**synth 期 fail-fast**：prefix 不合取值规则（字符与长度）时拒绝合成，判定与说明都是命名真源那一处（`names.validate_prefix`）。
 
-        上限由带 prefix 的资源名里最紧的一条推出：定时触发的执行角色 `{prefix}timeout-scheduler` 不能超过 IAM 角色名的上限。
-        这条校验的作用是给出一句完整的说明：上限、当前长度与起约束的那个名字，上限由命名真源按公式推出，不依赖构造库自带的
+        部署命令在入口、发出任何 AWS 请求之前已按同一个函数核过（`cli.Provider._prefix_gate`），这里只为绕过命令直接合成的情形而设。
+        长度上限由带 prefix 的资源名里最紧的一条推出：定时触发的执行角色 `{prefix}timeout-scheduler` 不能超过 IAM 角色名的上限。
+        这条校验的作用是给出一句完整的说明：哪里不合与规则本身，超长时给上限、当前长度与起约束的那个名字，不依赖构造库自带的
         校验。构造库对部分资源也在合成期校验名字（实测 aws-cdk-lib 2.268：48 个字符的 prefix 被 IAM 角色的名字校验拒绝，更长时
         先撞上 Lambda 函数名或桶名的校验），但各类资源校验与否、报错先报哪一个随资源类型与库版本而变，报错只说那一个名字不合法、
-        不说 prefix 的上限是多少；L1 的 schedule group 名超长时只给一条模板校验警告，合成照常通过。
-        代价：diff / destroy 同样要合成本 stack，也会被这条校验拦下（同 _resolve_stop_timeout）；deploy 在调 cdk 之前
-        已找回或建立 Device Farm 项目，被这条校验拦下时账户里会留下 `{prefix}devices` 项目。
+        不说 prefix 的规则是什么；L1 的 schedule group 名超长时只给一条模板校验警告，合成照常通过。
         """
-        if len(self.prefix) > names.prefix_max_len():
-            role_name = names.timeout_scheduler_role_name(self.prefix)
-            raise ValueError(
-                f"--prefix 至多 {names.prefix_max_len()} 个字符，当前为 {len(self.prefix)} 个（{self.prefix!r}）："
-                f"部署要建的 IAM 角色 {role_name!r} 由前缀加固定后缀组成，长度为 {len(role_name)} 个字符，"
-                f"AWS 规定 IAM 角色名不能超过 {names.IAM_ROLE_NAME_MAX_LEN} 个字符。请改用更短的前缀。"
-            )
+        names.validate_prefix(prefix)
 
     # ---- stopTimeout 解析（grace 真容器校准落点，ADR 0032）----
     def _resolve_stop_timeout(self) -> int:

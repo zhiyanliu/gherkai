@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _deploy_exits import WORK_DIR, Cdk, CdkCall, DeployRig, DeviceFarm, cdk_executable, deploy_main  # noqa: E402
 from _exits import (  # noqa: E402
-    AwsRequest, CallExit, Exit, File, Raised, Table, WorkerExit, aws_requests, call_exit, cli_exit, json_doc, matching_text,
+    AwsRequest, CallExit, Dir, Exit, File, Raised, Table, WorkerExit, aws_requests, call_exit, cli_exit, json_doc, matching_text,
     outcome, parse_output, process_exit, tree, typed,
 )
 
@@ -511,7 +511,8 @@ def test_deploy_commands_given_by_the_provider_name_the_entry_point_the_front_ha
 
 def test_deploy_image_steps_name_the_entry_point_the_front_handed_over(cdk, df, monkeypatch):
     """cdk 成功之后镜像步骤建 AWS 客户端失败：收尾句里重新执行的命令带前端交来的 `args.provider`（与自述名不同时是前者），镜像步骤
-    拿到的是 deploy 交下去的那一个名字。整份输出逐字比：镜像步骤的说明在标准输出，cdk 之前的说明在标准错误。"""
+    拿到的是 deploy 交下去的那一个名字。整份输出逐字比：镜像步骤没有做成任何一项，标准输出为空；cdk 之前的说明与镜像步骤失败的说明
+    依次在标准错误上（ADR 0041 决策三：诊断走标准错误）。"""
     from gherkai_deploy_aws import workers
 
     def no_clients(**kw):
@@ -520,17 +521,17 @@ def test_deploy_image_steps_name_the_entry_point_the_front_handed_over(cdk, df, 
     _stub_backend(monkeypatch, stack_exists=False, stored=None)
     monkeypatch.setattr(Provider, "_worker_image_steps", _REAL_WORKER_IMAGE_STEPS)
     monkeypatch.setattr(workers, "make_aws", no_clients)
-    assert _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-") == Exit(1, (
+    assert _run("deploy", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-") == Exit(1, "", (
+        f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n"
         "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
         "stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 "
-        "`gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。\n"),
-        f"已在 Device Farm（us-west-2）建立项目 vfy-devices：{CREATED_ARN}\n")
+        "`gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。\n"))
 
 
 def test_push_worker_names_the_entry_point_the_front_handed_over(cdk, monkeypatch):
     """push-worker 从命令行入口执行，后端（moto）记下了与本方相同的数据版本、还没有 worker 模板：以退出码 2 结束，说明里请
     部署方先运行的部署命令带前端交来的 `args.provider`（与自述名不同时是前者）与这条命令的定位的一段。客户端按这条命令解析出的 region 与
-    profile 建立；容器引擎只做过探活。整份输出逐字比。"""
+    profile 建立；容器引擎只做过探活。整份输出逐字比：说明在标准错误，标准输出为空（ADR 0041 决策三）。"""
     import boto3
     from moto import mock_aws
 
@@ -546,11 +547,11 @@ def test_push_worker_names_the_entry_point_the_front_handed_over(cdk, monkeypatc
         monkeypatch.setattr(workers, "make_aws", lambda *, region, profile: (built.append((region, profile)), aws)[1])
         got = _run("deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login", "--set-default",
                    "--prefix", "vfy-", "--region", "eu-west-1", "--profile", "ops")
-    assert got == Exit(2, (
+    assert got == Exit(2, "", (
         "读不到 novaact 的 worker task-def 模板（SSM /vfy-backend/worker-template/novaact）：这个参数由 stack 随 `gherkai deploy` 的 cdk "
         "事务写入。\n"
         "出路：先运行 `gherkai deploy --provider aws-front --prefix vfy- --region eu-west-1 --profile ops …`（本 prefix 的后端可能还没部署，"
-        "或上次部署用的 CLI 版本还没有 worker 镜像机制）。\n"), "")
+        "或上次部署用的 CLI 版本还没有 worker 镜像机制）。\n"))
     assert built == [("eu-west-1", "ops")]
     assert cdk.engine.calls == [("probe",)]
 
@@ -1087,7 +1088,7 @@ def test_guard_unexpected_read_error_exits_2_not_traceback(cdk, df, monkeypatch)
     monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: boom())
     assert _run("deploy", "--vpc", "new", "--region", "us-east-1") == Exit(2, "", (
         "读不到后端 stack BackendStack-gherkai：An error occurred (AccessDenied): User is not authorized\n"
-        "需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。\n"))
+        "需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。\n"))
     assert cdk.calls == [] and df.resolves == []
 
 
@@ -1440,6 +1441,207 @@ def test_deploy_rejects_an_unimplemented_container_engine_before_touching_the_ac
     assert _run("deploy", "--vpc", "default", "--region", "us-east-1") == Exit(
         2, "", "容器引擎 `podman` 未实装，当前支持：docker。podman 等 docker 兼容引擎尚未支持；需要的话请提 issue。\n")
     assert rec.calls == []
+
+
+# ---------------------------------------------------------------- 前缀的取值规则在入口核（ADR 0033「命名」节「prefix 的取值规则」条）
+
+# 不合规则的前缀与它在说明里的那一句（写出的字面量，不取自被测的说明）：大写与下划线两种不允许的字符，按首次出现的先后列出
+_BAD_PREFIX = "My_env-"
+_BAD_PREFIX_SAID = "前缀 'My_env-' 含不允许的字符 'M'、'_'。前缀只许小写字母、数字与连字符，至多 47 个字符。"
+# 用到前缀的每一条部署命令（`--bootstrap` 不用前缀，另有一条），前缀经 `--prefix` 给出
+_PREFIX_COMMANDS = [
+    pytest.param(["deploy", "--vpc", "new"], id="deploy"),
+    pytest.param(["deploy", "--diff", "--vpc", "new"], id="diff"),
+    pytest.param(["deploy", "--synth-only", "exported", "--vpc", "new"], id="synth-only"),
+    pytest.param(["destroy", "--vpc", "new", "--yes"], id="destroy"),
+    pytest.param(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login"], id="push-worker"),
+    pytest.param(["deploy", "list-workers"], id="list-workers"),
+    pytest.param(["deploy", "list-workers", "--json"], id="list-workers-json"),
+]
+# 前缀之外的定位：给出区域；或给出本机 AWS 配置里没有的 profile、不给区域（解析区域要读这个 profile 的配置，解析目标会在那里失败）
+_LOCATORS = [
+    pytest.param(["--region", "us-east-1"], id="region"),
+    pytest.param(["--profile", "ghost"], id="unknown-profile"),
+]
+# 要合成 stack、必给 `--vpc` 的四条命令，都不带 `--vpc`
+_COMMANDS_WITHOUT_VPC = [
+    pytest.param(["deploy"], id="deploy"),
+    pytest.param(["deploy", "--diff"], id="diff"),
+    pytest.param(["deploy", "--synth-only", "exported"], id="synth-only"),
+    pytest.param(["destroy", "--yes"], id="destroy"),
+]
+
+
+def _rejected_at_the_entry(monkeypatch, argv: list[str]) -> tuple[Exit, list, DeployRig]:
+    """从命令行入口执行 `argv`（后端在 moto 与部署命令入口装置的替身上；不给 cdk 与容器引擎，调用 cdk 或用到容器引擎即让用例失败），
+    返回（整份出口，整份请求序列，装置）。"""
+    _production_backend(monkeypatch)
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME)
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(argv)
+        seen = list(requests)
+    return got, seen, rig
+
+
+@pytest.mark.parametrize("locator", _LOCATORS)
+@pytest.mark.parametrize("command", _PREFIX_COMMANDS)
+def test_a_prefix_against_the_rule_is_refused_at_the_entry_of_every_command_that_uses_it(monkeypatch, tmp_path, command, locator):
+    """`--prefix` 给出不合规则的前缀（大写与下划线）：每一条用到前缀的部署命令都以退出码 2 结束，标准输出为空，标准错误恰是点出来源、
+    这个前缀、不允许的字符与规则本身的一句；不发任何 AWS 请求、不调 Device Farm、不调 cdk，不建 AWS 句柄。给出本机配置里没有的 profile
+    时同样只有这一句，没有连不上 AWS 的那一句：前缀先于解析目标核。push-worker 与 deploy 在这一关之前选定了容器引擎的名字（不读 AWS 的
+    入参校验），引擎对象没有用到。"""
+    monkeypatch.chdir(tmp_path)
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, [*command, "--prefix", _BAD_PREFIX, *locator])
+    assert got == Exit(2, "", f"--prefix 给出的{_BAD_PREFIX_SAID}\n")
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+    assert rig.engines_built == (["docker"] if command[:2] in (["deploy", "--vpc"], ["deploy", "push-worker"]) else [])
+    assert tree(tmp_path) == {".": Dir()}   # --synth-only 的导出目录也没有建
+
+
+@pytest.mark.parametrize("locator", _LOCATORS)
+def test_delete_worker_with_a_prefix_against_the_rule_says_it_is_not_provided_and_then_the_rule(monkeypatch, locator):
+    """delete-worker 照旧先说「尚未提供」两句，出路换成前缀不合规则的那一句，不拿这个前缀拼 list-workers 命令；以退出码 2 结束，不发
+    AWS 请求。给出本机配置里没有的 profile 时出路同样是前缀那一句，不是连不上 AWS 的那一句。"""
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, ["deploy", "delete-worker", "--prefix", _BAD_PREFIX, *locator])
+    assert got == Exit(2, "", f"{_DELETE_WORKER_NOT_PROVIDED}\n--prefix 给出的{_BAD_PREFIX_SAID}\n")
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+
+
+@pytest.mark.parametrize("command", _COMMANDS_WITHOUT_VPC)
+def test_a_prefix_against_the_rule_is_refused_before_the_missing_vpc_hint_reads_the_backend(monkeypatch, tmp_path, command):
+    """不合规则的前缀同时漏给 `--vpc`：要合成 stack 的四条命令（deploy、--diff、--synth-only、destroy）都只报前缀那一句，「缺 --vpc」的
+    说明没有给出，它要读后端的那几次请求也没有发出。"""
+    monkeypatch.chdir(tmp_path)
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, [*command, "--prefix", _BAD_PREFIX, "--region", "us-east-1"])
+    assert got == Exit(2, "", f"--prefix 给出的{_BAD_PREFIX_SAID}\n")
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+    assert tree(tmp_path) == {".": Dir()}
+
+
+@pytest.mark.parametrize("given, from_env, said", [
+    pytest.param(_BAD_PREFIX, "prod-", f"--prefix 给出的{_BAD_PREFIX_SAID}\n", id="option-against-the-rule"),
+    pytest.param("", "Prod-", "环境变量 AWS_RESOURCE_PREFIX 给出的前缀 'Prod-' 含不允许的字符 'P'。前缀只许小写字母、数字与连字符，"
+                              "至多 47 个字符。\n", id="empty-option-environment-against-the-rule"),
+])
+def test_the_entry_check_refuses_the_layer_the_resolution_chain_takes(monkeypatch, given, from_env, said):
+    """`--prefix` 与环境变量 AWS_RESOURCE_PREFIX 同时给出、一个合规则一个不合：入口核的是解析链取用的那一层（`--prefix` 先于环境变量，
+    空的 `--prefix` 落到环境变量）。`--prefix` 不合规则时被拒、说明点名 `--prefix`，环境变量合规则也不放行；`--prefix` 为空时核的是环境
+    变量，被拒、说明点名环境变量。都在入口以退出码 2 结束，不发 AWS 请求。"""
+    monkeypatch.setenv("AWS_RESOURCE_PREFIX", from_env)
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, ["deploy", "--vpc", "new", "--prefix", given, "--region", "us-east-1"])
+    assert got == Exit(2, "", said)
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+
+
+@pytest.mark.parametrize("given, from_env, used", [
+    pytest.param("prod-", "Prod-", "prod-", id="option-fine-environment-against-the-rule"),
+    pytest.param("", "", "gherkai-", id="both-empty"),
+])
+def test_the_entry_check_lets_through_the_prefix_the_command_then_uses(monkeypatch, tmp_path, given, from_env, used):
+    """入口放行的正是命令随后用的那个前缀：`--prefix` 合规则、环境变量不合时取 `--prefix`，照常执行；`--prefix` 与环境变量都为空时两层
+    都落空，用缺省的 gherkai-。从命令行入口执行 `gherkai deploy --synth-only exported --vpc new --region us-east-1`，后端没有 Device Farm
+    项目记录。出口整份比对：退出码是 cdk 的 0、两条流为空；cdk 的整份调用（context 里的 prefix 是这个前缀）；整份请求序列只有读这个前缀
+    之下的项目记录。"""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AWS_RESOURCE_PREFIX", from_env)
+    _production_backend(monkeypatch)
+    rig = DeployRig(release=VERSION, entry_point=FRONT_NAME, cdk=Cdk(0))
+    with mock_aws():
+        requests = aws_requests(monkeypatch)
+        got = rig.run(["deploy", "--synth-only", "exported", "--vpc", "new", "--prefix", given, "--region", "us-east-1"])
+        seen = list(requests)
+    assert got == Exit(0, "", "")
+    assert rig.cdk.calls == [CdkCall(
+        [cdk_executable(), "synth", "--app", APP, "--output", str((tmp_path / "exported").resolve()), "-c", f"prefix={used}",
+         "-c", f"version={VERSION}", "-c", "device_farm_project=pending"],
+        {"AWS_REGION": "us-east-1", "AWS_DEFAULT_REGION": "us-east-1", "GHERKAI_LAMBDA_ASSET_DIR": WORK_DIR})]
+    assert seen == [AwsRequest("ssm", "GetParameter", {"Name": f"/{used}backend/device-farm-project"})]
+    assert (rig.engines_built, rig.aws_built, rig.device_farm.calls) == ([], [], [])
+
+
+def test_a_prefix_from_the_environment_against_the_rule_is_refused_naming_the_variable(monkeypatch):
+    """没有给 `--prefix`、环境变量 AWS_RESOURCE_PREFIX 给出不合规则的前缀：同样在入口以退出码 2 结束，说明点出这个环境变量。"""
+    monkeypatch.setenv("AWS_RESOURCE_PREFIX", "Prod-")
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, ["deploy", "--vpc", "new", "--region", "us-east-1"])
+    assert got == Exit(2, "", "环境变量 AWS_RESOURCE_PREFIX 给出的前缀 'Prod-' 含不允许的字符 'P'。前缀只许小写字母、数字与连字符，"
+                              "至多 47 个字符。\n")
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+
+
+def test_a_prefix_over_the_length_limit_is_refused_before_any_device_farm_project_is_found_or_created(monkeypatch):
+    """48 个字符的前缀（只用允许的字符）：deploy 在入口以退出码 2 结束，说明给出当前长度、上限与起约束的 IAM 角色名；没有找回或建立
+    Device Farm 项目，账户里不会先留下 `{prefix}devices`。"""
+    prefix = "a" * 47 + "-"
+    got, seen, rig = _rejected_at_the_entry(monkeypatch, ["deploy", "--vpc", "new", "--prefix", prefix, "--region", "us-east-1"])
+    assert got == Exit(2, "", (
+        f"--prefix 给出的前缀 '{prefix}' 有 48 个字符，超过上限 47：部署要建的 IAM 角色 '{prefix}timeout-scheduler' 由前缀加固定后缀"
+        "组成，长度为 65 个字符，AWS 规定 IAM 角色名不能超过 64 个字符。前缀只许小写字母、数字与连字符，至多 47 个字符。\n"))
+    assert (seen, rig.device_farm.calls, rig.cdk.calls, rig.aws_built) == ([], [], [], [])
+
+
+def test_bootstrap_does_not_use_the_prefix_and_runs_with_one_against_the_rule(cdk, df, monkeypatch):
+    """`--bootstrap` 是账户级动作、不用前缀，不核前缀的规则：带不合规则的前缀照常执行 cdk bootstrap，以 cdk 的 0 结束、两条流为空。"""
+    class _Sts:
+        class meta:
+            region_name = "us-east-1"
+
+        @staticmethod
+        def get_caller_identity():
+            return {"Account": "123456789012"}
+
+    monkeypatch.setattr(provider_cli, "_make_sts_client", lambda **kw: _Sts())
+    assert _run("deploy", "--bootstrap", "--prefix", _BAD_PREFIX) == Exit(0, "", "")
+    assert _argv(cdk) == ["cdk-stub", "bootstrap", "aws://123456789012/us-east-1"]
+    assert df.reads == [] and df.resolves == []
+
+
+def test_deploy_help_states_the_prefix_rule_and_the_limit(monkeypatch):
+    """`gherkai deploy --help` 里 `--prefix` 一项写明取值规则与上限（ADR 0033「命名」节「prefix 的取值规则」条与长度上限一条）：只许
+    小写字母、数字与连字符，至多 47 个字符。从命令行入口执行，前端发现并加载本 provider、贴上它的选项再打帮助；终端宽度固定为 1000 列，
+    每一项的帮助各占一行、不折行。出口整份比对：退出码 0、标准输出是整份帮助、标准错误为空。"""
+    monkeypatch.setenv("COLUMNS", "1000")
+    assert deploy_main(["deploy", "--help"], release=VERSION, entry_point=FRONT_NAME) == Exit(0, (
+        "usage: gherkai deploy [-h] [--provider NAME] [--diff | --synth-only DIR | --bootstrap] [--prefix P] [--vpc 取值] "
+        "[--stop-timeout N] [--refresh-context] [--allow-vpc-change] [--allow-data-version-change] "
+        "[--require-approval {never,any-change,broadening}] [--region R] [--profile P] [--container-engine 名] [子命令] ...\n"
+        "\n"
+        "部署/更新云端后端（表/桶/cluster/task-def/Lambda 链/VPC 等）。IaC 由 provider 包供给（装 `gherkai[deploy-aws]`；需 Node ≥22 在 "
+        "PATH）。默认动作是真部署；下面三个 flag 各自换成一个只读/准备动作。\n"
+        "\n"
+        "options:\n"
+        "  -h, --help            show this help message and exit\n"
+        "  --provider NAME       用哪个部署 provider（entry point 名，如 aws）；装了一个时不必给、装了多个时必给\n"
+        "  --diff                只呈变更集、不部署（先看清这次会改什么，尤其网络/IAM；数据版本与后端记下的不同时，一并列出两边的值）\n"
+        "  --synth-only DIR      只把 IaC 合成的模板导出到 DIR、不连账户改动（交给自己的审批 / 发布流水线去 apply）\n"
+        "  --bootstrap           只做 provider 的账户初始化（在 AWS 上即 cdk bootstrap，每账户 + region 一次）；未初始化就 deploy 会报错指回"
+        "本 flag\n"
+        "  --prefix P            资源名前缀（默认 gherkai-，或 AWS_RESOURCE_PREFIX；只许小写字母、数字与连字符，至多 47 个字符）；须与 "
+        "submit 等云端命令的 --prefix 一致\n"
+        "  --vpc 取值              VPC 来源三种取值：default（账户默认 VPC）/ new（本 stack 新建，跨两个可用区、不建 NAT 网关）/ "
+        "vpc-<id>（复用现有）。deploy / --diff / --synth-only / destroy 必给、无隐式默认；--bootstrap 不需要（账户级动作、不合成 stack）\n"
+        "  --stop-timeout N      worker container 收到 SIGTERM 后、被 SIGKILL 强制结束前的宽限秒数（默认 120，Fargate 上限 120）\n"
+        "  --refresh-context     丢弃本机缓存的 CDK 环境查询结果（VPC/子网/AZ，见 --vpc default|<id> 的 from_lookup）重新查询；默认复用缓存"
+        "（CDK 标准做法，也避免每次为缺失查询预合成占位模板）\n"
+        "  --allow-vpc-change    放行一次 VPC 取值变更/首次登记（默认拦：取值与后端记录不符即以退出码 2 结束，先 --diff 核对变更集）\n"
+        "  --allow-data-version-change\n"
+        "                        放行一次数据版本变更（默认拦：本次的数据版本与后端记下的不同，而后端里读到未结束的 run、或无法确认有几个时，"
+        "以退出码 2 结束、不改动账户；--diff 列出两边的值与读到的个数）。部署之后，后端遇到记录格式版本或 worker 协议版本与它不同、尚未结束的 "
+        "run 时把这个 run 结束；数据版本与后端不同的 gherkai 不能向它提交，云端后端接口版本不同的执行云端命令时即结束；镜像的 worker 协议版本"
+        "与后端不同的变体不能用于提交。读取数据版本或数未结束的 run 失败时本选项不起作用。本次的 worker 协议版本与后端记下的不同（含后端没有"
+        "记下或读不懂数据版本）时，调用 cdk 之前要确认容器引擎可用、两个引擎的基础镜像拉得到并且镜像标注合约定，确认不了即以退出码 2 结束、"
+        "不改动账户，本选项同样不起作用\n"
+        "  --require-approval {never,any-change,broadening}\n"
+        "                        透传 cdk 的 IAM 变更审批级别（不给则用 cdk 自己的默认值）\n"
+        "  --region R            AWS region（默认走 AWS_REGION/profile 配置）\n"
+        "  --profile P           AWS profile（默认 AWS_PROFILE）\n"
+        "  --container-engine 名  用哪个容器引擎（默认 docker，或 env GHERKAI_CONTAINER_ENGINE）；目前只支持 docker\n"
+        "\n"
+        "worker 镜像子命令（不给则本命令是部署/更新后端）:\n"
+        "  [子命令]\n"
+        "    push-worker         [部署方] 推一个本地镜像并注册为某引擎的一个 variant\n"
+        "    list-workers        [部署方] 列各引擎的全部 variant（digest、worker 协议版本与能力）、默认指针与待清理 revision\n"
+        "    delete-worker       [部署方] （尚未提供）删一个 variant 及其 ECR/SSM 残留\n"), "")
 
 
 def test_destroy_hands_cdk_destroy_the_same_context(monkeypatch):
@@ -2412,8 +2614,78 @@ def test_reading_the_stack_fails_exits_2_before_any_other_read(cdk, df, monkeypa
     monkeypatch.setattr(provider_cli, "_make_cfn_client", denied)
     for run in (_deploy, lambda: _run("deploy", "--diff", "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-")):
         assert run() == Exit(2, "", "读不到后端 stack BackendStack-vfy：An error occurred (AccessDenied): User is not authorized\n"
-                                    "需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。\n")
+                                    "需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。\n")
     assert calls == [] and cdk.calls == [] and df.reads == []
+
+
+class _FailingCfn:
+    """CloudFormation 替身：`describe_stacks` 记进 `calls` 之后抛出给定的异常。"""
+
+    def __init__(self, error: Exception, calls: list) -> None:
+        self._error, self.calls = error, calls
+
+    def describe_stacks(self, StackName):  # noqa: N803（boto3 参数名）
+        self.calls.append(("describe_stacks", StackName))
+        raise self._error
+
+
+def _stack_read_failures():
+    """读 stack 失败的几种错误（真的 botocore 异常）、它在说明里的原话与有没有那句处置提示：认得出是凭证、权限或网络一类的给提示，其余
+    只照录原话。"""
+    from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError, ReadTimeoutError
+
+    def client_error(code: str, message: str) -> ClientError:
+        return ClientError({"Error": {"Code": code, "Message": message}}, "DescribeStacks")
+
+    endpoint = "https://cloudformation.us-east-1.amazonaws.com/"
+    return [
+        # 参数校验一类：错误码与「不存在」相同、文案里没有 does not exist，不说成缺权限或凭证
+        pytest.param(client_error("ValidationError", "1 validation error detected: value at 'stackName' failed"), False,
+                     "An error occurred (ValidationError) when calling the DescribeStacks operation: 1 validation error detected: "
+                     "value at 'stackName' failed", id="validation"),
+        pytest.param(client_error("Throttling", "Rate exceeded"), False,
+                     "An error occurred (Throttling) when calling the DescribeStacks operation: Rate exceeded", id="throttling"),
+        pytest.param(EndpointConnectionError(endpoint_url=endpoint), True,
+                     f'Could not connect to the endpoint URL: "{endpoint}"', id="endpoint-connection"),
+        pytest.param(ReadTimeoutError(endpoint_url=endpoint), True,
+                     f'Read timeout on endpoint URL: "{endpoint}"', id="read-timeout"),
+        pytest.param(client_error("ExpiredToken", "The security token included in the request is expired"), True,
+                     "An error occurred (ExpiredToken) when calling the DescribeStacks operation: The security token included in the "
+                     "request is expired", id="expired-token"),
+        pytest.param(client_error("AccessDenied", "User is not authorized to perform: cloudformation:DescribeStacks"), True,
+                     "An error occurred (AccessDenied) when calling the DescribeStacks operation: User is not authorized to perform: "
+                     "cloudformation:DescribeStacks", id="access-denied"),
+        pytest.param(NoCredentialsError(), True, "Unable to locate credentials", id="no-credentials"),
+    ]
+
+
+@pytest.mark.parametrize("verb", [pytest.param([], id="deploy"), pytest.param(["--diff"], id="diff")])
+@pytest.mark.parametrize("error, remedy, said", _stack_read_failures())
+def test_reading_the_stack_gives_the_remedy_only_for_credential_permission_or_network_errors(cdk, df, monkeypatch, verb, error,
+                                                                                           remedy, said):
+    """deploy 与 --diff 开头读 stack 失败：以退出码 2 结束，说明点名读的是哪个 stack、照录原话；只有认得出是凭证、权限或网络一类的错误
+    （过期的令牌、没有权限、没有凭证、连不上端点、读超时）另给「需要 DescribeStacks 权限，以及可用的凭证与 region」那一句，参数校验与限流
+    一类只照录原话，不猜原因、不给建议。两条命令给同一句；VPC 取值与数据版本都不读、不找回或建立项目、不调 cdk。"""
+    calls = _stub_backend(monkeypatch, stack_exists=True, stored="default")
+    monkeypatch.setattr(provider_cli, "_make_cfn_client", lambda **kw: _FailingCfn(error, calls))
+    tail = "\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。" if remedy else ""
+    assert _run("deploy", *verb, "--vpc", "default", "--region", "us-east-1", "--prefix", "vfy-") == Exit(
+        2, "", f"读不到后端 stack BackendStack-vfy：{said}{tail}\n")
+    assert calls == [_STACK_READ] and cdk.calls == [] and df.reads == [] and df.resolves == []
+
+
+def test_network_error_names_exist_in_botocore_and_cover_its_connection_failures():
+    """读 stack 失败时按 MRO 类名认网络一类：两族基类名都是 botocore 里真实存在的异常类，连不上端点、连接超时、SSL、代理连不上、读超时与
+    连接被关闭都在这两族里（防 botocore 改名或改类层次之后静默失效）。"""
+    import botocore.exceptions as be
+
+    assert {n for n in provider_cli._NETWORK_ERROR_NAMES if not hasattr(be, n)} == set()
+    families = {name: {c.__name__ for c in getattr(be, name).__mro__} & provider_cli._NETWORK_ERROR_NAMES
+                for name in ("EndpointConnectionError", "ConnectTimeoutError", "SSLError", "ProxyConnectionError",
+                             "ReadTimeoutError", "ConnectionClosedError")}
+    assert families == {"EndpointConnectionError": {"ConnectionError"}, "ConnectTimeoutError": {"ConnectionError"},
+                        "SSLError": {"ConnectionError"}, "ProxyConnectionError": {"ConnectionError"},
+                        "ReadTimeoutError": {"HTTPClientError"}, "ConnectionClosedError": {"HTTPClientError"}}
 
 
 def test_reading_the_vpc_spec_fails_exits_2_without_reading_the_data_versions(cdk, df, monkeypatch):

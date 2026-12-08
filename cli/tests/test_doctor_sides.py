@@ -157,6 +157,22 @@ def test_doctor_checks_only_the_side_its_arguments_select(given, form, doctor_en
         assert (got.code, parse_output(got.out), got.err, seen) == (0 if ok else 2, _human(rows, *tail), "", want_requests)
 
 
+@pytest.mark.parametrize("form", ["json", "human"])
+def test_local_doctor_does_not_check_a_deployment_prefix_against_the_rule(form, doctor_env, monkeypatch):
+    """查本机的 doctor 不用部署前缀：环境变量 AWS_RESOURCE_PREFIX 与配置文件 [cloud] prefix 里不合取值规则的前缀都不拦它（[cloud] 节在
+    本机后端下不生效），照常列出本机各行、以 0 结束，不发 AWS 请求（ADR 0033「命名」节「prefix 的取值规则」条只对查云端的 doctor）。"""
+    monkeypatch.setenv("AWS_RESOURCE_PREFIX", "Prod-")
+    (doctor_env / "gherkai.toml").write_text("[cloud]\nprefix = 'my_env-'\n", encoding="utf-8")
+    config_file = str((doctor_env / "gherkai.toml").resolve())
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(["doctor", *(["--json"] if form == "json" else [])])
+    seen = list(requests)
+    if form == "json":
+        assert (got.code, json_doc(got.out), got.err, seen) == (0, _doc(_local(config_file), True), "", [])
+    else:
+        assert (got.code, parse_output(got.out), got.err, seen) == (0, _human(_local(config_file), "自检通过"), "", [])
+
+
 def test_backend_local_with_prefix_is_rejected_whatever_the_config_file_says(doctor_env, monkeypatch):
     """相抵只看命令行上显式给出的两个参数：配置文件把后端设为 cloud、并在 [cloud] 里给了前缀，命令行的 `--backend local --prefix`
     照样以退出码 2 结束、不出检查项。"""

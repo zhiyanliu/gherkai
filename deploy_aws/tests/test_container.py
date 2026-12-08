@@ -36,7 +36,7 @@ from gherkai_deploy_aws.container import (
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import CallExit, Raised, call_exit, json_lines, outcome, typed  # noqa: E402
+from _exits import CallExit, Raised, call_exit, json_lines, matching, outcome, typed  # noqa: E402
 
 ECR_REPO = "000000000000.dkr.ecr.us-east-1.amazonaws.com/gherkai-novaact-worker"
 
@@ -57,6 +57,9 @@ r = (spec.get(k2 + " --platform") if "--platform" in sys.argv else None) or spec
 on_terminal = os.isatty(1) and "stdout_on_terminal" in r
 # 标准输出是管道时（被测的一方自己读它，不让它直通使用者的标准输出）可用 "stdout_on_pipe" 另给一份输出
 on_pipe = stat.S_ISFIFO(os.fstat(1).st_mode) and "stdout_on_pipe" in r
+# "report_size"：标准输出是终端时先写一行它的列数与行数（被测的一方交给伪终端的窗口大小）
+if r.get("report_size") and os.isatty(1):
+    sys.stdout.write("%dx%d\\n" % tuple(os.get_terminal_size(1)))
 sys.stdout.write(r["stdout_on_terminal"] if on_terminal else r["stdout_on_pipe"] if on_pipe else r.get("stdout", ""))
 sys.stderr.write(r.get("stderr", ""))
 sys.exit(int(r.get("rc", 0)))
@@ -86,6 +89,37 @@ class _Fake:
 
 def _inspect_spec(**fields) -> dict:
     return {"image inspect": {"rc": 0, "stdout": json.dumps(fields)}}
+
+
+def _lines(text: str) -> list[str]:
+    """逐行转写的一方写出的各行（带行尾）。"""
+    return text.splitlines(keepends=True)
+
+
+def _interleaved(first: list[str], second: list[str]):
+    """标准错误上的两份转写交错在一起：容器引擎的两条流各由一方转写到使用者的标准错误，两方之间的先后随到达的先后而定，各方自己的
+    先后不变。`first`、`second` 是两方各自写出的单元：逐行转写的一方是各行；伪终端那一方按读到的块写出、块的边界不定，给逐个字符。
+    取回的文字恰好由这两列单元按各自的次序交错拼成时相符。"""
+    def fits(text: str) -> bool:
+        ends = ([0], [0])
+        for units, end in ((first, ends[0]), (second, ends[1])):
+            for unit in units:
+                end.append(end[-1] + len(unit))
+        frontier, seen = [(0, 0)], {(0, 0)}
+        while frontier:
+            i, j = frontier.pop()
+            at = ends[0][i] + ends[1][j]
+            if (i, j) == (len(first), len(second)):
+                if at == len(text):
+                    return True
+                continue
+            for step, units, k in (((i + 1, j), first, i), ((i, j + 1), second, j)):
+                if k < len(units) and text.startswith(units[k], at) and step not in seen:
+                    seen.add(step)
+                    frontier.append(step)
+        return False
+
+    return matching(f"<{''.join(first)!r} 与 {''.join(second)!r} 按各自的先后交错>", fits)
 
 
 # ---------------------------------------------------------------- 引擎选择
@@ -242,7 +276,7 @@ def _push_stdout(tag: str = "login", digest: str = D1) -> str:
 def test_tag_push_pull_command_shape(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout()}})
     assert outcome(fake.engine.tag, "acme:login", f"{ECR_REPO}:login") is None
-    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, _push_stdout(), "")
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, "", _push_stdout())
     assert call_exit(fake.engine.pull, "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0", platform="linux/amd64") == CallExit(None, "", "")
     assert fake.calls == [
         {"argv": ["tag", "acme:login", f"{ECR_REPO}:login"], "stdin": None},
@@ -267,9 +301,11 @@ def test_tag_other_failure_is_a_plain_container_error(tmp_path, monkeypatch):
 
 
 def test_push_returns_the_digest_of_the_result_line_and_still_shows_the_output(tmp_path, monkeypatch):
-    """push 捕获推送输出取摘要，同时照样逐行显示给使用者（标准输出与标准错误都转出去）。"""
+    """push 捕获推送输出取摘要，同时照样逐行显示给使用者：容器引擎的标准输出与标准错误都转到使用者的标准错误上（推送的进度是过程、
+    不是命令的结果），使用者的标准输出上什么也没有。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D2), "stderr": "a warning\n"}})
-    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D2, _push_stdout(digest=D2), "a warning\n")
+    assert typed(call_exit(fake.engine.push, f"{ECR_REPO}:login")) == typed(
+        CallExit(D2, "", _interleaved(_lines(_push_stdout(digest=D2)), ["a warning\n"])))
 
 
 @pytest.mark.parametrize("stdout", [
@@ -281,9 +317,9 @@ def test_push_without_exactly_one_result_line_raises(tmp_path, monkeypatch, stdo
     """以 0 退出、输出里没有恰好一行这次推送的推送结果 → `PushDigestNotFound`，说明写明执行了哪条命令、要找的是哪种形态的一行、没有
     从推送输出里取到摘要，以这一句结束（push-worker 在它之后接上没有注册、没有写记录）。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": stdout}})
-    # 推送输出照样转给使用者，之后才判定取不到摘要
+    # 推送输出照样转到使用者的标准错误，之后才判定取不到摘要
     assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
-        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), stdout, "")
+        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), "", stdout)
 
 
 def _digest_not_found(fake: "_Fake", ref: str, tag: str) -> Raised:
@@ -313,20 +349,23 @@ def _terminal_push_output(*, tag: str = "login", digest: str, result_lead: str =
     pytest.param("进度文字\r", id="carriage_return_inside_the_line"),
 ])
 def test_push_on_a_terminal_shows_what_the_engine_shows_there_and_takes_the_digest_from_it(tmp_path, monkeypatch, result_lead):
-    """使用者的标准输出是终端时，容器引擎的标准输出接在伪终端上（它照在终端里那样输出进度）：转给使用者的是它输出的原样，连同控制
-    序列；摘要取自同一份输出：去掉控制序列、按回车与换行切开之后的结果行。标准错误照旧转出去。"""
+    """使用者的标准错误是终端时，容器引擎的标准输出接在伪终端上（它照在终端里那样输出进度）：转到使用者标准错误上的是它输出的原样，
+    连同控制序列；摘要取自同一份输出：去掉控制序列、按回车与换行切开之后的结果行。它的标准错误照旧转到使用者的标准错误，使用者的
+    标准输出上什么也没有。"""
     shown_on_terminal = _terminal_push_output(digest=D2, result_lead=result_lead)
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": "容器引擎没有看到终端\n", "stderr": "a warning\n",
                                                   "stdout_on_terminal": shown_on_terminal}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D2, shown_on_terminal.replace("\n", "\r\n"), "a warning\n")
+    assert typed(call_exit(fake.engine.push, f"{ECR_REPO}:login")) == typed(
+        CallExit(D2, "", _interleaved(list(shown_on_terminal.replace("\n", "\r\n")), ["a warning\n"])))
 
 
 def test_push_not_on_a_terminal_gives_the_engine_a_pipe(tmp_path, monkeypatch):
-    """使用者的标准输出不是终端时（`call_exit` 把它接在一个文件上），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份。"""
+    """使用者的标准错误不是终端时（`call_exit` 把它接在一个文件上），容器引擎的标准输出接管道：它看不到终端，输出的是不带进度的那一份，
+    转到使用者的标准错误上。"""
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
                                                   "stdout_on_terminal": _terminal_push_output(digest=D2)}})
-    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, _push_stdout(digest=D1), "")
+    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(D1, "", _push_stdout(digest=D1))
 
 
 @pytest.mark.parametrize("output", [
@@ -339,46 +378,99 @@ def test_push_on_a_terminal_without_exactly_one_result_line_raises(tmp_path, mon
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout_on_terminal": output}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
     assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
-        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), output.replace("\n", "\r\n"), "")
+        _digest_not_found(fake, f"{ECR_REPO}:login", "login"), "", output.replace("\n", "\r\n"))
 
 
-class _TerminalStdout(io.StringIO):
-    """使用者的标准输出是终端：`isatty()` 为真，写进来的内容留着读回。"""
+class _TerminalStream(io.StringIO):
+    """使用者的一条标准流是终端：`isatty()` 为真，写进来的内容留着读回。给出 `fd` 时 `fileno()` 是它（一个伪终端的从属端，带着
+    用例设好的窗口大小），否则与 StringIO 一样没有描述符。"""
+
+    def __init__(self, fd: int | None = None) -> None:
+        super().__init__()
+        self._fd = fd
 
     def isatty(self) -> bool:
         return True
 
+    def fileno(self) -> int:
+        return self._fd if self._fd is not None else super().fileno()
 
-class _PipedStdin(io.StringIO):
-    """使用者的标准输入不是终端。"""
+
+class _NotATerminal(io.StringIO):
+    """使用者的一条标准流不是终端，写进来的内容留着读回。"""
 
     def isatty(self) -> bool:
         return False
 
 
-def test_a_terminal_on_the_users_standard_output_puts_the_engines_standard_output_on_a_pseudo_terminal(tmp_path, monkeypatch):
-    """判断看的是使用者的标准输出：它是终端（标准输入不是）时 `push` 把容器引擎的标准输出接在伪终端上，容器引擎看到的是终端、给出它在
-    终端里的那一份输出；这一份原样转给使用者，摘要取自其中。不替换这一判断，从使用者的标准输出起核到容器引擎拿到的是什么。"""
+def test_a_terminal_on_the_users_standard_error_puts_the_engines_standard_output_on_a_pseudo_terminal(tmp_path, monkeypatch):
+    """判断看的是使用者的标准错误：它是终端（标准输出与标准输入不是）时 `push` 把容器引擎的标准输出接在伪终端上，容器引擎看到的是
+    终端、给出它在终端里的那一份输出；这一份原样转到使用者的标准错误，摘要取自其中，标准输出上什么也没有。不替换这一判断，从使用者的
+    标准错误起核到容器引擎拿到的是什么。"""
     pytest.importorskip("pty", reason="这个平台没有伪终端（pty 模块导入不了），推送输出只接管道")
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
                                                   "stdout_on_terminal": _terminal_push_output(digest=D2)}})
-    shown = _TerminalStdout()
-    monkeypatch.setattr(container.sys, "stdout", shown)
-    monkeypatch.setattr(container.sys, "stdin", _PipedStdin())
+    shown, stdout = _TerminalStream(), _NotATerminal()
+    monkeypatch.setattr(container.sys, "stderr", shown)
+    monkeypatch.setattr(container.sys, "stdout", stdout)
+    monkeypatch.setattr(container.sys, "stdin", _NotATerminal())
     assert container._output_goes_to_a_terminal() is True
     assert fake.engine.push(f"{ECR_REPO}:login") == D2
-    assert shown.getvalue() == _terminal_push_output(digest=D2).replace("\n", "\r\n")
+    assert (shown.getvalue(), stdout.getvalue()) == (_terminal_push_output(digest=D2).replace("\n", "\r\n"), "")
+
+
+def test_a_terminal_only_on_the_users_standard_output_gives_the_engine_a_pipe(tmp_path, monkeypatch):
+    """使用者的标准输出是终端、标准错误不是（标准错误重定向到了文件）时，容器引擎的标准输出接管道：推送输出转去的标准错误不是终端，
+    它输出的是不带进度的那一份，转到标准错误上；标准输出上什么也没有。"""
+    fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "stdout": _push_stdout(digest=D1),
+                                                  "stdout_on_terminal": _terminal_push_output(digest=D2)}})
+    stderr, stdout = _NotATerminal(), _TerminalStream()
+    monkeypatch.setattr(container.sys, "stderr", stderr)
+    monkeypatch.setattr(container.sys, "stdout", stdout)
+    assert container._output_goes_to_a_terminal() is False
+    assert fake.engine.push(f"{ECR_REPO}:login") == D1
+    assert (stderr.getvalue(), stdout.getvalue()) == (_push_stdout(digest=D1), "")
+
+
+def test_the_pseudo_terminal_takes_the_window_size_of_the_users_standard_error(tmp_path, monkeypatch):
+    """伪终端的行列数取自使用者的标准错误（推送输出转去的那个终端），不取自标准输出：两条流各接一个窗口大小不同的终端时，容器引擎在
+    伪终端上读到的是标准错误那一个的大小。"""
+    pty = pytest.importorskip("pty", reason="这个平台没有伪终端（pty 模块导入不了），推送输出只接管道")
+    import fcntl
+    import os
+    import struct
+    import termios
+
+    terminals: list[int] = []   # 两个伪终端的四个描述符，用例结束时关闭
+    for rows, cols in ((40, 123), (11, 99)):
+        master, slave = pty.openpty()
+        terminals += [slave, master]
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    err_slave, _err_master, out_slave, _out_master = terminals
+    try:
+        fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 0, "report_size": True,
+                                                      "stdout_on_terminal": _terminal_push_output(digest=D2)}})
+        shown, stdout = _TerminalStream(err_slave), _TerminalStream(out_slave)
+        monkeypatch.setattr(container.sys, "stderr", shown)
+        monkeypatch.setattr(container.sys, "stdout", stdout)
+        assert fake.engine.push(f"{ECR_REPO}:login") == D2
+        assert (shown.getvalue(), stdout.getvalue()) == (
+            "123x40\r\n" + _terminal_push_output(digest=D2).replace("\n", "\r\n"), "")
+    finally:
+        for fd in terminals:
+            os.close(fd)
 
 
 def test_push_failure_on_a_terminal_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
     fake = _Fake(tmp_path, monkeypatch, {"push": {"rc": 1, "stdout_on_terminal": "5f70bf18a086: Preparing \n",
                                                   "stderr": "denied: not authorized to perform ecr:InitiateLayerUpload\n"}})
     monkeypatch.setattr(container, "_output_goes_to_a_terminal", lambda: True)
-    # 确切的类型是 ContainerError 本身，不是 PushDigestNotFound
-    assert call_exit(fake.engine.push, f"{ECR_REPO}:login") == CallExit(
+    # 确切的类型是 ContainerError 本身，不是 PushDigestNotFound；容器引擎的两条流都在使用者的标准错误上
+    assert typed(call_exit(fake.engine.push, f"{ECR_REPO}:login")) == typed(CallExit(
         Raised(ContainerError, f"`{fake.binary} push {ECR_REPO}:login` 失败（退出码 1）："
                                "denied: not authorized to perform ecr:InitiateLayerUpload"),
-        "5f70bf18a086: Preparing \r\n", "denied: not authorized to perform ecr:InitiateLayerUpload\n")
+        "", _interleaved(list("5f70bf18a086: Preparing \r\n"),
+                         ["denied: not authorized to perform ecr:InitiateLayerUpload\n"])))
 
 
 def test_push_failure_raises_container_error_with_the_engines_words(tmp_path, monkeypatch):
@@ -400,14 +492,16 @@ def test_pull_failure_raises_container_error_with_the_engines_words(tmp_path, mo
         "", "Error response from daemon: manifest unknown\n")
 
 
-def test_pull_shows_both_output_streams_to_the_user(tmp_path, monkeypatch):
-    """拉取成功时容器引擎的两条输出都显示给使用者：标准输出直通终端，标准错误逐行转出（同时留下，失败时作说明里的原话）。直通时容器
-    引擎的标准输出就是使用者的那一个（`call_exit` 接在一个文件上）；假 docker 的标准输出是管道时给出另一份输出，接成管道即照得出。"""
+def test_pull_shows_both_output_streams_to_the_user_on_standard_error(tmp_path, monkeypatch):
+    """拉取成功时容器引擎的两条输出都显示在使用者的标准错误上（层进度是过程、不是命令的结果）：它的标准输出直接接在使用者的标准错误上，
+    标准错误逐行转出（同时留下，失败时作说明里的原话）；使用者的标准输出上什么也没有。直接接上时容器引擎的标准输出就是使用者的标准错误
+    （`call_exit` 接在一个文件上，那是终端时层进度照常显示）；假 docker 的标准输出是管道时给出另一份输出，接成管道即照得出。"""
     fake = _Fake(tmp_path, monkeypatch, {"pull": {"rc": 0, "stdout": "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n",
                                                   "stdout_on_pipe": "容器引擎的标准输出是管道\n",
                                                   "stderr": "a warning from the engine\n"}})
-    assert call_exit(fake.engine.pull, "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0", platform="linux/amd64") == CallExit(
-        None, "1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n", "a warning from the engine\n")
+    assert typed(call_exit(fake.engine.pull, "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.5.0", platform="linux/amd64")) == typed(
+        CallExit(None, "", _interleaved(["1.5.0: Pulling from zhiyanliu/gherkai-worker-novaact\n"],
+                                        ["a warning from the engine\n"])))
 
 
 def test_probe_reports_missing_binary_without_raising():

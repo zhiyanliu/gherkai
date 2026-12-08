@@ -424,6 +424,86 @@ for (const outcome of ["passed", "failed"] as const) {
   });
 }
 
+/** 说明超过事件说明的上限时写进 worker 日志（标准错误）的那一行（lib/event-bounds.mts）：size 是完整说明的字节数。 */
+function cutNotice(size: number, full: string): string {
+  return `worker: scenario sc:0 的 step 0 的说明长 ${size} 字节，超过 8192 字节的上限，上报的说明只保留开头部分；完整说明：${full}\n`;
+}
+
+// 判为 failed 的确定性 step：断言的说明取全部行、折成一行、不按码点截断，处理之后为空串时用 worker 自己的一句（ADR 0042 决策一
+// 「一行化规则」取行表）；长度只受事件说明的上限约束（8192 字节，ADR 0024「单条事件的大小」条：runStep 发出之前截断，完整说明写进
+// 标准错误）。node:assert 两种形态的说明按 Node 22 的 AssertionError.message（两边的值在说明之后空一行另起一行）；令牌与签名参数的
+// 值里带 U+0085、U+FEFF 时整段盖住（一行化之前先对整段原文脱敏）。node:assert 之外的各格与 Nova 一侧 test_run_step.py 的
+// test_deterministic_assertion_message_is_folded_into_one_line 里对应的格输入相同、说明的期望逐字相同
+const throwing = (text: string) => (A: new (m: string) => Error) => { throw new A(text); };
+for (const [name, raise, message, stderr] of [
+  ["node:assert 的 equal(a, b)", () => assert.equal(3, 2), "Expected values to be strictly equal: 3 !== 2", ""],
+  ["node:assert 的 equal(a, b, 说明)", () => assert.equal(3, 2, "购物车数量不对"), "购物车数量不对 3 !== 2", ""],
+  // Playwright 的 expect 给了自定义说明时的形态：说明、期望值、实际值与调用记录各占一行
+  ["expect 形态的多行说明", throwing("购物车数量不对\nExpected value: '2'\nActual value: 3 \nCall log:\n"
+    + "  - Expect \"to_have_text\" with timeout 5000ms\n  - waiting for locator(\"#count\")\n"),
+    "购物车数量不对 Expected value: '2' Actual value: 3 Call log: - Expect \"to_have_text\" with timeout 5000ms "
+    + "- waiting for locator(\"#count\")", ""],
+  ["行间有空行、全空白行与 CRLF 的说明", throwing("原因\r\n\r\n\t \r\n期望 2\r实际 3"), "原因 期望 2 实际 3", ""],
+  ["长于 300 个码点的说明", throwing(`第一行\n${"长".repeat(400)}`), `第一行 ${"长".repeat(400)}`, ""],
+  ["词间带 U+FEFF 的说明", throwing("期望 2\ufeff实际 3"), "期望 2 实际 3", ""],
+  ["端点令牌里带 U+0085 的说明", throwing("断言未过 https://x.amazonaws.com/remote-endpoint/tok\x85rest\n实际 3"),
+    "断言未过 https://x.amazonaws.com/remote-endpoint/*** 实际 3", ""],
+  ["签名参数的值里带 U+FEFF 的说明", throwing("断言未过 https://h/?X-Amz-Signature=ab\ufeffcd&X-Amz-Date=20260101"),
+    "断言未过 https://h/?X-Amz-Signature=***&X-Amz-Date=20260101", ""],
+  // 折成一行之后恰是 8192 字节（8184 个码点）：整段写出，排在最后的实际值不丢，不写日志
+  ["恰在上限上的说明", throwing(`期望 2\n${"x".repeat(8174)}\n实际 3`), `期望 2 ${"x".repeat(8174)} 实际 3`, ""],
+  // 折成一行之后是 9018 字节：上报的说明截到 8192 字节之内，折成一行的完整说明写一行日志
+  ["超出上限的说明", throwing(`期望 2\n${"x".repeat(9000)}\n实际 3`), `期望 2 ${"x".repeat(8183)}`,
+    cutNotice(9018, `期望 2 ${"x".repeat(9000)} 实际 3`)],
+  ["处理之后为空串的说明", throwing("\n\u3000\x85"), "确定性断言未过：购物车数量是 3", ""],
+  ["空串的说明", throwing(""), "确定性断言未过：购物车数量是 3", ""],
+] as const) {
+  test(`runStep: 确定性断言的说明折成一行（${name}）`, async () => {
+    const { runStep } = await importMod();
+    const { deterministic, _snapshot, _restore, DeterministicAssertion } = await import("./deterministic.mjs");
+    const saved = _snapshot();
+    try {
+      deterministic(String.raw`^购物车数量是 (?<n>\d+)$`, () => { raise(DeterministicAssertion); },
+        { description: "测试：确定性断言", example: "Then 购物车数量是 2", keywords: ["Then"] });
+      const { agent, calls } = fakeAgent();
+      const seam = await desktopSeam(agent);
+      let r: string | undefined;
+      const written = await captureStderr(async () => { r = await runStep(seam, "sc:0", step("Then", "购物车数量是 3"), 1, testSink); });
+      assert.deepStrictEqual({ r, calls, events: events(), stderr: written },
+        { r: "failed", calls: [], events: stepEvents({ status: "failed", errorType: "assertion_failed", message }), stderr });
+    } finally {
+      _restore(saved);
+    }
+  });
+}
+
+// worker 自己拼的句子（AI 断言未过多数票、确定性 step 带了多行参数、断言的说明为空时的那一句）不经一行化规则：嵌进去的 step 正文照原样，
+// 与 explain 里这一步的 text 逐字相同（ADR 0042 决策一导言）。Scenario Outline 的单元格写 `\n` 转义时，代入之后的正文里有真实的换行。
+// 各格与 Nova 一侧 test_run_step.py 的 test_sentences_the_worker_composes_keep_the_step_text_as_written 输入相同、说明的期望逐字相同
+for (const [name, theStep, ballots, aiCalls, done] of [
+  ["AI 断言未过多数票", step("Then", "页面显示\n成功"), [false], ["aiBoolean"],
+    { status: "failed", votes: { yes: 0, total: 1 }, errorType: "assertion_failed", message: "AI 断言未过多数票（0/1）：页面显示\n成功" }],
+  ["确定性 step 带了多行参数", { ...step("Then", "购物车\n数量是 3"), argument: { kind: "docString", content: "x" } }, [], [],
+    { status: "error", errorType: "engine_error", message: "确定性 step 不接受多行参数（DataTable / DocString）：购物车\n数量是 3" }],
+  ["断言的说明为空", step("Then", "购物车\n数量是 3"), [], [],
+    { status: "failed", errorType: "assertion_failed", message: "确定性断言未过：购物车\n数量是 3" }],
+] as const) {
+  test(`runStep: worker 自己拼的句子里的 step 正文照原样（${name}）`, async () => {
+    const { runStep } = await importMod();
+    const { deterministic, _snapshot, _restore, DeterministicAssertion } = await import("./deterministic.mjs");
+    const saved = _snapshot();
+    try {
+      deterministic(String.raw`^购物车\n数量是 (?<n>\d+)$`, () => { throw new DeterministicAssertion(""); },
+        { description: "测试：确定性断言", example: "Then 购物车数量是 2", keywords: ["Then"] });
+      const { agent, calls } = fakeAgent([...ballots]);
+      const r = await runStep(await desktopSeam(agent), "sc:0", theStep, 1, testSink);
+      assert.deepStrictEqual({ r, calls, events: events() }, { r: done.status, calls: [...aiCalls], events: stepEvents(done) });
+    } finally {
+      _restore(saved);
+    }
+  });
+}
+
 // ---- act 中途网络瞬时失败 → error + network_error（ADR 0028 act 中途分类，对称 Nova）----
 test("runStep: aiAct 抛网络瞬时异常 → error/network_error（仅分类、不重试）", async () => {
   const { runStep } = await importMod();
@@ -466,6 +546,28 @@ test("runStep: 异常 message 的内部空白折叠成单空格", async () => {
   const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
   assert.deepStrictEqual({ r, events: events() },
     { r: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "Error: locator resolved to 2 elements" }) });
+});
+
+test("runStep: 拼进 message 的类型名同样折成一行；断言的分类照旧看原值", async () => {
+  const { runStep } = await importMod();
+  const plugin = Object.assign(new Error("boom\nCall log: ..."), { name: "Plugin\nFailure" });
+  const agent = { aiAct: async () => { throw plugin; } } as any;
+  const r = await runStep(await desktopSeam(agent), "sc:0", step("When", '"做事"'), 1, testSink);
+  assert.deepStrictEqual({ r, events: events() },
+    { r: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "Plugin Failure: boom" }) });
+
+  // handler 抛出的异常的 name 是「AssertionError」加一个换行：不是断言异常，记 error；显示的类型名折成一行
+  const { deterministic, _snapshot, _restore } = await import("./deterministic.mjs");
+  const saved = _snapshot();
+  try {
+    deterministic(String.raw`^购物车数量是 (?<n>\d+)$`, () => { throw Object.assign(new Error("数量不符"), { name: "AssertionError\n" }); },
+      { description: "测试：确定性断言", example: "Then 购物车数量是 2", keywords: ["Then"] });
+    const got = await emitting(async () => runStep(await desktopSeam(fakeAgent().agent), "sc:0", step("Then", "购物车数量是 3"), 1, testSink));
+    assert.deepStrictEqual(got,
+      { returned: "error", events: stepEvents({ status: "error", errorType: "engine_error", message: "AssertionError: 数量不符" }) });
+  } finally {
+    _restore(saved);
+  }
 });
 
 // ---- scope 内 step 短路（ADR 0031 决定六 / 0028，对称 Nova test_run_step）----
@@ -1809,6 +1911,30 @@ test("设备上确定性 step 的 failed / error 产 evidence（acts 为空数�
         };
       assert.deepStrictEqual({ r, trace, events, files: runDirEntries(hook.runDir), evidence }, expected, text);
     }
+  } finally {
+    _restore(saved);
+  }
+});
+
+test("设备上判为 failed 的确定性 step：断言的说明折成一行，evidence 里的说明与 step_done 的相同", async () => {
+  const { runStep } = await importMod();
+  const { deterministic, _snapshot, _restore } = await import("./deterministic.mjs");
+  const saved = _snapshot();
+  deterministic("购物车数量是 (?<n>\\d+)", { webdriver: { uiKinds: ["web"], handler: (_c: unknown, { n }: Record<string, string>) => {
+    assert.equal(Number(n), 2, "购物车数量不对");
+  } } }, { description: "测试：设备断言", example: "Then 购物车数量是 2" });
+  try {
+    const trace: string[] = [];
+    const { seam, sink, events } = deviceSeam(trace);
+    const hook = evidenceHook(trace);
+    const r = await runStep(seam, "sc:0", step("Then", "购物车数量是 3"), 1, sink, hook);
+    const message = "购物车数量不对 3 !== 2";
+    assert.deepStrictEqual({ r, events, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
+      r: "failed",
+      events: stepEvents({ status: "failed", errorType: "assertion_failed", message, reportRefs: evidenceRefs(hook.runDir) }),
+      evidence: deviceEvidence("Then", "购物车数量是 3",
+        { status: "failed", message, step_kind: "deterministic", url: null, url_missing: "no_web_context", acts: [] }),
+    });
   } finally {
     _restore(saved);
   }

@@ -71,6 +71,7 @@ from gherkai_runtime.names import (  # noqa: F401
     task_def_name,
     timeout_scheduler_role_name,
     validate_device_farm_project_arn,
+    validate_prefix,
     validate_variant,
     worker_template_key,
     worker_variant_key,

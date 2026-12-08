@@ -8,8 +8,8 @@
 部署命令自己的解析链（provider 的 `_resolve_target`）解析一次，核前缀、region 与 profile 与测试里写出的、产生它的命令该解析出的值相同。
 环境变量 `AWS_RESOURCE_PREFIX` 与 `AWS_REGION` 设成另一套后端的值：照抄的命令少带定位的哪一项，解析出的就是另一套后端的那个值。
 
-部署命令一侧，产生说明的命令有几种给法：前缀、region、profile 都由选项给出；前缀带空格、profile 以连字符开头（照抄的命令写成
-`--profile=值`）；profile 取自环境变量 AWS_PROFILE（照抄的命令同样带上它）；只设了 SDK 自己读的 AWS_DEFAULT_PROFILE（profile 交给 SDK 的
+部署命令一侧，产生说明的命令有几种给法：前缀、region、profile 都由选项给出；profile 带空格（照抄的命令里经 shell 转义）；profile 以连字符
+开头（照抄的命令写成 `--profile=值`）；profile 取自环境变量 AWS_PROFILE（照抄的命令同样带上它）；只设了 SDK 自己读的 AWS_DEFAULT_PROFILE（profile 交给 SDK 的
 缺省，照抄的命令不带）。运行侧（submit、doctor、list-runs、settle-runs）请部署方去做的命令带运行侧解析出的前缀、region 与 profile；
 经命令行入口执行的运行侧命令另有一种给法，前缀、region 与 profile 只由项目配置文件给出，这时命令行原值是 None，照抄的命令里的值若取自
 命令行原值，解析出的就是别的值。
@@ -55,8 +55,11 @@ _DF_PROJECT = f"arn:aws:devicefarm:us-west-2:{ACCOUNT}:project:p-1"
 LOCATORS = [
     pytest.param("--prefix stage- --region eu-west-1 --profile ops", {}, ("stage-", "eu-west-1", "ops"),
                  "--prefix stage- --region eu-west-1 --profile ops", id="options"),
-    pytest.param("--prefix 'my stage-' --region eu-west-1 --profile=-odd", {}, ("my stage-", "eu-west-1", "-odd"),
-                 "--prefix 'my stage-' --region eu-west-1 --profile=-odd", id="quoted-and-dash"),
+    # 要转义的值与以连字符开头的值都放在 profile 上：前缀只许小写字母、数字与连字符，带空格的前缀在入口即被拒
+    pytest.param("--prefix stage- --region eu-west-1 --profile 'team dev'", {}, ("stage-", "eu-west-1", "team dev"),
+                 "--prefix stage- --region eu-west-1 --profile 'team dev'", id="quoted"),
+    pytest.param("--prefix stage- --region eu-west-1 --profile=-odd", {}, ("stage-", "eu-west-1", "-odd"),
+                 "--prefix stage- --region eu-west-1 --profile=-odd", id="dash"),
     pytest.param("--prefix=-x- --region eu-west-1", {"AWS_PROFILE": "envprof"}, ("-x-", "eu-west-1", "envprof"),
                  "--prefix=-x- --region eu-west-1 --profile envprof", id="profile-from-env"),
     # 只设 AWS_DEFAULT_PROFILE：profile 交给 SDK 的缺省，照抄的命令里没有 --profile；它指向一个存在的 profile，命令若带了 SDK 缺省的
@@ -86,7 +89,7 @@ RESOURCE_LOCATORS = [
 ]
 
 # 各前缀对应的 stack 名（VPC 取值那两句点名它）
-_STACK = {"stage-": "BackendStack-stage", "my stage-": "BackendStack-my stage", "-x-": "BackendStack--x",
+_STACK = {"stage-": "BackendStack-stage", "-x-": "BackendStack--x",
           "envpfx-": "BackendStack-envpfx"}
 
 
@@ -248,7 +251,8 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
                                                                                          shown):
     """push-worker --set-default 推送成功、在另一个引擎上没有读到有效登记：警告里那一行推送命令是 deploy 下的 push-worker，推的是
     另一个引擎上的同名 variant、不再设默认指针，带 `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile（命令里没有给
-    `--provider`）。variant 取 smoke，与 `_fill` 给占位 `<名>` 填的值不同：命令里的变体若是占位，解析出的就不是 smoke。整份输出逐字比。"""
+    `--provider`）。variant 取 smoke，与 `_fill` 给占位 `<名>` 填的值不同：命令里的变体若是占位，解析出的就不是 smoke。整份输出逐字比：
+    默认指针的改写与推上去的镜像在标准输出，警告与提交时怎样选用它在标准错误。"""
     prefix, region, _profile = where
     rig = DeployRig(release=RELEASE, container=_Engine())
     with mock_aws():
@@ -260,14 +264,14 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
     command = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine midscene --variant smoke"
     assert got == Exit(0, (
         "默认指针已设为 smoke（提交时不给 --worker-variant 即用它）\n"
-        "警告：没有读到 variant `smoke` 在 midscene 上的有效登记。\n"
-        f"     要在 midscene 上使用这个 variant，用 {command} 推送。\n"
         "\n"
         "✓ novaact / variant smoke\n"
         "  tag       smoke\n"
         f"  digest    {DIGEST}\n"
-        f"  revision  arn:aws:ecs:{region}:{ACCOUNT}:task-definition/{prefix}novaact-worker:2\n"
-        "提交时用 --worker-variant smoke\n"), "")
+        f"  revision  arn:aws:ecs:{region}:{ACCOUNT}:task-definition/{prefix}novaact-worker:2\n"), (
+        "警告：没有读到 variant `smoke` 在 midscene 上的有效登记。\n"
+        f"     要在 midscene 上使用这个 variant，用 {command} 推送。\n"
+        "提交时用 --worker-variant smoke\n"))
     assert rig.aws_built == [where[1:]]
     _assert_push(command, where, fills=[{"<镜像>": "acme-midscene:smoke"}],
                  expect=[("acme-midscene:smoke", "midscene", "smoke", False)])
@@ -277,7 +281,7 @@ def test_set_default_warning_gives_a_push_command_for_the_other_engine_on_the_sa
 def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                              where, shown):
     """push-worker 推送之后从模板注册 revision，模板里没有本引擎的 container：以退出码 2 结束，请部署方重新运行的是真部署，带
-    `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile。整份输出逐字比。"""
+    `--provider aws` 与这条 push-worker 解析出的前缀、region 与 profile。整份输出逐字比：说明在标准错误，标准输出为空。"""
     prefix, _region, _profile = where
     rig = DeployRig(release=RELEASE, container=_Engine())
     with mock_aws():
@@ -288,9 +292,9 @@ def test_push_into_a_template_without_the_container_gives_a_deploy_command_on_th
         got = rig.run(shlex.split(f"deploy push-worker {IMAGE} --engine novaact --variant smoke {locator}"))
     assert rig.aws_built == [where[1:]]
     command = f"gherkai deploy --provider aws {shown} …"
-    assert got == Exit(2, (
+    assert got == Exit(2, "", (
         f"模板 revision {arn} 里没有名为 'novaact-worker' 的 container——container 名是 RunTask 逐字匹配的硬契约。模板不该被手工改过；"
-        f"重新运行 `{command}` 让 stack 重建模板。\n"), "")
+        f"重新运行 `{command}` 让 stack 重建模板。\n"))
     _assert_deploy(command, where)
 
 
@@ -381,7 +385,8 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
     """开发版本的 deploy，cdk 成功之后的三步：跳过基础镜像同步的警告里推 base 的命令（引擎是读者填入的值）；默认指针读到不能用作
     variant 名的值时，警告里重设的命令是 push-worker 带 `--set-default`（引擎与变体是读者填入的值）；重派生读不到模板参数时，说明与
     收尾句里请部署方运行的是真部署。命令都带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile，填值的各组各解析一次。
-    整份输出逐字比：三步的说明在标准输出，cdk 之前的说明在标准错误。"""
+    整份输出逐字比：标准输出上没有做成的结果（重派生之前就结束了，默认指针也没有改动）；cdk 之前的说明、三步的警告、失败的说明与收尾句
+    依次在标准错误上。"""
     prefix, _region, _profile = where
     with mock_aws():
         aws = _seed(where)
@@ -393,7 +398,8 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     reset = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant <名> --set-default"
     deploy = f"gherkai deploy --provider aws {shown} …"
-    assert got == Exit(1, (
+    assert got == Exit(1, "", (
+        f"{_found(prefix)}"
         f"警告：CLI 版本 {DEV} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
         f"     dev 版要能运行：本地 build 一份镜像后 `{base}`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
         "`--worker-variant base`，或推那个同名 variant）。\n"
@@ -404,7 +410,7 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
         f"读不到 novaact 的 worker task-def 模板（SSM /{prefix}backend/worker-template/novaact）：这个参数由 stack 随 `gherkai deploy` "
         "的 cdk 事务写入。\n"
         f"出路：先运行 `{deploy}`（本 prefix 的后端可能还没部署，或上次部署用的 CLI 版本还没有 worker 镜像机制）。\n"
-        f"{_closing(deploy)}"), _found(prefix))
+        f"{_closing(deploy)}"))
     _assert_push(base, where, fills=[{"<镜像>": IMAGE, "<e>": "novaact"}, {"<镜像>": "acme-midscene:base", "<e>": "midscene"}],
                  expect=[(IMAGE, "novaact", "base", False), ("acme-midscene:base", "midscene", "base", False)])
     _assert_push(reset, where,
@@ -418,7 +424,8 @@ def test_dev_deploy_steps_give_push_reset_and_deploy_commands_on_the_same_backen
 def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                                  where, shown):
     """开发版本的 deploy 重派生一个记录着旧模板的 variant，当前模板里没有本引擎的 container、取不到 ECR 仓库：说明与收尾句里请部署方
-    重新运行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
+    重新运行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比：标准输出只有第 3 步做成的
+    结果（保留了默认指针），cdk 之前的说明、跳过同步的警告、失败的说明与收尾句在标准错误上。"""
     prefix, region, _profile = where
     with mock_aws():
         aws = _seed(where)
@@ -435,13 +442,13 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
     assert rig.aws_built == [where[1:]]
     base = f"gherkai deploy --provider aws push-worker {shown} <镜像> --engine <e> --variant base"
     deploy = f"gherkai deploy --provider aws {shown} …"
-    assert got == Exit(1, (
+    assert got == Exit(1, "已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n", (
+        f"{_found(prefix)}"
         f"警告：CLI 版本 {DEV} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
         f"     dev 版要能运行：本地 build 一份镜像后 `{base}`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
         "`--worker-variant base`，或推那个同名 variant）。\n"
-        "已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n"
         f"模板 revision {arn} 里没有名为 'novaact-worker' 的 container，取不到 ECR repo——重新运行 `{deploy}`。\n"
-        f"{_closing(deploy)}"), _found(prefix))
+        f"{_closing(deploy)}"))
     _assert_deploy(deploy, where)
 
 
@@ -449,7 +456,8 @@ def test_rederive_from_a_template_without_the_container_gives_a_deploy_command_o
 def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_the_same_backend(monkeypatch, locator, env,
                                                                                                where, shown):
     """纯发行版本的 deploy，机器上的容器引擎不可用：cdk 之前只警告，cdk 之后同步基础镜像要用它，以退出码 1 结束，收尾句里请部署方
-    重新执行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比。"""
+    重新执行的是真部署，带 `--provider aws` 与这次 deploy 解析出的前缀、region 与 profile。整份输出逐字比：说明都在标准错误上，标准
+    输出为空。"""
     prefix, _region, _profile = where
     with mock_aws():
         _seed(where)
@@ -458,17 +466,18 @@ def test_release_deploy_without_a_container_engine_gives_the_closing_command_on_
         got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
     assert rig.aws_built == [where[1:]]
     deploy = f"gherkai deploy --provider aws {shown} …"
-    assert got == Exit(1, f"docker 不可用\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_closing(deploy)}", (
+    assert got == Exit(1, "", (
         "警告：docker 不可用\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。\n"
-        f"{_found(prefix)}"))
+        f"{_found(prefix)}"
+        f"docker 不可用\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_closing(deploy)}"))
     _assert_deploy(deploy, where)
 
 
 @pytest.mark.parametrize("locator, env, where, shown", LOCATORS)
 def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(monkeypatch, locator, env, where, shown):
     """cdk 成功之后建 AWS 客户端失败、镜像步骤没有做：从命令行入口执行，退出码 1，收尾句里重新执行的命令带前端选中的 provider 名与这次
-    部署解析出的前缀、region 与 profile（命令里没有给 `--provider`）。整份输出逐字比：镜像步骤的说明在标准输出，deploy 在 cdk 之前的
-    说明在标准错误。"""
+    部署解析出的前缀、region 与 profile（命令里没有给 `--provider`）。整份输出逐字比：标准输出为空，deploy 在 cdk 之前的说明与镜像步骤
+    失败的说明依次在标准错误上。"""
     prefix, _region, _profile = where
 
     def no_clients(*, region, profile):
@@ -480,9 +489,9 @@ def test_deploy_steps_unfinished_sentence_names_the_provider_and_the_backend(mon
         rig = _front_rig(where)
         _set_env(monkeypatch, env)
         got = rig.run(shlex.split(f"deploy --vpc default {locator}"))
-    assert got == Exit(1, (
-        "连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
-        f"{_closing(deploy)}"), _found(prefix))
+    assert got == Exit(1, "", (
+        f"{_found(prefix)}连不上 AWS：凭证读不出\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
+        f"{_closing(deploy)}"))
     _assert_deploy(deploy, where)
 
 

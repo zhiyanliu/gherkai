@@ -965,16 +965,16 @@ def test_realaws_cleanup_skips_while_the_status_group_index_is_creating(aws):
     t_update = time.monotonic()
     before = _index_state(raw, table)
     ecs = HookedEcs(aws.ecs)  # noqa: F821
-    outcome, text = _cleanup(aws, NOW, ecs=ecs)  # noqa: F821
+    outcome, (out, err) = _cleanup(aws, NOW, ecs=ecs)  # noqa: F821
     after = _index_state(raw, table)
     valid = before["IndexStatus"] == "CREATING" and after["IndexStatus"] == "CREATING"
     still_active = cand in _revisions(aws, "novaact")  # noqa: F821
     record("index_creating_observation", nodeid=nodeid, before=before, after=after, valid=valid,
-           candidate_active=still_active, deregistered=ecs.deregistered, output=text,
+           candidate_active=still_active, deregistered=ecs.deregistered, out=out, err=err,
            deleted=list(outcome.deleted), kept=[list(k) for k in outcome.kept])
     if valid:
         assert still_active, outcome
-        assert "这次没有回收旧的 revision" in text and names.RUNS_STATUS_GROUP_GSI in text, text
+        assert "这次没有回收旧的 revision" in err and names.RUNS_STATUS_GROUP_GSI in err, err
         assert ecs.deregistered == []
 
     deadline = time.monotonic() + 1200
@@ -987,11 +987,11 @@ def test_realaws_cleanup_skips_while_the_status_group_index_is_creating(aws):
     record("index_became_active", nodeid=nodeid, seconds_after_update=round(time.monotonic() - t_update, 1),
            state=state)
     ecs2 = HookedEcs(aws.ecs)  # noqa: F821
-    outcome2, text2 = _cleanup(aws, NOW, ecs=ecs2)  # noqa: F821
+    outcome2, (out2, err2) = _cleanup(aws, NOW, ecs=ecs2)  # noqa: F821
     reclaimed = cand not in _revisions(aws, "novaact")  # noqa: F821
     record("index_active_pass", nodeid=nodeid, reclaimed=reclaimed, deleted=list(outcome2.deleted),
-           kept=[list(k) for k in outcome2.kept], output=text2)
-    assert reclaimed, (outcome2, text2)
+           kept=[list(k) for k in outcome2.kept], out=out2, err=err2)
+    assert reclaimed, (outcome2, out2, err2)
     if not valid:
         pytest.xfail(f"观察作废：pass 前后的索引状态不都是 CREATING（前 {before}，后 {after}）")
 
@@ -1004,12 +1004,12 @@ def test_realaws_cleanup_skips_when_the_runs_table_is_missing(aws):
     aws.ddb.disable_lazy()
     cand = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))  # noqa: F821
     ecs = HookedEcs(aws.ecs)  # noqa: F821
-    outcome, text = _cleanup(aws, NOW, ecs=ecs)  # noqa: F821
+    outcome, (out, err) = _cleanup(aws, NOW, ecs=ecs)  # noqa: F821
     still_active = cand in _revisions(aws, "novaact")  # noqa: F821
     record("table_missing_observation", nodeid="b:table-missing", candidate_active=still_active,
-           deregistered=ecs.deregistered, output=text, kept=[list(k) for k in outcome.kept])
+           deregistered=ecs.deregistered, out=out, err=err, kept=[list(k) for k in outcome.kept])
     assert still_active and outcome.deleted == ()
-    assert "这次没有回收旧的 revision" in text, text
+    assert "这次没有回收旧的 revision" in err, err
     assert ecs.deregistered == []
 
 

@@ -39,6 +39,8 @@ from gherkai_deploy_aws import names
     "run_timer_schedule_name",
     "timeout_scheduler_role_name",
     "prefix_max_len",
+    # 前缀的取值规则（ADR 0033「命名」节）：部署命令的入口与 stack 的合成期调的是同一个判定
+    "validate_prefix",
     # kicker 的流过滤按 runs 表的条目与状态分组匹配（ADR 0033 资源清单 13.）：stack 写过滤用的是同一批
     "RUNS_ITEM_TYPE_ATTR",
     "RUNS_STATE_ITEM",

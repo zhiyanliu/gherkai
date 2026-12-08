@@ -169,9 +169,40 @@ def prefix_max_len() -> int:
     其余带 prefix 的名字都更宽，上限较紧的几个：Lambda `{prefix}exit-observer` 容 51、EventBridge 规则 `{prefix}ecs-stopped`
     容 53、桶 `{prefix}artifacts` 容 54、schedule group `{prefix}schedules` 按 64 个字符计容 55（ADR 0033「命名」节护栏）；部署
     模板里全部带 prefix 的名字与各自的上限由部署包的合成测试逐个核对。一次性触发的名字不带 prefix、长度固定，不参与这条上限。
-    上限由公式推出、不写死，基名改动时随之变化；stack 在合成期据此校验 prefix，部署命令的 `--prefix` 帮助文字也引用它。
+    上限由公式推出、不写死，基名改动时随之变化；prefix 的取值规则（`validate_prefix`）据此核长度，部署命令的 `--prefix` 帮助文字
+    也引用它。
     """
     return IAM_ROLE_NAME_MAX_LEN - len(BASE_TIMEOUT_SCHEDULER_ROLE)
+
+
+# prefix 允许的字符（ADR 0033「命名」节「prefix 的取值规则」条）：stack 名（`BackendStack-<去掉末尾连字符的 prefix>`）只收字母、数字与
+# 连字符，桶名与 ECR 仓库名不收大写，所以只许小写字母、数字与连字符。写成 ASCII 区间、不用 `\d` 一类：那会放进别的书写系统的数字。
+_PREFIX_CHAR_RE = re.compile(r"[a-z0-9-]")
+
+
+def validate_prefix(prefix: str) -> str:
+    """部署前缀的取值规则（ADR 0033「命名」节「prefix 的取值规则」条），**两侧共用的唯一一处判定**：合格即原样返回；否则抛
+    `ValueError`，消息给使用者看。
+
+    字符与长度一起核：只许小写字母、数字与连字符，长度不超过 `prefix_max_len()`；两项都不合时一句里都说。说明点出这个前缀、它不合
+    规则之处（不允许的字符逐个列出，按首次出现的先后；超长时给上限、当前长度与起约束的 IAM 角色名）与规则本身，以「前缀 <值>」开头、
+    不写它取自哪一层：来源由调用方在自己的句子里交代。用到前缀的部署命令与运行侧的云端命令在入口、发出任何 AWS 请求之前调它；stack
+    在合成期调它，那一处只为绕过命令直接合成的情形而设。值经 repr 写出，带换行与控制字符的前缀在说明里仍是一行。
+    """
+    problems: list[str] = []
+    bad = list(dict.fromkeys(c for c in prefix if _PREFIX_CHAR_RE.fullmatch(c) is None))
+    if not prefix:
+        problems.append("为空")
+    if bad:
+        problems.append("含不允许的字符 " + "、".join(repr(c) for c in bad))
+    limit = prefix_max_len()
+    if len(prefix) > limit:
+        role = timeout_scheduler_role_name(prefix)
+        problems.append(f"有 {len(prefix)} 个字符，超过上限 {limit}：部署要建的 IAM 角色 {role!r} 由前缀加固定后缀组成，长度为 "
+                        f"{len(role)} 个字符，AWS 规定 IAM 角色名不能超过 {IAM_ROLE_NAME_MAX_LEN} 个字符")
+    if not problems:
+        return prefix
+    raise ValueError(f"前缀 {prefix!r} {'，且'.join(problems)}。前缀只许小写字母、数字与连字符，至多 {limit} 个字符。")
 
 
 def ssm_path(prefix: str, key: str) -> str:

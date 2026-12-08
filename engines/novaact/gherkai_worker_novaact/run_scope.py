@@ -49,6 +49,7 @@ import re
 import signal
 import sys
 import threading
+from typing import Literal
 
 from nova_act import NovaAct, BOOL_SCHEMA, Workflow
 from bedrock_agentcore.tools.browser_client import BrowserClient  # 会话的 Start / Stop 由 worker 自己持有（ADR 0028「会话泄漏防护」）
@@ -69,7 +70,7 @@ from gherkai_worker_novaact.lib import tunnel_warmup as _warmup
 from gherkai_worker_novaact.lib.constants import (
     EXTRA_HTTP_HEADERS_ENV, INCOMPLETE_DEFINITION_MESSAGE, SESSION_WARMUP_KEY, SESSION_WARMUP_URL_ENV,
 )
-from gherkai_worker_novaact.lib.redact import redact_secrets  # 凭据脱敏（ADR 0035 决策 5）：截断前先脱敏；本模块的两个 stderr 出口（log 与未捕获异常的钩子）写出前经它，上传器的出口在 lib/artifact_upload
+from gherkai_worker_novaact.lib.redact import redact_secrets  # 凭据脱敏（ADR 0035 决策 5）：一行化之前先对整段原文脱敏；本模块的两个 stderr 出口（log 与未捕获异常的钩子）写出前经它，上传器的出口在 lib/artifact_upload
 from gherkai_worker_novaact.lib.job_source import JobSource  # job 入口（同上）
 from gherkai_worker_novaact.lib.precheck import WORKER_PROTOCOL_VERSION, Refusal, precheck_job  # worker 协议版本与建会话前的自检（ADR 0024、0049 决策 7）
 from gherkai_worker_novaact.lib.artifact_upload import ArtifactUploader  # 产物 S3 上传（ADR 0029；无落点 env 时 no-op 报 file://）
@@ -499,8 +500,8 @@ def _run_step(nova, scenario_id: str, step: dict, votes_n: int, sink: EventSink,
         try:
             hit = _deterministic.match(text, keyword)
         except (_deterministic.DeterministicKeywordMismatch, _deterministic.DeterministicConflict) as reg_err:
-            # 关键字不符与命中多条都是注册表层面的写法 / 配置错误：直接记 engine_error；消息走与其它失败同一条
-            # 有界归一化（一行、封顶）但不带异常类型名（类型名是内部指代，ADR 0039）。与 Midscene 侧一致。
+            # 关键字不符与命中多条都是注册表层面的写法 / 配置错误：直接记 engine_error；消息与异常文本的失败原因同一种
+            # 取法（首个非空行、封顶 300 个码点）但不带异常类型名（类型名是内部指代，ADR 0039）。与 Midscene 侧一致。
             sink.emit({"type": "step_done", "scenarioId": scenario_id, "stepIndex": idx,
                        "status": "error", "errorType": "engine_error", "message": _one_line(str(reg_err))})
             return "error"
@@ -525,10 +526,12 @@ def _run_step(nova, scenario_id: str, step: dict, votes_n: int, sink: EventSink,
                         f"确定性 handler 不能是 async（Nova 引擎同步执行）：{getattr(handler, '__name__', handler)!r}"
                     )
             except AssertionError as ae:
+                # 断言的说明整段都是判定的原因（expect 的实际值、调用记录在首行之后）：取全部行折成一行、不按码点截断，长度只受
+                # 事件说明的上限约束（EventSink.emit 处理）；处理之后为空串时用 worker 自己的一句（ADR 0042 决策一「一行化规则」取行表）
                 sink.emit({
                     "type": "step_done", "scenarioId": scenario_id, "stepIndex": idx,
                     "status": "failed", "errorType": "assertion_failed",
-                    "message": str(ae) or f"确定性断言未过：{text}",
+                    "message": _one_line(str(ae), None, lines="all") or f"确定性断言未过：{text}",
                 })
                 return "failed"
             sink.emit({"type": "step_done", "scenarioId": scenario_id, "stepIndex": idx, "status": "passed"})
@@ -1126,10 +1129,16 @@ def _error_text(e: BaseException) -> str:
     反馈链接），整段进 message 会把 run 文本 / explain / jobs json 的「原因」撑成十几行——实际运行暴露。SDK 异常带
     `.message`（一句可读的错误说明），按 `_one_line` 处理后不是空串时取它，否则取 str() 按同一规则压成的一行。message 是一句原因、
     不是堆栈，完整对象在 worker 日志里。
+
+    类名可以带空白与换行（用 type() 建的异常类），拼进前缀之前同样按一行化规则取全部行、不截断地折成一行；折成空串时按没有类型
+    处理：只留信息，信息也为空时写 `Error`（与 Midscene 的 errorText 同一规则）。这里只处理显示的文字，异常分类照旧按异常本身判断。
     """
     msg = getattr(e, "message", None)
     first = (_one_line(msg) if isinstance(msg, str) else "") or _one_line(str(e))
-    return f"{type(e).__name__}: {first}" if first else type(e).__name__
+    name = _one_line(type(e).__name__, None, lines="all")
+    if not name:
+        return first or "Error"
+    return f"{name}: {first}" if first else name
 
 
 # 一行化规则的空白字符集 W（ADR 0042 决策一「一行化规则」）：Python isspace 集合与 JS `\s` 集合之并，与 Midscene
@@ -1141,16 +1150,25 @@ _ONE_LINE_W_RUN = re.compile(_ONE_LINE_W + "+")
 _ONE_LINE_W_ONLY = re.compile(_ONE_LINE_W + "*")
 
 
-def _one_line(text: str, limit: int = 300) -> str:
-    """多行文本 → 一行有界原因；`_error_text` 与注册表层面的 error 消息共用（ADR 0042 决策一「一行化规则」四步）。
+def _one_line(text: str, limit: int | None = 300, *, lines: Literal["first", "all"] = "first") -> str:
+    """多行文本 → 一行原因；`_error_text`、注册表层面的 error 消息与确定性断言的说明共用（ADR 0042 决策一「一行化规则」四步）。
 
-    分行只认 CR、LF 与 CRLF；取首个含 W 以外字符的行，没有则为空串；行内 W 的连续段折成一个空格、只去首尾的空格；
-    先脱敏再按码点取前 `limit` 个，截断恰在词间空格之后时去掉末尾的空格。
+    先对整段原文脱敏；分行只认 CR、LF 与 CRLF，`lines="first"` 取首个含 W 以外字符的行（没有则为空串），`lines="all"` 不切分、
+    整段进下一步；W 的连续段折成一个空格、只去首尾的空格；`limit` 为 None 时不截断，否则按码点取前 `limit` 个，截断恰在词间空格
+    之后时去掉末尾的空格。
     """
-    first = next((ln for ln in _ONE_LINE_BREAK.split(text) if not _ONE_LINE_W_ONLY.fullmatch(ln)), "")
-    first = redact_secrets(_ONE_LINE_W_RUN.sub(" ", first).strip(" "))  # 先脱敏再截断：截在 userinfo 中间会丢掉 `@`、让出口处的规则失效（ADR 0035 决策 5）
-    first = first[:limit]
-    return first[:-1] if first.endswith(" ") else first
+    # 脱敏在分行、折叠与截断之前：W 里有脱敏停止字符之外的字符（U+0085、U+FEFF 等），先折叠时它们变成空格、令牌的后半段露在
+    # 外面；截在 userinfo 中间会丢掉 `@`、让出口处的规则失效（ADR 0042 决策一「一行化规则」第 1 步，ADR 0035 决策 5）
+    text = redact_secrets(text)
+    if lines == "all":
+        picked = text
+    else:
+        picked = next((ln for ln in _ONE_LINE_BREAK.split(text) if not _ONE_LINE_W_ONLY.fullmatch(ln)), "")
+    out = _ONE_LINE_W_RUN.sub(" ", picked).strip(" ")
+    if limit is None:
+        return out
+    out = out[:limit]
+    return out[:-1] if out.endswith(" ") else out
 
 
 def _classify_act_error(e: BaseException) -> str:

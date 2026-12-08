@@ -2218,7 +2218,9 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
     读到文件结束即不建 run。回报读不出（`handoff.HandoffUnreadable`）时以退出码 2 结束，说明是哪一种、run 可能已经建立，请先确认再决定
     是否重新提交（ADR 0037 决策 7「标准 JSON」条）。从启动到开始写出 run 标识之间被 Ctrl-C 打断时以 130 结束并说明（后台推进进程在另一个
     会话里，收不到终端的信号），标准输出不输出；关闭标准输入在说明之前。中断落在收到「建成」的回报之后时，说明 run 已经提交、给出查进度的命令，
-    与云端 submit 建 run 之后被中断的说法同型。开始写出 run 标识之后到达的 Ctrl-C 不改变结果（`_ignore_interrupts_from_here`）。
+    与云端 submit 建 run 之后被中断的说法同型；带隧道时这一句之前给出公网地址那一行，已经给出的不重复（以 0 结束与被打断都恰好一次，
+    ADR 0035 决策 3「隧道的说明只看 `submit` 知不知道后台进程手里有这个 run」一条）。读回报或解回报的途中被打断时 submit 无从知道
+    后台推进进程手里有没有 run，只说已停止等待提交结果。开始写出 run 标识之后到达的 Ctrl-C 不改变结果（`_ignore_interrupts_from_here`）。
     """
     region, profile = identity
     payload = handoff.encode_advancer_input(handoff.AdvancerInput(
@@ -2228,6 +2230,7 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
     list_cmd = _list_runs_cmd(report_dir=prepped.report_root)  # 提示里的路径取前置检查里解析之后的那一个
     owned: list[int] = []
     report: "handoff.AdvancerReport | None" = None
+    url_noted = False  # 公网地址那一行是否已经给出
     try:
         try:
             stdin_w, report_r = _start_background("_reconcile", owned=owned)
@@ -2257,7 +2260,10 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
             _progress(report.message)  # 后台推进进程给出的整句（起隧道失败、建 run 失败），原样输出
             return report.exit_code
         if report.public_url is not None:
-            _progress(_tunnel_established_line(args.expose_local, report.public_url))
+            # 给出这一行与记下它已经给出之间不被中断隔开：被打断的出口据 url_noted 补上或不重复
+            with _sigint_deferred():
+                _progress(_tunnel_established_line(args.expose_local, report.public_url))
+                url_noted = True
         _progress(f"已提交（本机后台推进中）。查进度：{_status_cmd(report.run_id, report_dir=prepped.report_root)}")
         _ignore_interrupts_from_here()  # 之后到返回之间没有非零的出口
         print(report.run_id)
@@ -2265,7 +2271,11 @@ def _submit_local(args, prepped: Prepared, jobs, *, identity: "tuple[str | None,
     except KeyboardInterrupt:
         _close_owned(owned)
         if report is not None and report.exit_code == 0 and report.run_id:
-            # 已经收到「建成」的回报：run 已经提交，与云端 submit 建 run 之后被中断同一句
+            # 已经收到「建成」的回报：run 已经提交，与云端 submit 建 run 之后被中断同一句。后台推进进程手里有这个 run、持有隧道，
+            # 带隧道时这一句之前给出公网地址那一行，已经给出的不重复（ADR 0035 决策 3「隧道的说明只看 `submit` 知不知道后台进程手里有
+            # 这个 run」一条）
+            if report.public_url is not None and not url_noted:
+                _progress(_tunnel_established_line(args.expose_local, report.public_url))
             _progress(f"run {report.run_id} 已经提交，提交命令随后被中断。"
                       f"查进度：{_status_cmd(report.run_id, report_dir=prepped.report_root)}")
         else:
@@ -2327,6 +2337,43 @@ def _cloud_target(args) -> "compose.CloudTarget | int":
             raise
         _progress(_AWS_IDENTITY_UNAVAILABLE.format(e=e))
         return 2
+
+
+# 用到部署前缀的云端命令（ADR 0033「命名」节「prefix 的取值规则」条下「在哪些入口核、拒绝时怎样」）：用到报告前缀的五条，另加云端的
+# list-runs
+_DEPLOYMENT_PREFIX_COMMANDS = ("submit", "status", "explain", "settle-runs", "list-runs", "doctor")
+# 部署前缀取自哪一层的说法（层次与顺序见 ADR 0053 决策 2）；配置文件那一层另点名文件
+_PREFIX_ORIGINS = {compose.PrefixSource.OPTION: "--prefix", compose.PrefixSource.ENVIRONMENT: "环境变量 AWS_RESOURCE_PREFIX",
+                   compose.PrefixSource.DEFAULT: f"缺省值 {_names.DEFAULT_PREFIX}"}
+
+
+def _deployment_prefix_gate(args) -> int | None:
+    """云端命令的部署前缀不合取值规则时在入口以退出码 2 结束（ADR 0033「命名」节「prefix 的取值规则」条）：前缀经
+    `compose.resolve_prefix` 取得（与 `compose.resolve_cloud_target` 同一处取值顺序，配置文件层取自 `_config_layers`），经
+    `names.validate_prefix` 判定（部署一侧用同一个函数）。不合规则的前缀下没有后端：部署只接受合规则的前缀。
+
+    这是入参校验的一部分，只看字符串、不读 AWS，排在任何云端读之前（含云端后端接口版本的比对）：`main` 在合并配置之后、分派之前调用，
+    `status --wait` 与 `settle-runs` 因此在装中断处理器之前就结束，`doctor` 不出检查项（与别的入参错误同一处理，ADR 0041 决策四）。
+    适用的命令与云端判据同 `_reserved_report_prefix_gate`，另加云端的 `list-runs`（它用部署前缀、不用报告前缀）。本机后端的命令不在
+    此列，[cloud] 节在本机后端下不生效。通过返回 None。"""
+    if args.command not in _DEPLOYMENT_PREFIX_COMMANDS or not _uses_cloud_backend(args):
+        return None
+    prefix, source = compose.resolve_prefix(args.prefix, config_prefix=_config_layers(args)["config_prefix"])
+    try:
+        _names.validate_prefix(prefix)
+    except ValueError as e:
+        _progress(_deployment_prefix_message(args, source, e))
+        return 2
+    return None
+
+
+def _deployment_prefix_message(args, source: "compose.PrefixSource", error: ValueError) -> str:
+    """部署前缀不合规则时的一句：点名这个前缀取自哪一层，接判定给出的说明（前缀本身、不合之处与规则），再说怎么办。"""
+    if source is compose.PrefixSource.CONFIG_FILE:
+        origin = f"配置文件 {args.project_config.path} 的 [cloud] prefix"
+    else:
+        origin = _PREFIX_ORIGINS[source]
+    return f"{origin} 给出的部署前缀不能用：{error}请改用部署这套云端后端时所用的前缀后重新执行。"
 
 
 # 用到报告前缀的云端命令（ADR 0033「资源清单」3.「报告前缀不与这两个保留前缀重叠」）：云端的 list-runs 不用报告前缀、照旧忽略这个
@@ -2547,9 +2594,12 @@ _DAEMON_GONE_BEFORE_SUBMIT = "持有隧道的本机后台进程退出了，没�
 @contextlib.contextmanager
 def _sigint_deferred():
     """块内到达的 SIGINT 推迟到块结束之后，再按原来的处置处理（缺省即抛 KeyboardInterrupt）：块里的一步与记下它结果的那一句之间
-    不被中断隔开。只有云端 submit 交出 run 的标识时用它：中断落在写进守护进程与记下「交成了」之间时，说明会把已经交成的说成隧道已随
-    中断关闭。块结束时恢复原处置，期间到达过 SIGINT 即再发一次给本进程：块里抛出的异常这时会被随之抛出的 KeyboardInterrupt 取代，要
-    保留的结果在块内记下。不在主线程（不能改信号处置）时照常执行、不推迟。块里只放不会久等的一步：推迟期间 Ctrl-C 不起作用。
+    不被中断隔开。两种 submit 给出隧道仍在用的几句时用它（ADR 0035 决策 3「隧道的说明只看 `submit` 知不知道后台进程手里有这个 run」
+    一条）：云端把交出 run 的标识、记下交没交成与交成时的这几句放在一块里，中断落在写进守护进程与记下「交成了」之间时，说明会把已经
+    交成的说成隧道已随中断关闭，落在这几句之间时会缺掉其中几句；本机把公网地址那一行与记下它已经给出放在一块里，被打断的出口据此补上
+    还没给出的、不重复已经给出的，也不留下只写出半截的一行。块结束时恢复原处置，期间到达过 SIGINT 即再发一次给本进程：块里抛出的异常这时
+    会被随之抛出的 KeyboardInterrupt 取代，要保留的结果在块内记下。不在主线程（不能改信号处置）时照常执行、不推迟。块里只放不会久等的
+    一步：推迟期间 Ctrl-C 不起作用。
 
     这几个命令不用它：前台 `run`、`settle-runs` 与等待中的 `status --wait`（后两个在两个后端都是）整个命令期间只用只记标志的处理器
     （`_InterruptState`），在各步之间看标志（ADR 0054 决策三「建 run 不被中断打断」、决策八「中断」）。接住 KeyboardInterrupt 的一方分不清
@@ -2573,7 +2623,8 @@ def _cloud_submit_interrupted(stage: str, run_id: "str | None", *, target: "comp
     """云端 submit 在交接期间被 Ctrl-C 打断时的一句（ADR 0035 决策 3「云端 `submit`」），按建 run 进行到哪一步分三种说法：
     `before`（还没有开始建 run）、`creating`（中断落在建 run 里面：建 run 是数次网络往返，记录可能已经写下、也可能没有）、
     `created`（建 run 已经返回）。`tunnel_lost`：带隧道、且守护进程没有确认收到 run 的标识——它的标准输入随中断关闭，它随之关闭会话。
-    隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。
+    隧道那半句只说隧道已不再可用，不说原因与时刻：守护进程可能在中断之前已经退出，它关闭会话也可能在 submit 退出之后才完成。守护进程
+    确认收到了标识时这一句不提隧道：隧道仍在用的几句在交接的那一段里已经给出（`_submit_cloud`）。
     给出的命令是按 run 标识查看的 `status`（`_status_cmd`），按这次提交解析出的云端目标定位，另带这次提交的报告前缀 `report_dir`。
     `creating` 与建 run 结果不确定（`_cloud_create_uncertain`）是同一种不确定，同一条命令、同一种结构：先查看，过几秒仍查不到这个 run
     再重新提交（`_RESUBMIT_IF_STILL_ABSENT`），命令之后的提醒同出自 `_reminder_without_profile`。这时 run 标识已知，`status` 按标识
@@ -2717,7 +2768,9 @@ def _submit_cloud(args, prepped: Prepared) -> int:
     之前查一次它还在不在，不在即不建 run、退出码 2；建 run 失败时先关闭它的标准输入、等它关闭会话退出（等待有时限）再报错、退出码 2。
     建 run 之后交不出 run 的标识（守护进程这时才没了）照常输出 run 标识、退出码 0，另说明隧道已不再可用。从启动守护进程到开始写出
     run 标识之间被 Ctrl-C 打断以 130 结束，按建 run 进行到哪一步说明（`_cloud_submit_interrupted`），标准输出不输出；开始写出 run 标识
-    之后到达的 Ctrl-C 不改变结果（`_ignore_interrupts_from_here`）。
+    之后到达的 Ctrl-C 不改变结果（`_ignore_interrupts_from_here`）。隧道仍在用的几句（公网地址那一行、持有说明与保持开机联网）只看守护
+    进程收没收到 run 的标识：收到了，以 0 结束与被 Ctrl-C 打断都恰好给出一次，被打断时在中断那一句之前（ADR 0035 决策 3「隧道的说明只看
+    `submit` 知不知道后台进程手里有这个 run」一条）。
 
     冷启动由 kicker Lambda 做：create_run 写 definition（INSERT）→ runs 表 Stream 触发 kicker → tick 起首批 →
     events Stream → reconciler 接管（补起后续、写下各 job 的终态）。submit 只写 runs 表、不起 task、没有 ECS 写或执行权限——机器权限收窄到只剩
@@ -2849,14 +2902,16 @@ def _submit_cloud(args, prepped: Prepared) -> int:
         if channel is None:
             _progress(f"已提交到云端（提交记录已落库，云端已接管推进，可关机）。查进度：{status_cmd}")
         else:
-            # 写进守护进程与记下交没交成之间不被中断隔开：中断的说明据 handed 判断隧道还在不在
+            # 写进守护进程、记下交没交成、交成时给出隧道仍在用的几句，其间不被中断隔开（ADR 0035 决策 3「隧道的说明只看 `submit` 知不知道
+            # 后台进程手里有这个 run」一条）：中断的说明据 handed 判断隧道还在不在；handed 为真时这几句已经给出，被打断的出口不再给
             with _sigint_deferred():
                 handed = channel.hand_over(run_id)
-            if handed:
-                _progress(_tunnel_established_line(args.expose_local, channel.public_url))
-                _progress(f"隧道由本机的后台进程持有（日志 {handoff.watch_log_path(run_id)}），它在 run 结束时关闭隧道。"
-                          "注意：本机需保持开机联网直到 run 终态——关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败告终。")
-            else:
+                if handed:
+                    _progress(_tunnel_established_line(args.expose_local, channel.public_url))
+                    _progress(f"隧道由本机的后台进程持有（日志 {handoff.watch_log_path(run_id)}），它在 run 结束时关闭隧道。"
+                              "注意：本机需保持开机联网直到 run 终态——关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败"
+                              "告终。")
+            if not handed:
                 # 查过之后守护进程才没了：run 已经建成、由云端推进，与守护进程在 submit 退出之后才没了是同一种情形
                 _progress(f"run {run_id} 已经提交，但持有隧道的本机后台进程已经退出（它退出之前如果有输出，原因在上面），"
                           "隧道已不再可用：这个 run 里要访问被测应用的 job 会失败。处理好原因之后请重新提交。")
@@ -4053,8 +4108,8 @@ def _with_device_console_hint(errors: "Mapping[str, str]", needing, *, claimed_w
     会话只能从事件流取）凡是这次没有取到会话记录的（不补取，或补取而没有读到），都接 `_DEVICE_SESSIONS_UNCONFIRMED`；唯一的例外是确知
     已过事件保留期的（`expired`，认领时刻读得出、现在不早于认领时刻加保留期）：保留期远长于远程访问会话从创建起至多 150 分钟的时长
     上限，那样的会话早已停下。接不接只取决于会话是否已经停止知道不知道，不看原因是哪一句：协议版本不同、认领时刻读不出、没有事件流记录、
-    读不到表或库、意外出错、没有读到这个 job 的事件、读到的事件里没有会话记录，都按这一条。有判定明细的 job 会话取自明细，桌面 job 的
-    浏览器会话不在设备控制台，都原样返回。
+    云端找不到 events 表、读不到表或库、意外出错、没有读到这个 job 的事件、读到的事件里没有会话记录，都按这一条。有判定明细的 job
+    会话取自明细，桌面 job 的浏览器会话不在设备控制台，都原样返回。
 
     要取会话的 job 在 `errors` 里有原因，恰是因为这次没有取到它的会话记录：读到了会话记录的不进 `errors`（`_read_events_and_recover`
     只在没有读到会话记录时给它原因，不补取时每个 job 都没有取到），所以按 `errors` 的键接，不另看补取的结果。`needing` 是要补取的各
@@ -4284,11 +4339,12 @@ def _cmd_explain(args) -> int:
         _progress(_definition_missing_message(args.run_id, backend))
         return 2
     def recover(scope_ids):
-        # 补取是附加视图，读不到只落到 aborted_hint 的原因，不让 explain 失败。原因的分法与云端一支相同：读不到库（库文件损坏、
-        # 打不开、没有读权限，sqlite3 与文件系统的错误）时句末带上重新执行 explain；意外出错（其余异常，产品自身的缺陷）时不带，
-        # 重新执行仍是同一结果（ADR 0042 决策七「explain 的用法」）。库里不合协议的行不抛出：读端在那一行截断、交出截断记录。库以只读
-        # 方式打开、不建表（`compose.build_local_event_log`），库文件损坏或读不了在读取时抛出；库里还没有表时按没有事件读。库文件不在时
-        # 只陈述它不在、不推断来由：建 run 的进程在认领第一个 job 之前就建好这个库，要补取的 job 都认领过
+        # 补取是附加视图，读不到只落到 aborted_hint 的原因，不让 explain 失败。原因的分法与云端一支相同，分三类（ADR 0042 决策七
+        # 「explain 的用法」）：找不到存放事件的地方（run 目录里没有库文件）只陈述它不在、不推断来由，也不带重新执行：建 run 的进程在
+        # 认领第一个 job 之前就建好这个库，要补取的 job 都认领过；读不到库（库文件损坏、打不开、没有读权限，sqlite3 与文件系统的错误）时
+        # 句末带上重新执行 explain；意外出错（其余异常，产品自身的缺陷）时不带，重新执行仍是同一结果。库里不合协议的行不抛出：读端在那一行
+        # 截断、交出截断记录。库以只读方式打开、不建表（`compose.build_local_event_log`），库文件损坏或读不了在读取时抛出；库里还没有表时
+        # 按没有事件读
         try:
             log = compose.build_local_event_log(report_root, args.run_id)
             if log is None:
@@ -4365,20 +4421,28 @@ def _explain_cloud(args) -> int:
         return 2
     def recover(scope_ids):
         # 云端的事件流在 events 表：按 run 与需要补取的 scope 点查（dynamodb:Query）。表名按 --prefix 推导、与部署侧同一命名真源
-        # （ADR 0033「命名：资源名由一个前缀推出」一节），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：缺权限、表不可达、
-        # 读取时意外出错一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败。逐个 scope 的查询中途失败时整次读取
-        # 作废（`_explain_recover`）。原因的分法与本机一支相同：不可达或缺权限（botocore 的错误）时句末带上重新执行 explain；意外出错
-        # （其余异常，产品自身的缺陷，如平台写的退出条目解不出）时不带，重新执行仍得到同一结果。worker 写的不合协议的条目不抛出：读端
-        # 在那一条截断、交出截断记录
+        # （ADR 0033「命名：资源名由一个前缀推出」一节），explain 不另收 --events-table（同 submit，见解析器处的注）。补取是附加视图：找不到表、
+        # 缺权限、表不可达、读取时意外出错一律只归到 aborted_hint 的原因，与本机分支同一口径，不让 explain 因此失败。逐个 scope 的查询中途
+        # 失败时整次读取作废（`_explain_recover`）。原因的分法与本机一支相同，分三类（ADR 0042 决策七「explain 的用法」）：服务回答找不到
+        # events 表（`ResourceNotFoundException`，归类与处置方读写记录时同一处，`settle.record_access_failure`）只陈述没有找到这张表与它由
+        # 前缀拼出的名字：这个错误码分不出表是不存在、正在建立还是正在删除，查网络、凭证与权限或重新执行都找不到原因；别的 botocore 错误
+        # （不可达或缺权限）句末带上重新执行 explain；意外出错（其余异常，产品自身的缺陷，如平台写的退出条目解不出）时不带，重新执行仍得到
+        # 同一结果。worker 写的不合协议的条目不抛出：读端在那一条截断、交出截断记录
+        from gherkai_runtime import settle
+
         try:
             log = compose.build_cloud_event_log(events_table=target.events_table, run_id=args.run_id, scope_ids=scope_ids,
                                                 region=target.region, profile=target.profile)
             return log.records(), None
         except Exception as e:
-            if compose.is_botocore_error(e):
-                return None, (f"云端事件流记录读取失败（events 表 {target.events_table} 不可达或缺读权限）：{e}。"
-                              "排除网络、凭证与权限问题之后重新执行 explain")
-            return None, f"云端 events 表 {target.events_table} 里的{_recovery_defect(e)}"
+            if not compose.is_botocore_error(e):
+                return None, f"云端 events 表 {target.events_table} 里的{_recovery_defect(e)}"
+            failure = settle.record_access_failure(e)
+            if failure is not None and failure.category is settle.RecordFailure.RESOURCE_MISSING:
+                return None, ("云端没有找到"
+                              f"{compose.resource_named_from_prefix(compose.EVENTS_TABLE_KIND, target.events_table, target.prefix)}")
+            return None, (f"云端事件流记录读取失败（events 表 {target.events_table} 不可达或缺读权限）：{e}。"
+                          "排除网络、凭证与权限问题之后重新执行 explain")
 
     from gherkai_core.adapters.event_log.ddb import EVENTS_TTL_S
 
@@ -5263,7 +5327,11 @@ def main(argv: list[str] | None = None) -> int:
     # run 缺少 features：配置文件给出云端后端时留给 _cmd_run 入口先指向 submit，其余情形在这里照参数解析的惯例报出、以退出码 2 结束。
     if args.command == "run" and not args.features and args.backend != "cloud":
         parser.run_parser.error("the following arguments are required: features")
-    # 云端的报告前缀与产物桶的保留前缀重叠：入参校验，先于任何云端读（ADR 0033「资源清单」3.）
+    # 云端命令的部署前缀不合取值规则，与云端的报告前缀和产物桶的保留前缀重叠：都是入参校验，先于任何云端读（ADR 0033「命名」节
+    # 「prefix 的取值规则」条、「资源清单」3.）
+    bad = _deployment_prefix_gate(args)
+    if bad is not None:
+        return bad
     bad = _reserved_report_prefix_gate(args)
     if bad is not None:
         return bad

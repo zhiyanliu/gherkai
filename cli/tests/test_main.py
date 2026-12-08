@@ -8662,6 +8662,96 @@ def test_explain_cloud_read_failure_gives_every_job_of_the_read_the_same_reason(
                               scenarios=_unrecorded_scenarios_json())]}, "")
 
 
+@pytest.mark.parametrize("kind", ["device", "desktop"])
+def test_explain_cloud_says_only_that_the_events_table_was_not_found(monkeypatch, kind):
+    """服务回答找不到 events 表（Query 得到 ResourceNotFoundException：表从未建立、正在建立与正在删除都回这个错误码）：执行中被结束、
+    没有判定明细的 job 的原因只说没有找到这张表与它由前缀拼出的名字，不叫人查网络、凭证与权限，也不带重新执行 explain；explain 仍以 0
+    结束、标准错误为空，--json 与文本给同一句。设备 job（带认领时刻、没过保留期）在原因之后接设备控制台那一句，桌面 job 的浏览器会话
+    不在设备控制台、不接。经真实的 `DdbEventLog`，低层 client 由 `_EventsClient` 替身。"""
+    from botocore.exceptions import ClientError
+    from gherkai_core.model import RunState
+
+    job = _device_explain_job("d") if kind == "device" else _explain_job(scope_id="d")
+    session = _SESSION_ARN if kind == "device" else "bs-1"
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        "d": JobState("d", Status.ABORTED, session_id=session, claimed_at=_CLOUD_CLAIMED, message=_ENDED_NO_RESULT)})
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores", lambda **kw: _explain_cloud_stores(None, state, definitions=(job,)))
+    _fix_now(monkeypatch)  # 认领之后一小时，在事件保留期之内
+    not_found = ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Requested resource not found"}}, "Query")
+    client = _EventsClient(monkeypatch, {}, failing={"d": not_found})
+    hint = (f"{_NOT_RECOVERED_WITH_SESSIONS}云端没有找到用 --prefix='vfy-' 拼出的 events 表 vfy-events"
+            + (f"；{_CHECK_ON_THE_DEVICE_CONSOLE}" if kind == "device" else ""))
+    got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
+    assert client.queried == ["r#d"]
+    if kind == "device":
+        scope_d = _explain_scope_d_json(message=_ADVANCER_EXITED_ABORTED_TEXT, aborted_hint=hint, recovered_steps=0, sessions=[],
+                                        device_observed_s=None, device_observed_missing=None, sessions_source=None,
+                                        scenarios=_unrecorded_scenarios_json())
+    else:
+        scope_d = {"scope_id": "d", "engine": "novaact", "status": "aborted", "error_type": None,
+                   "message": _ADVANCER_EXITED_ABORTED_TEXT, "session_id": "bs-1", "report_refs": [], "aborted_hint": hint,
+                   "has_step_records": False, "recovered_steps": 0, "scenarios": _unrecorded_scenarios_json()}
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [scope_d]}, "")
+    got = cli_exit(_EXPLAIN_CLOUD_ARGV)
+    head = ([(1, f"scope d  engine=midscene  status=aborted  session={_SESSION_ARN}"), (2, f"console_url: {_SESSION_CONSOLE}"),
+             (2, "device_observed_s: null  device_observed_missing: null")] if kind == "device"
+            else [(1, "scope d  engine=novaact  status=aborted  session=bs-1")])
+    assert (got.code, parse_output(got.out), got.err) == (0, [Tree([
+        (0, "run r  status=aborted"), *head,
+        (2, f"判定：aborted  ({_ADVANCER_EXITED_ABORTED_TEXT})"),
+        (2, "诊断细节见 worker 日志"),
+        (2, hint),
+        *_unrecorded_scenario_nodes(2)])], "")
+
+
+def test_explain_cloud_events_table_not_found_gives_every_job_of_the_read_the_same_reason(monkeypatch):
+    """服务回答找不到 events 表是读取这一步的失败：第一次查询即失败、整次读取作废，这次要补取的各 job 都给没有找到这张表的同一句原因
+    （ADR 0042 决策七「explain 的用法」）。前半句各按会话的来源给：没有判定明细的设备 job d 连同会话记录一并说明，并接设备控制台那一句；
+    有判定明细的 v 只说 step 的记录与证据，会话取自明细、不接。经真实的 `DdbEventLog`，低层 client 由 `_EventsClient` 替身。"""
+    from botocore.exceptions import ClientError
+
+    real_build = compose.build_cloud_event_log
+    _cloud_run_with_two_aborted_device_jobs(monkeypatch, claimed={"d": _CLOUD_CLAIMED, "v": _CLOUD_CLAIMED})
+    monkeypatch.setattr(m.compose, "build_cloud_event_log", real_build)  # 换回真实的装配
+    _fix_now(monkeypatch)
+    not_found = ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Requested resource not found"}}, "Query")
+    client = _EventsClient(monkeypatch, {}, failing={"d": not_found, "v": not_found})
+    got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
+    assert client.queried == ["r#d"]
+    reason = "云端没有找到用 --prefix='vfy-' 拼出的 events 表 vfy-events"
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [
+        _explain_scope_d_json(message=_ADVANCER_EXITED_ABORTED_TEXT,
+                              aborted_hint=f"{_NOT_RECOVERED_WITH_SESSIONS}{reason}；{_CHECK_ON_THE_DEVICE_CONSOLE}",
+                              recovered_steps=0, sessions=[], device_observed_s=None, device_observed_missing=None,
+                              sessions_source=None, scenarios=_unrecorded_scenarios_json()),
+        _explain_scope_v_json(aborted_hint=f"{_NOT_RECOVERED_STEPS_ONLY}{reason}", recovered_steps=0,
+                              scenarios=_unrecorded_scenarios_json())]}, "")
+
+
+def test_explain_cloud_denied_query_on_the_events_table_keeps_the_sentence_that_asks_to_run_explain_again(monkeypatch):
+    """对照：服务以别的错误码回答 Query（这里是拒绝访问，真实的 ClientError），原因仍是读不到表或缺权限那一句，带原错误、请先排除
+    网络、凭证与权限再重新执行 explain，不说成没有找到这张表；设备 job 照接设备控制台那一句。"""
+    from botocore.exceptions import ClientError
+    from gherkai_core.model import RunState
+
+    state = RunState(run_id="r", status=Status.ABORTED, ended_at="t9", jobs={
+        "d": JobState("d", Status.ABORTED, session_id=_SESSION_ARN, claimed_at=_CLOUD_CLAIMED, message=_ENDED_NO_RESULT)})
+    stub_backend_data_versions(monkeypatch)
+    monkeypatch.setattr(m.compose, "build_cloud_stores",
+                        lambda **kw: _explain_cloud_stores(None, state, definitions=(_device_explain_job("d"),)))
+    _fix_now(monkeypatch)
+    denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, "Query")
+    _EventsClient(monkeypatch, {}, failing={"d": denied})
+    got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
+    reason = ("云端事件流记录读取失败（events 表 vfy-events 不可达或缺读权限）：An error occurred (AccessDeniedException) when calling "
+              "the Query operation: not authorized。排除网络、凭证与权限问题之后重新执行 explain")
+    assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [_explain_scope_d_json(
+        message=_ADVANCER_EXITED_ABORTED_TEXT, aborted_hint=f"{_NOT_RECOVERED_WITH_SESSIONS}{reason}；{_CHECK_ON_THE_DEVICE_CONSOLE}",
+        recovered_steps=0, sessions=[], device_observed_s=None, device_observed_missing=None, sessions_source=None,
+        scenarios=_unrecorded_scenarios_json())]}, "")
+
+
 @pytest.mark.parametrize("bad", ["event-line", "entry-shape"])
 def test_explain_cloud_entry_that_breaks_the_protocol_truncates_only_that_job(monkeypatch, bad):
     """events 表里一条 worker 写的不合协议的条目（事件行是协议里没有的事件类型，或条目形态不合：body 是二进制）：读端在这个 scope 的

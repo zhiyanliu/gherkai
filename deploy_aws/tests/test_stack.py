@@ -24,7 +24,7 @@ from synth_fixture import ACCOUNT, REGION, STAMP_VERSION, make_stack as _make_st
 
 # 整份出口的共用辅助在 cli/tests（与 _doc_rules.py 同样经 sys.path 复用）
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cli" / "tests"))
-from _exits import Raised, outcome, typed  # noqa: E402
+from _exits import Raised, frames_elided, outcome, process_exit, typed, worker_env  # noqa: E402
 
 # Device Farm 夹具（ADR 0051 决策 10、ADR 0033 task role 权限表）：期望值一律写字面量、不经 names 推导——推导函数本身也在被测之列。
 # 区域段是 us-west-2，而夹具的后端区域 REGION 是 us-east-1：二者不同，才能反证 stack 没有拿 self.region 拼 Device Farm ARN。
@@ -994,14 +994,20 @@ def test_prefix_at_length_limit_synthesizes_and_every_prefixed_name_fits(context
             assert len(value) <= limit, f"{resource_type}.{key} 的 {value!r} 有 {len(value)} 个字符，超过 {limit}"
 
 
-def test_prefix_over_length_limit_fails_at_synth():
-    """48 个字符超限：合成期即拒，说明给出上限、当前长度与起约束的 IAM 角色名（构造库自带的名字校验只说某个名字不合法，
-    不说 prefix 的上限）。"""
-    prefix = "a" * 47 + "-"
-    assert outcome(_template, prefix=prefix) == Raised(
-        ValueError,
-        f"--prefix 至多 47 个字符，当前为 48 个（{prefix!r}）：部署要建的 IAM 角色 '{prefix}timeout-scheduler' 由前缀加固定后缀组成，"
-        "长度为 65 个字符，AWS 规定 IAM 角色名不能超过 64 个字符。请改用更短的前缀。")
+@pytest.mark.parametrize("prefix, said", [
+    pytest.param("a" * 47 + "-", f"前缀 '{'a' * 47}-' 有 48 个字符，超过上限 47：部署要建的 IAM 角色 '{'a' * 47}-timeout-scheduler' 由前缀"
+                                 "加固定后缀组成，长度为 65 个字符，AWS 规定 IAM 角色名不能超过 64 个字符。", id="over-length"),
+    pytest.param("My_env-", "前缀 'My_env-' 含不允许的字符 'M'、'_'。", id="characters"),
+])
+def test_prefix_against_the_rule_fails_at_synth(prefix, said, tmp_path):
+    """绕过命令直接合成时，合成期按同一条取值规则拒绝。入口是真实子进程里执行本包的 CDK app（生成的 cdk.json 里 app 一项就是这条
+    命令），prefix 经 context 给出、stack 名由它推出：48 个字符超限时说明给出上限、当前长度与起约束的 IAM 角色名（构造库自带的名字
+    校验只说某个名字不合法，不说 prefix 的上限）；带大写与下划线时说明点出不允许的字符，先于构造库对 stack 名的校验（下划线不在它收
+    的字符里，它的报错只说 stack 名不合正则）。两种都接规则本身，不写前缀取自哪一层；以回溯结束、退出码 1，标准输出为空。"""
+    got = process_exit([sys.executable, "-m", "gherkai_deploy_aws.app"], cwd=tmp_path, env={
+        **worker_env(), "CDK_CONTEXT_JSON": json.dumps({"prefix": prefix, "version": "1.5.0"}), "CDK_OUTDIR": str(tmp_path / "cdk.out")})
+    assert (got.code, got.out, frames_elided(got.err)) == (
+        1, "", f"Traceback (most recent call last):\n  <各帧>\nValueError: {said}前缀只许小写字母、数字与连字符，至多 47 个字符。\n")
 
 
 # ---- stopTimeout（grace 真容器校准入口，ADR 0032）----

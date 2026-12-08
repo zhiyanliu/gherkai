@@ -12,41 +12,7 @@
 
 ## 一、要 owner 定的
 
-owner 2026-12-07 对下面四条都已作答，照此修（修之前先把涉及的 ADR 条文改好）：
-
-- 带隧道的 submit 在那个中断窗口：补上那两行（原话「补上」）。ADR 0035 决策 3 的中断说法补这一个窗口。
-- `explain` 遇到 events 表不存在：单列「表不存在」一类，不断定原因、不叫人查网络与凭证，改 ADR 0042 决策七（原话「同意你的倾向」）。
-- 部署镜像步骤与 `push-worker` 的诊断：按缺陷改，诊断走标准错误、标准输出只放数据（原话「同意，stderr/out要用对 - 符合常规」）；`_push`、`_deploy_steps` 两个测试辅助与它们的调用随之改。
-- 读后端 stack：入口要校验 prefix 里 CloudFormation 不允许的字符（原话「入口需要校验 prefix 里 CloudFormation 不允许的字符」）。读失败时处置句怎样分，owner 问了建议，主会话的建议是：认得出是凭证、权限或网络一类的错误才给「需要 DescribeStacks 权限与可用的凭证、region」那一句，其余错误只照录 AWS 的原话、不猜原因（与 ADR 0051 决策 10 对项目记录的规则相同）；owner 同日确认（原话「#4 点头」）。
-
-- **云端带隧道的 submit 在交出 run 标识之后、记下交成了之前被中断，说明里没有提后台进程仍持有隧道、本机需保持开机联网**
-  - 输入：gherkai submit --backend cloud --expose-local <origin>；SIGINT 恰在 run 标识写进守护进程的标准输入之后、submit 记下交成了之前到达（_sigint_deferred 把它推迟到块结束时抛出）
-  - 实际：退出码 130，标准输出为空，标准错误只有 plan 的两行加「run <id> 已经提交，提交命令随后被中断。查进度：gherkai status <id> --backend cloud --prefix gherkai- --region us-east-1 --report-dir reports」；没有公网地址那一行，也没有「隧道由本机的后台进程持有（日志 …），它在 run 结束时关闭隧道。注意：本机需保持开机联网直到 run 终态……」。守护进程这时确实收到了标识，会把隧道持有到 run 结束（它的日志证实）
-  - 应当：同样告诉使用者后台进程仍持有隧道（日志位置），以及本机需保持开机联网直到 run 终态；同一状态下中断落在 _ignore_interrupts_from_here 的那一格（test_ctrl_c_that_surfaces_at_the_boundary_still_exits_130_with_nothing_written[cloud]）里这两行都在（依据：ADR 0035「cloud submit 的语义澄清」要求带隧道提交时打印守护进程日志的位置与「本机需保持开机联网直到 run 终态」，把例外变成明示的边界；ADR 0035 决策 3 只规定了交出标识之前两种中断窗口的说法，这个窗口没有写）
-  - 位置：cli/gherkai_cli/__main__.py 云端 submit 的交接段（`with _sigint_deferred(): handed = channel.hand_over(run_id)` 结束时抛出，跳过 _tunnel_established_line 与持有说明两行）
-  - 要定的：这个中断窗口该给使用者哪些句子 ADR 没有写，要 owner 定说法；定下之前用例保持基点的局部断言
-  - 相关用例：`cli/tests/test_tunnel_cli.py::test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_unusable`
-- **explain 遇到云端 events 表不存在时，把原因断定为不可达或缺权限，叫人查网络与凭证**
-  - 输入：云端 events 表不存在，explain 补取事件流时 Query 抛 ResourceNotFoundException（test_settle_cloud.py::test_cloud_explain_reads_the_jobs_object_and_lists_the_jobs_a_settle_ended 的布置）
-  - 实际：补取原因（JSON 的 aborted_hint 与文本树都出现）是「无法从事件流补取…：云端事件流记录读取失败（events 表 gherkai-events 不可达或缺读权限）：An error occurred (ResourceNotFoundException) when calling the Query operation: Requested resource not found。排除网络、凭证与权限问题之后重新执行 explain」
-  - 应当：待定：照 ADR 0054 决策八对 runs 表的做法单列「表或索引不存在」，不断定原因、不叫人查网络与凭证；或维持现状（依据：ADR 0042 决策七只分「读不到表或库」与意外出错两类，现文字不违约；但与 ADR 0054 决策八单列「表或索引不存在」不一致，建议对表不存在没有用）
-  - 位置：cli/gherkai_cli/__main__.py::_explain_cloud（补取失败的原因句）
-  - 要定的：ADR 0042 决策七要不要像 ADR 0054 决策八那样单列「表不存在」一类
-  - 相关用例：`cli/tests/test_settle_cloud.py::test_cloud_explain_reads_the_jobs_object_and_lists_the_jobs_a_settle_ended（已整句钉住）`
-- **部署镜像步骤与 push-worker 的诊断写在标准输出、标准错误为空**
-  - 输入：（1）gherkai deploy --vpc default --region us-east-1 --prefix vfy-，第一次部署，cdk 成功之后镜像步骤建 AWS 客户端失败（workers.make_aws 抛出「凭证读不出」）。（2）gherkai deploy push-worker acme:img --engine novaact --variant login --set-default --prefix vfy- --region eu-west-1 --profile ops，后端没有 worker task-def 模板。（3）gherkai deploy push-worker acme:img --engine novaact --variant=login --prefix gherkai- --region us-east-1，数据版本参数的内容带 NaN。
-  - 实际：（1）Exit(1)，标准输出为「连不上 AWS：凭证读不出 / 需要可用的凭证与 region（--region / AWS_REGION / --profile）。 / stack 已生效；worker 镜像步骤未完成。排除上面的原因之后可以重新执行 `gherkai deploy --provider aws-front --prefix vfy- --region us-east-1 …`。」，标准错误只有建立 Device Farm 项目那一句。（2）Exit(2)，「读不到 novaact 的 worker task-def 模板…出路：…」在标准输出，标准错误为空。（3）Exit(2)，「/gherkai-backend/data-versions 的内容读不懂：…数据版本相同的两方才能一起使用。」在标准输出，标准错误为空。
-  - 应当：诊断写到标准错误，标准输出只放数据；若认定是有意的例外，则写进 ADR 0041。（依据：ADR 0041 决策三（第 48 行「stdout 只放数据、诊断走 stderr」）；同一条 deploy 在 cdk 之前的说明（cli.py 第 617-620、625、634 行）、cli.Provider.push_worker 的变体名校验、容器引擎探活警告与 Device Farm 那一句都走标准错误；同一句「连不上 AWS」在 Provider._resolve_target_or_report 一侧走标准错误。另一位复核者指出决策三只明文要求 --json 下诊断走标准错误。基点已经整份钉住这一形态，不是清理引入的。）
-  - 位置：deploy_aws/gherkai_deploy_aws/workers.py 的 run_deploy_steps、push_worker（out 缺省为 print，第 1176-1178 行接住 WorkerCommandError/ContainerError 后 out(str(exc))）、_connect，以及 list_workers 非 --json 时的 diag = err if as_json else out
-  - 要定的：部署方看得见的输出分流变化：要定这是 ADR 0041 原则的有意例外（写进 ADR），还是缺陷（改生产代码，连同 _push、_deploy_steps 两个辅助及其一百多处调用）。
-  - 相关用例：`deploy_aws/tests/test_provider.py::test_deploy_image_steps_name_the_entry_point_the_front_handed_over`、`deploy_aws/tests/test_provider.py::test_push_worker_names_the_entry_point_the_front_handed_over`、`deploy_aws/tests/test_workers.py::test_push_reads_the_data_versions_parameter_as_standard_json`、`deploy_aws/tests/test_workers.py::_push`、`deploy_aws/tests/test_workers.py::_deploy_steps`
-- **读后端 stack 遇到参数校验类错误时，说明仍让部署方去补权限与凭证**
-  - 输入：gherkai deploy --vpc new --region us-east-1，DescribeStacks 抛出错误码 ValidationError、文案不含 does not exist（'1 validation error detected: value at 'stackName' failed'）。
-  - 实际：Exit(2, '', '读不到后端 stack BackendStack-gherkai：An error occurred (ValidationError): 1 validation error detected: value at 'stackName' failed\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。\n')
-  - 应当：不把参数校验错误说成缺权限或凭证：处置半句按错误类别给，或其余错误不猜原因。真实账户上什么输入会走到这一支没有核过；生产代码里没有找到对 prefix 的校验，CloudFormation stack 名不允许的字符（例如 --prefix my_env-）是候选。（依据：_read_stack_exists 的说明把这句处置限定在凭证、权限、网络；_stack_exists 的说明认定这种 ValidationError 是参数问题；ADR 0039 要求说明讲清怎么办；同类读取在 ADR 0051 决策 10 的规则是其余错误不猜原因。）
-  - 位置：deploy_aws/gherkai_deploy_aws/cli.py 的 Provider._read_stack_exists（第 1052-1062 行）与 _stack_exists
-  - 要定的：要定处置句的分法，以及要不要在入口校验 prefix 的字符（新增的拒绝是部署方看得见的变化）；候选输入还要在真实账户上核。
-  - 相关用例：`deploy_aws/tests/test_provider.py::test_stack_not_found_detection_needs_both_code_and_text`
+这一节原有四条（带隧道的云端 submit 在交出 run 标识之后被中断时少了隧道仍在用的几句；`explain` 遇到云端 events 表不存在时叫人查网络与凭证；部署镜像步骤与 `push-worker` 的诊断写在标准输出；读后端 stack 遇到参数校验类错误时叫部署方补权限），owner 2026-12-07 逐条作答，都已修完，条目已删。定下的做法在 ADR 0035 决策 3、ADR 0042 决策四与决策七、ADR 0041 决策三、ADR 0033「命名」节「prefix 的取值规则」条与 ADR 0037 决策 6。本节现在没有条目。
 
 ## 二、按已有规则直接修的
 

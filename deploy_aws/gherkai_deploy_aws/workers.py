@@ -115,8 +115,13 @@ def deploy_command(target, verb: str | None = None, rest: str | None = None, *, 
                                   profile=target.profile)
 
 
-def _connect(*, region, profile, out) -> Aws | None:
-    """建四个 client；失败（profile 名不存在 / 配不出 region / 缺凭证配置）→ 打一句诊断、返 None（调用点归退出码）。
+def _to_stderr(text: str) -> None:
+    """诊断出口的缺省：写到标准错误，写的那一刻取 `sys.stderr`（ADR 0041 决策三「往终端写字的办法是一张名单」）。"""
+    print(text, file=sys.stderr)
+
+
+def _connect(*, region, profile, err) -> Aws | None:
+    """建四个 client；失败（profile 名不存在 / 配不出 region / 缺凭证配置）→ 往诊断出口 `err` 打一句、返 None（调用点归退出码）。
 
     必须包住整个 `make_aws`、不是只包 client 调用：不存在的 profile 名在 `boto3.session.Session(...)` **构造期**
     就抛 `ProfileNotFound`，配不出 region 则要到 `session.client(...)` 解析 endpoint 时才抛 `NoRegionError`；
@@ -128,7 +133,7 @@ def _connect(*, region, profile, out) -> Aws | None:
     try:
         return make_aws(region=region, profile=profile)
     except Exception as exc:
-        out(f"连不上 AWS：{exc}\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。")
+        err(f"连不上 AWS：{exc}\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。")
         return None
 
 
@@ -423,28 +428,28 @@ def _untag_retired_at(ecs, arn: str) -> None:
     ecs.untag_resource(resourceArn=arn, tagKeys=[names.TAG_RETIRED_AT])
 
 
-def _clear_retired_at_after_mapping(ecs, arn: str, *, out) -> None:
+def _clear_retired_at_after_mapping(ecs, arn: str, *, err) -> None:
     """写映射的一方摘除自己写进映射的 revision 上的 `gherkai:retired-at`：步 7 与重派生写映射成功之后、步 5 与重派生的
     跳过分支确认 ACTIVE 之后（ADR 0038「不变量」清理 pass 条「打 tag 与写映射的交错」段）。失败只警告：之后的清理 pass
-    见到「仍在映射里却带着这个 tag」会再摘一次。"""
+    见到「仍在映射里却带着这个 tag」会再摘一次。警告写到诊断出口 `err`。"""
     try:
         _untag_retired_at(ecs, arn)
     except Exception as exc:
-        out(f"警告：未能去掉在用 revision {_short_arn(arn)} 上的退休时刻（{exc}）。"
+        err(f"警告：未能去掉在用 revision {_short_arn(arn)} 上的退休时刻（{exc}）。"
             f"不影响本次结果，之后 push-worker 或 gherkai deploy 末尾的清理会再去掉它。")
 
 
-def _retire(ecs, arn: str, *, clock, out) -> None:
+def _retire(ecs, arn: str, *, clock, err) -> None:
     """给被替换的旧 revision 打 `gherkai:retired-at`（**本次不删**，回收归清理 pass）。只在写映射成功之后调用，
     时刻在紧邻打 tag 的请求之前现读，于是值不早于它离开这条映射（ADR 0038 步 8）。
 
     打不上（无权限、限流等）只警告：回收不依赖这一步打上，它已不在映射里，之后的清理 pass 按孤儿给它补打、
-    从补打的时刻起算静默期。
+    从补打的时刻起算静默期。警告写到诊断出口 `err`。
     """
     try:
         _tag_retired_at(ecs, arn, clock=clock)
     except Exception as exc:
-        out(f"警告：给被替换的旧 revision 记录退休时刻失败（{arn}）：{exc}\n"
+        err(f"警告：给被替换的旧 revision 记录退休时刻失败（{arn}）：{exc}\n"
             f"     不影响本次结果：它已不在映射里，之后的清理会补记退休时刻，满 {_hours(RETIRE_QUIET_PERIOD)}后回收。")
 
 
@@ -591,7 +596,7 @@ class _Mature:
     retired_at_raw: str
 
 
-def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) -> CleanupOutcome:
+def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print, err=_to_stderr) -> CleanupOutcome:
     """回收不被任何映射引用的 revision（**机会式**：`push-worker` 末步与 `gherkai deploy` 第四步末各执行一次）。
 
     次序按 ADR 0038「不变量」清理 pass 条的「候选与静默期起点」与「引用检查」两段：
@@ -606,6 +611,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
     **不抛**：清理是收尾动作，失败不该把一次成功的 push/deploy 变成失败。就绪检查、快照或重读失败时全部候选留下并
     打一行警告；单个 revision 注销或删除失败只记进 `kept`（不打印），其中注销前就失败的下次 pass 会重试，已注销、
     删除未完成的则不会再被扫到。
+    两个出口（ADR 0041 决策三「哪些是数据」）：回收了哪些 revision 是结果，写到 `out`（缺省标准输出）；警告写到 `err`（缺省标准错误）。
     """
     clock = clock or _utc_now
     # t1：开始读映射之前的本机时刻，只用于「registeredAt 早于 t1 才补打」这道附加条件（ADR 0038「打 tag 与写映射的交错」段末）。
@@ -615,7 +621,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
     try:
         mapped = _mapped_arns(ssm, prefix)
     except Exception as exc:
-        out(f"警告：读不全 worker 镜像映射（{exc}）——本次跳过清理"
+        err(f"警告：读不全 worker 镜像映射（{exc}）——本次跳过清理"
             f"（读不全就分不清哪些还在用，宁可不清也不误删）。")
         return CleanupOutcome()
     # 静默期的比较用读完映射之后现读的时刻：不晚于实际时刻，算出的已过时长不会偏大。
@@ -628,7 +634,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
         try:
             revisions = scan_family(ecs, family)
         except Exception as exc:
-            out(f"警告：清理旧 revision 时列不出 {family} 的 revision：{exc}（留到下次清理）")
+            err(f"警告：清理旧 revision 时列不出 {family} 的 revision：{exc}（留到下次清理）")
             continue
         for rev in revisions:
             if not rev.has_lineage:
@@ -670,7 +676,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
             except Exception as exc:
                 problem = f"查询运行记录表失败（{exc}）"
         if problem is not None:
-            out(_skip_reclaim_warning(problem))
+            err(_skip_reclaim_warning(problem))
 
     # 映射重读：补打与快照都完成之后、注销之前，两件事共用这一次读（ADR 0038「候选与静默期起点」段的「重读」）
     try:
@@ -681,7 +687,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
             _try_untag(ecs, arn)
         kept.extend((m.arn, "已退休，重新读取映射失败") for m in mature)
         if mature or tagged:
-            out(_skip_reclaim_warning(f"重新读取 worker 镜像映射失败（{exc}）"))
+            err(_skip_reclaim_warning(f"重新读取 worker 镜像映射失败（{exc}）"))
         return CleanupOutcome(kept=tuple(kept))
     for arn in tagged:
         if arn in mapped_again:
@@ -703,7 +709,7 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
         if cand.arn in referenced:
             kept.append((cand.arn, "已退休，仍有未到终态的 run 引用"))
             continue
-        changed = _final_check(ecs, cand, out=out)
+        changed = _final_check(ecs, cand, err=err)
         if changed is not None:
             kept.append((cand.arn, f"已退休，{changed}"))
             continue
@@ -730,9 +736,9 @@ def cleanup_pass(*, prefix: str, engines, ssm, ecs, ddb, clock=None, out=print) 
     return CleanupOutcome(deleted=tuple(deleted), kept=tuple(kept))
 
 
-def _final_check(ecs, cand: _Mature, *, out) -> str | None:
+def _final_check(ecs, cand: _Mature, *, err) -> str | None:
     """注销之前的最后核对（ADR 0038「不变量」清理 pass 条「引用检查」段⑤）：再读一次，`gherkai:retired-at` 与判定成熟时
-    逐字相同、且仍为 ACTIVE 才返回 None（放行注销）；否则打印一行警告、返回写进 `kept` 的原因。
+    逐字相同、且仍为 ACTIVE 才返回 None（放行注销）；否则往诊断出口 `err` 打一行警告、返回写进 `kept` 的原因。
 
     它只看得到核对时刻已可见的改动：替换的一步给一个仍带着早先 `gherkai:retired-at` 的 revision 写入新时刻、或补打的一趟
     摘掉自己的 tag，在核对之前可见时这一趟不注销；核对之后的改动不在它能识别的范围内（残余风险的总括）。
@@ -741,7 +747,7 @@ def _final_check(ecs, cand: _Mature, *, out) -> str | None:
     try:
         td, tags = _describe_revision(ecs, cand.arn)
     except Exception as exc:
-        out(f"警告：读取 {short} 的当前状态失败（{exc}），这次不回收它；之后的清理会重新判断。")
+        err(f"警告：读取 {short} 的当前状态失败（{exc}），这次不回收它；之后的清理会重新判断。")
         return f"注销之前读取失败：{exc}"
     current = tags.get(names.TAG_RETIRED_AT)
     if current is None:
@@ -752,7 +758,7 @@ def _final_check(ecs, cand: _Mature, *, out) -> str | None:
         detail = "已不是 ACTIVE"
     else:
         return None
-    out(f"警告：{short} 在这次清理期间有变化（{detail}），这次不回收它；之后的清理会按届时的状态重新判断。")
+    err(f"警告：{short} 在这次清理期间有变化（{detail}），这次不回收它；之后的清理会按届时的状态重新判断。")
     return f"注销之前核对时{detail}"
 
 
@@ -1024,7 +1030,7 @@ def _record_size_problem(image: str, *, path: str, template_arn: str, worker_pro
 
 
 def _push_one(image: str, *, engine: str, variant: str, target, provider: str, version: str,
-              compared: "data_versions.DataVersionsComparison", container, aws: Aws, clock, out) -> PushOutcome:
+              compared: "data_versions.DataVersionsComparison", container, aws: Aws, clock, out, err) -> PushOutcome:
     """ADR 0038「push-worker 流程」步 2-8 的实现。步 1 的 variant 名校验在 push-worker 命令的入口（`cli.Provider.push_worker`），
     开头的数据版本比对在 `push_worker` 开头；deploy 的基础镜像同步与重派生共用本函数 / `_register_revision`，开头那一项比对归 deploy
     自己（ADR 0037 决策 7「各入口比什么」表 push-worker 一行），所以这里不读数据版本参数，`compared` 是调用方开头那一次比较的结果
@@ -1035,7 +1041,10 @@ def _push_one(image: str, *, engine: str, variant: str, target, provider: str, v
 
     步 2 的次序：取仓库地址与登录凭据 → 把本地引用打成目标引用 → 对目标引用 inspect → 存在、架构、两个镜像标注 → 记录大小；这些都在
     推送与任何 ECS 调用之前，此前的远程调用只有 SSM 点读（数据版本参数在调用方、模板参数在这里）与取地址的那一次。步 3 再读原 digest、
-    用同一份凭据登录，步 4 推送并从推送输出取 digest。"""
+    用同一份凭据登录，步 4 推送并从推送输出取 digest。
+
+    两个出口（ADR 0041 决策三「哪些是数据」）：做成了什么（tag 原已存在时 digest 的变化、跳过注册）写到 `out`，每一行以引擎与 variant
+    开头，deploy 同步两个引擎的 base 时只读 `out` 也分得清是哪一个；过程说明与警告写到 `err`。"""
     prefix = target.prefix
     tag = variant  # ECR 里的 tag 即 variant 名
     repo = names.ecr_repo_name(prefix, engine)
@@ -1081,8 +1090,8 @@ def _push_one(image: str, *, engine: str, variant: str, target, provider: str, v
     except PushDigestNotFound as exc:
         raise WorkerCommandError(f"{exc}没有注册 revision，也没有写对应关系记录。") from exc
     if previous_digest and previous_digest != digest:
-        out(f"tag {tag} 原已存在：原 digest {names.short_digest(previous_digest)} → 新 digest {names.short_digest(digest)}"
-            f"（重推同名 variant 放行；运行中 run 手里的旧 revision 按 digest 指着旧镜像层、不受影响）")
+        out(f"{engine}/{variant}：tag {tag} 原已存在，原 digest {names.short_digest(previous_digest)} → 新 digest "
+            f"{names.short_digest(digest)}（重推同名 variant 放行；运行中 run 手里的旧 revision 按 digest 指着旧镜像层、不受影响）")
 
     # 步 5：查重。只在（模板 ARN、digest）二元组一致**且**映射所指的 revision 仍为 ACTIVE 时跳过注册；记录缺失或读不懂按映射缺失
     # 处理（`read_mapping`）；其余一律新注册，不从 family 里复用未被映射的 revision（ADR 0038 步 5 与被拒方案「孤儿复用」）
@@ -1093,11 +1102,11 @@ def _push_one(image: str, *, engine: str, variant: str, target, provider: str, v
     if mapping and mapping.template_arn == template_arn and mapping.digest == digest:
         if old_active:
             # 跳过分支不经过步 7：此前某次交错留下的 tag 在这里就摘，不等到命令末尾的清理
-            _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, out=out)
+            _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, err=err)
             out(f"{engine}/{variant}：映射已指向用当前模板与本 digest 注册的 {_short_arn(mapping.revision_arn)}，跳过注册")
             return PushOutcome(engine=engine, variant=variant, digest=digest,
                                revision_arn=mapping.revision_arn)
-        out(f"{engine}/{variant}：未能确认映射所指的 {_short_arn(mapping.revision_arn)} 仍可用"
+        err(f"{engine}/{variant}：未能确认映射所指的 {_short_arn(mapping.revision_arn)} 仍可用"
             f"（可能已注销或已删除），重新注册一个")
 
     # 步 6：从模板注册新 revision（镜像栏按 digest 引用），写映射之前再读一次
@@ -1109,31 +1118,31 @@ def _push_one(image: str, *, engine: str, variant: str, target, provider: str, v
                             pushed_at=clock().isoformat(), worker_protocol_version=worker_protocol_version,
                             capabilities=capabilities)
     _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=variant, record=record,
-                              replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
+                              replaced=mapping.revision_arn if old_active else None, clock=clock, err=err)
     return PushOutcome(engine=engine, variant=variant, digest=digest,
                        revision_arn=revision_arn)
 
 
 def _write_mapping_and_retire(aws: Aws, *, prefix: str, engine: str, variant: str, record: Mapping,
-                              replaced: str | None, clock, out) -> None:
+                              replaced: str | None, clock, err) -> None:
     """步 7 与步 8（push-worker 与重派生共用）：写映射 → 立即摘除写进映射的 revision 上的 `gherkai:retired-at` →
     给被替换的旧 revision 打 tag。
 
     `record` 是要写出的整条记录：推送是整条换新的那一条（`_pushed_record`），重派生是在原记录上改写的那一条（`_rederived_record`）。
     `replaced` 为 None 即没有要退休的旧 revision（映射原本缺失，或未确认所指的 revision 仍为 ACTIVE：这样的不打，
     ADR 0038「不变量」清理 pass 条「注册与回收的竞争」段其三）。打 tag 的时刻在写映射成功之后、紧邻请求之前现读，
-    于是不早于旧 revision 离开这条映射（同条「时钟（实装要求）」段）。
+    于是不早于旧 revision 离开这条映射（同条「时钟（实装要求）」段）。摘除与打 tag 失败时的警告写到诊断出口 `err`。
     """
     revision_arn = record["revision_arn"]
     _put_ssm(aws.ssm, _mapping_path(prefix, engine, variant), _record_json(record))
-    _clear_retired_at_after_mapping(aws.ecs, revision_arn, out=out)
+    _clear_retired_at_after_mapping(aws.ecs, revision_arn, err=err)
     if replaced and replaced != revision_arn:
-        _retire(aws.ecs, replaced, clock=clock, out=out)
+        _retire(aws.ecs, replaced, clock=clock, err=err)
 
 
 def push_worker(image: str, *, engine: str, variant: str, set_default: bool = False,
                 cli_version: str | None, target, provider: str, container,
-                aws: Aws | None = None, clock=None, out=print) -> int:
+                aws: Aws | None = None, clock=None, out=print, err=_to_stderr) -> int:
     """`gherkai deploy push-worker <本地镜像> --engine <e> --variant <v> [--set-default]` → 退出码。
 
     八步见 ADR 0038「push-worker 流程」。**一次一个引擎**（两引擎镜像本就分别 build，被拒方案「一次收两个引擎」）。
@@ -1143,69 +1152,73 @@ def push_worker(image: str, *, engine: str, variant: str, set_default: bool = Fa
     entry point 名，那些命令的 `--provider` 带它（`deploy_command`）。
     `variant` 是命令的入口（`cli.Provider.push_worker`）核过的名字：那是不读 AWS 的入参校验，排在选容器引擎与解析 `target` 之前，
     推送路径上只核这一处。
+    两个出口（ADR 0041 决策三「哪些是数据」）：做成了什么写到 `out`（缺省标准输出），即推送与注册的结果、默认指针的改写、清理回收的
+    revision 与末尾点名引擎、variant、tag、digest 与 revision 的那一块；命令为什么停下、警告、过程说明与给读者的下一步（末尾「提交时用
+    --worker-variant」那一句）写到 `err`（缺省标准错误）。
     """
     prefix = target.prefix
     cli_version = _cli_release(cli_version)
     if aws is None:
-        aws = _connect(region=target.region, profile=target.profile, out=out)
+        aws = _connect(region=target.region, profile=target.profile, err=err)
         if aws is None:
             return EXIT_PRECONDITION
     clock = clock or _utc_now
 
     # 步 1：开头读一次数据版本参数，先比云端后端接口版本，再用同一次读数比本命令行工具自己的 worker 协议版本（ADR 0037 决策 7
     # 「各入口比什么」，ADR 0038「push-worker 流程」步 1）；比不上即以退出码 2 结束，没有放行的选项
-    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=out)
+    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, err=err)
     if isinstance(compared, int):
         return compared
     mismatch = compared.mismatch(names.WORKER_PROTOCOL_FIELD)
     if mismatch is not None:
-        out(data_versions.push_mismatch_message(mismatch, cli_version=_shown_release(cli_version),
+        err(data_versions.push_mismatch_message(mismatch, cli_version=_shown_release(cli_version),
                                                 release=_backend_release(prefix, aws.ssm)))
         return EXIT_PRECONDITION
     # 容器引擎探活排在数据版本比对之后：数据版本比不上的部署方要处理的是版本，不该先被要求装容器引擎
     probe = container.probe()
     if probe:
-        out(probe)
+        err(probe)
         return EXIT_PRECONDITION
 
     try:
         result = _push_one(image, engine=engine, variant=variant, target=target, provider=provider, version=cli_version,
-                           compared=compared, container=container, aws=aws, clock=clock, out=out)
+                           compared=compared, container=container, aws=aws, clock=clock, out=out, err=err)
         if set_default:
-            _set_default(aws, target=target, provider=provider, variant=variant, engine=engine, out=out)
+            _set_default(aws, target=target, provider=provider, variant=variant, engine=engine, out=out, err=err)
     except (WorkerCommandError, ContainerError) as exc:
-        out(str(exc))
+        err(str(exc))
         return EXIT_PRECONDITION
     except Exception as exc:  # 凭证/权限/region/网络：对部署方是「先修凭证」，与前置同一类、不该抛 traceback
-        out(f"AWS 调用失败：{exc}\n需要部署方权限（向 worker 镜像 ECR 仓库推送所需的 ecr:BatchCheckLayerAvailability/"
+        err(f"AWS 调用失败：{exc}\n需要部署方权限（向 worker 镜像 ECR 仓库推送所需的 ecr:BatchCheckLayerAvailability/"
             f"InitiateLayerUpload/UploadLayerPart/CompleteLayerUpload/PutImage，另需 ecr:GetAuthorizationToken/DescribeImages、"
             f"ecs:RegisterTaskDefinition/ListTaskDefinitions/DescribeTaskDefinition/TagResource/UntagResource、"
             f"iam:PassRole、SSM 读写 /{prefix}backend/*、运行记录表的 DescribeTable 与索引 Query），以及可用的凭证/region。")
         return EXIT_PRECONDITION
     cleanup_pass(prefix=prefix, engines=names.ENGINES, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb,
-                 clock=clock, out=out)
+                 clock=clock, out=out, err=err)
     out(f"\n✓ {engine} / variant {result.variant}\n"
         f"  tag       {result.variant}\n"
         f"  digest    {result.digest}\n"
-        f"  revision  {result.revision_arn}\n"
-        f"提交时用 --worker-variant {result.variant}")
+        f"  revision  {result.revision_arn}")
+    err(f"提交时用 --worker-variant {result.variant}")
     return EXIT_OK
 
 
-def _interface_gate(*, prefix: str, cli_version: str, ssm, out):
+def _interface_gate(*, prefix: str, cli_version: str, ssm, err):
     """push-worker 与 list-workers 开头的第一项 AWS 读：读一次后端记下的数据版本，比云端后端接口版本（ADR 0037 决策 7「各入口比什么」
     表首行）。比得上时返回这一次的比较结果：push-worker 用同一次读数接着比协议版本，list-workers 从同一次读数取后端的 worker 协议版本、
     写进表头与 `--json`，都不另读（ADR 0038「命令族」节「前置」条）；否则给一句说明、返回退出码 2。
 
     读与比、说明都与云端各命令开头同一处（`gherkai_runtime.data_versions`）：读不到数据版本、读不懂、接口版本不同各一句，另读一次版本戳
-    放进说明；读参数本身失败（凭证、权限、网络）给点名参数与区域的那一句。说明里的区域取这个 ssm client 实际所在的区域。"""
+    放进说明；读参数本身失败（凭证、权限、网络）给点名参数与区域的那一句。说明里的区域取这个 ssm client 实际所在的区域。说明都写到
+    诊断出口 `err`。"""
     try:
         compared = data_versions.compare_with_backend(prefix=prefix, region=ssm.meta.region_name, ssm=ssm)
     except data_versions.DataVersionsReadError as exc:
-        out(str(exc))
+        err(str(exc))
         return EXIT_PRECONDITION
     if compared.mismatch(names.BACKEND_INTERFACE_FIELD) is not None:
-        out(data_versions.interface_problem_message(compared, cli_version=_shown_release(cli_version),
+        err(data_versions.interface_problem_message(compared, cli_version=_shown_release(cli_version),
                                                    release=_backend_release(prefix, ssm)))
         return EXIT_PRECONDITION
     return compared
@@ -1230,14 +1243,14 @@ def _shown_release(cli_version: str) -> str | None:
     return None if cli_version == names.UNKNOWN_RELEASE_VERSION else cli_version
 
 
-def _set_default(aws: Aws, *, target, provider: str, variant: str, engine: str, out) -> None:
+def _set_default(aws: Aws, *, target, provider: str, variant: str, engine: str, out, err) -> None:
     """`--set-default`：写默认指针 + **没有读到该 variant 在其它引擎上的有效登记时警告不拦**（ADR 0038 步 7）。
 
     不硬要求每个引擎都有（被拒方案「`--set-default` 硬要求 variant 在每个引擎都存在」）：与 preflight
     「按本 run 用到的引擎判」同一判据，单引擎团队不该被逼着凭空推另一个引擎的镜像。
     有效登记只看对应关系记录本身：记录在、读得懂（`read_mapping`），不另核 revision 与 ECR 镜像。警告只陈述读到的、
     不预告提交时的结果，那几项由提交时的存在性核对判（ADR 0038「运行时与 preflight」节）。警告里的推送命令带前端交来的 provider 名与
-    这条 push-worker 的定位的一段（`deploy_command`）。
+    这条 push-worker 的定位的一段（`deploy_command`）。默认指针已设为什么写到 `out`，警告写到 `err`。
     """
     prefix = target.prefix
     _put_ssm(aws.ssm, names.ssm_path(prefix, names.WORKER_DEFAULT_KEY), variant)
@@ -1247,7 +1260,7 @@ def _set_default(aws: Aws, *, target, provider: str, variant: str, engine: str, 
             continue
         if read_mapping(aws.ssm, prefix=prefix, engine=other, variant=variant) is None:
             push = deploy_command(target, "push-worker", f"<镜像> --engine {other} --variant {variant}", provider=provider)
-            out(f"警告：没有读到 variant `{variant}` 在 {other} 上的有效登记。"
+            err(f"警告：没有读到 variant `{variant}` 在 {other} 上的有效登记。"
                 f"\n     要在 {other} 上使用这个 variant，用 {push} 推送。")
 
 
@@ -1256,7 +1269,7 @@ def _set_default(aws: Aws, *, target, provider: str, variant: str, engine: str, 
 # ---------------------------------------------------------------------------
 
 def sync_base(*, target, provider: str, engines, version: str, compared: "data_versions.DataVersionsComparison", container,
-              aws: Aws, clock, out) -> list[PushOutcome]:
+              aws: Aws, clock, out, err) -> list[PushOutcome]:
     """第 2 步：从 GHCR 拉当前版本基础镜像、走 push-worker 同一条内部路径推成 variant `base`（ECR 里的 tag 即 `base`）。
 
     同一条路径即推送之前在目标引用上读出并校验两个镜像标注（能力标注里的引擎须是所同步的那个引擎）、digest 取自推送输出、记录里记下
@@ -1270,6 +1283,7 @@ def sync_base(*, target, provider: str, engines, version: str, compared: "data_v
     把 deploy 变成硬失败会逼他们绕过命令手工推。两种情形的原因不同，警告各说各的（ADR 0038「`gherkai deploy` 的 worker
     镜像四步」第 2 步）；取不到时版本写「未知」、不显示字面量（ADR 0037 决策 7 总则 2）。说明里给出的部署命令带前端交来的 provider
     名与这次 deploy 的定位的一段（`deploy_command`）。
+    跳过时的警告与每个引擎的同步标题是诊断与过程，写到 `err`；推送的结果经 `_push_one` 写到 `out`。
     """
     from gherkai_runtime import compose
 
@@ -1279,17 +1293,17 @@ def sync_base(*, target, provider: str, engines, version: str, compared: "data_v
         else:
             reason, lead = f"CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）", "dev 版要能运行"
         push = deploy_command(target, "push-worker", f"<镜像> --engine <e> --variant {BASE_VARIANT}", provider=provider)
-        out(f"警告：{reason}——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
+        err(f"警告：{reason}——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
             f"     {lead}：本地 build 一份镜像后 `{push}`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
             f"`--worker-variant base`，或推那个同名 variant）。")
         return []
     results = []
     for engine in engines:
         ref = _base_image_ref(engine, version)
-        out(f"\n== 基础镜像同步 {engine}：{ref} ==")
+        err(f"\n== 基础镜像同步 {engine}：{ref} ==")
         _pull_base_image(container, engine=engine, ref=ref)
         results.append(_push_one(ref, engine=engine, variant=BASE_VARIANT, target=target, provider=provider, version=version,
-                                 compared=compared, container=container, aws=aws, clock=clock, out=out))
+                                 compared=compared, container=container, aws=aws, clock=clock, out=out, err=err))
     return results
 
 
@@ -1310,7 +1324,7 @@ def _pull_base_image(container, *, engine: str, ref: str) -> None:
 
 
 def base_image_precondition(*, engines, version: str, compared: "data_versions.DataVersionsComparison", container,
-                            out) -> str | None:
+                            err=_to_stderr) -> str | None:
     """deploy 在调用 cdk 之前核基础镜像同步的两项前提（ADR 0038「`gherkai deploy` 的 worker 镜像四步」第 2 步，ADR 0037 决策 7
     「`deploy` 入口的检查」）：容器引擎可用；每个引擎的基础镜像拉得到，拉下来之后对这个引用 `inspect`，按推送同一处规则校验两个镜像
     标注（`_image_labels`，能力标注里的引擎须是所同步的那个引擎）。都成立给 None；按先后有一项不成即停，给出那一项的说明：容器引擎或
@@ -1320,13 +1334,13 @@ def base_image_precondition(*, engines, version: str, compared: "data_versions.D
     cdk 之后的同步照旧经推送流程再拉一次、在目标引用上再校验一次（`sync_base`），不依赖两次拉到同一份内容：已发行版本的基础镜像可以
     重新构建、推到同一个 tag 上（ADR 0037 决策 8「tag 触发全链」③）。部署对镜像做的事不因这项核对而变（ADR 0038「与版本升级的
     交互」）。`compared` 是 deploy 入口检查的那一次比较（后端的协议版本与本次的不同，或没有记下、读不懂），比镜像的协议版本标注要用
-    它；`version` 是这次部署的纯发行版本。拉取每个引擎的基础镜像之前经 `out` 给一行标题。"""
+    它；`version` 是这次部署的纯发行版本。拉取每个引擎的基础镜像之前经 `err` 给一行标题（过程，写到标准错误）。"""
     probe = container.probe()
     if probe:
         return probe
     for engine in engines:
         ref = _base_image_ref(engine, version)
-        out(f"\n== 核对基础镜像 {engine}：{ref} ==")
+        err(f"\n== 核对基础镜像 {engine}：{ref} ==")
         try:
             _pull_base_image(container, engine=engine, ref=ref)
             info = container.inspect(ref)
@@ -1338,12 +1352,13 @@ def base_image_precondition(*, engines, version: str, compared: "data_versions.D
     return None
 
 
-def init_default_pointer(*, target, provider: str, aws: Aws, out) -> str:
+def init_default_pointer(*, target, provider: str, aws: Aws, out, err) -> str:
     """第 3 步：默认指针缺失 → `base`；**已存在则不动**（ADR 0038「默认指针不自动重置」——它记的是团队意图，
     升级时重置回 base 会抹掉它，被拒方案有专条）。缺失只指参数不存在：读到的任何值都算已存在（`read_default_variant` 不去空白）。
     已存在的值整串经 `compose.check_worker_default` 核（与提交时解析默认指针、doctor 的默认 variant 一行、list-workers 表头同一处
     校验，说明的事实部分也是同一句：点名参数、读到的值与应有的形态、由谁写入）：不合法时照样不改写，说明之后接重设的命令，不称它为
-    variant；重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段（`deploy_command`）。"""
+    variant；重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段（`deploy_command`）。初始化或保留了哪个值写到 `out`，不合法
+    时的警告写到 `err`。"""
     from gherkai_runtime import compose
 
     prefix = target.prefix
@@ -1353,7 +1368,7 @@ def init_default_pointer(*, target, provider: str, aws: Aws, out) -> str:
             compose.check_worker_default(prefix, current)
         except compose.WorkerDefaultInvalid as exc:
             reset = deploy_command(target, "push-worker", "<镜像> --engine <e> --variant <名> --set-default", provider=provider)
-            out(f"警告：{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。")
+            err(f"警告：{exc}\n     部署不改动已有的默认设置，这个值照原样保留。要重设，用 {reset}。")
             return current
         out(f"已保留默认 worker 镜像 variant `{current}`（部署不改动已有的默认设置）")
         return current
@@ -1362,7 +1377,7 @@ def init_default_pointer(*, target, provider: str, aws: Aws, out) -> str:
     return BASE_VARIANT
 
 
-def rederive_variants(*, target, provider: str, engines, version: str, aws: Aws, clock, out) -> list[PushOutcome]:
+def rederive_variants(*, target, provider: str, engines, version: str, aws: Aws, clock, out, err) -> list[PushOutcome]:
     """第 4 步：用**当前模板 + 映射里记录的 digest** 重注册需要更新的 variant 的 revision（镜像一个字节不动）。
 
     为何必须（ADR 0038 被拒方案「deploy 改模板后不重派生既有 variant」）：revision 是不可变快照、无继承——
@@ -1373,6 +1388,7 @@ def rederive_variants(*, target, provider: str, engines, version: str, aws: Aws,
     改写记录时先读、再改、再写（`_rederived_record`）：只换模板与 revision，`pushed_at`（它记的是镜像推上去的时刻）、协议版本、能力与
     不认识的键照原样保留，重派生没碰镜像；读不懂的记录不改写（`engine_mappings` 不给出它）。`target` 是这次 deploy 的
     `compose.CloudTarget`，`provider` 是前端交来的 entry point 名（说明里给出的部署命令用它，`deploy_command`）。
+    各 variant 更新成了什么、无需更新写到 `out`；摘除与打 tag 失败时的警告写到 `err`。
     """
     prefix = target.prefix
     results: list[PushOutcome] = []
@@ -1388,7 +1404,7 @@ def rederive_variants(*, target, provider: str, engines, version: str, aws: Aws,
             # 同 push-worker 步 5：既是跳过的条件之一，也决定替换之后要不要给旧 revision 打 tag（未确认仍为 ACTIVE 的不打）
             old_active = _is_active(aws.ecs, mapping.revision_arn)
             if mapping.template_arn == template_arn and old_active:
-                _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, out=out)
+                _clear_retired_at_after_mapping(aws.ecs, mapping.revision_arn, err=err)
                 continue
             if repo_uri is None:
                 repo_uri = _repo_uri_from_template(aws.ecs, template_arn=template_arn, engine=engine, target=target,
@@ -1398,7 +1414,7 @@ def rederive_variants(*, target, provider: str, engines, version: str, aws: Aws,
                                           variant=mapping.variant, version=version, target=target, provider=provider)
             _write_mapping_and_retire(aws, prefix=prefix, engine=engine, variant=mapping.variant,
                                       record=_rederived_record(mapping, template_arn=template_arn, revision_arn=new_arn),
-                                      replaced=mapping.revision_arn if old_active else None, clock=clock, out=out)
+                                      replaced=mapping.revision_arn if old_active else None, clock=clock, err=err)
             if old_active:
                 out(f"{engine}/{mapping.variant} 的 worker 运行配置已按本次部署更新为 {_short_arn(new_arn)}"
                     f"（旧配置 {_short_arn(mapping.revision_arn)} 已标记待清理）")
@@ -1444,25 +1460,26 @@ def _steps_unfinished(target, *, provider: str) -> str:
 
 
 def run_deploy_steps(*, target, provider: str, version: str, container, engines=None,
-                     aws: Aws | None = None, clock=None, out=print) -> int:
+                     aws: Aws | None = None, clock=None, out=print, err=_to_stderr) -> int:
     """`gherkai deploy` 的 worker 镜像第 2/3/4 步 + 清理 pass（第 1 步是 stack 资源、随 cdk 事务）。
 
     **不经 push-worker 开头的数据版本比对**，开头另读一次数据版本参数（建连之后、容器引擎探活之前），与本次的三个常量比（ADR 0037
     决策 7「`deploy` 入口的检查」末条）：cdk 成功之后参数就是本次的值，比得上；比不上（通常是检查之后另有一次部署改了后端，说明不
     断定原因）时后三步与清理都不做，接着做会把与后端协议版本不同的镜像推成 `base`。比不上时的说明不给重新执行的提示（ADR 0038
     「四步的失败语义」写明的例外），读取本身失败时接共用的收尾句。
-    失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。说明都经 `out`，与本函数
-    别的失败说明同一条流。`target` 是这次 deploy 的 `compose.CloudTarget`（与 cdk 用的同一个），`provider` 是前端交来的 entry point
-    名（说明里给出的部署命令用它，`deploy_command`），`version` 是这次部署的发行版本。
+    失败 → 以退出码 1 结束且点明「stack 已生效」：cdk 已经改了账户，退出码 2（即什么都没发生）会误导。
+    两个出口（ADR 0041 决策三「哪些是数据」）：各步做成了什么写到 `out`（缺省标准输出），失败的说明、警告与各步的标题写到 `err`（缺省
+    标准错误），所以某一步失败时标准输出上只有失败之前已经做成的结果。`target` 是这次 deploy 的 `compose.CloudTarget`（与 cdk 用的同一个），
+    `provider` 是前端交来的 entry point 名（说明里给出的部署命令用它，`deploy_command`），`version` 是这次部署的发行版本。
     """
     from gherkai_runtime import compose
 
     if aws is None:
-        aws = _connect(region=target.region, profile=target.profile, out=out)
+        aws = _connect(region=target.region, profile=target.profile, err=err)
         if aws is None:
             # 本函数只在 cdk 成功之后执行，故按本函数契约（见 docstring）给退出码 1 并点明 stack 已生效：
             # 账户已被改动，退出码 2（即什么都没发生）会误导。
-            out(_steps_unfinished(target, provider=provider))
+            err(_steps_unfinished(target, provider=provider))
             return EXIT_FAILED
     clock = clock or _utc_now
     engines = tuple(engines or names.ENGINES)
@@ -1471,10 +1488,10 @@ def run_deploy_steps(*, target, provider: str, version: str, container, engines=
     try:
         compared = data_versions.compare_with_backend(prefix=target.prefix, region=region, ssm=aws.ssm)
     except data_versions.DataVersionsReadError as exc:
-        out(f"{exc.fact}\n{_steps_unfinished(target, provider=provider)}")
+        err(f"{exc.fact}\n{_steps_unfinished(target, provider=provider)}")
         return EXIT_FAILED
     if compared.mismatches:
-        out(data_versions.deploy_after_cdk_message(compared, cli_version=_shown_release(version),
+        err(data_versions.deploy_after_cdk_message(compared, cli_version=_shown_release(version),
                                                    release=_backend_release(target.prefix, aws.ssm)))
         return EXIT_FAILED
 
@@ -1484,17 +1501,18 @@ def run_deploy_steps(*, target, provider: str, version: str, container, engines=
     if compose.is_pure_release(version):
         probe = container.probe()
         if probe:
-            out(f"{probe}\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_steps_unfinished(target, provider=provider)}")
+            err(f"{probe}\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n{_steps_unfinished(target, provider=provider)}")
             return EXIT_FAILED
     try:
         sync_base(target=target, provider=provider, engines=engines, version=version, compared=compared,
-                  container=container, aws=aws, clock=clock, out=out)
-        init_default_pointer(target=target, provider=provider, aws=aws, out=out)
-        rederive_variants(target=target, provider=provider, engines=engines, version=version, aws=aws, clock=clock, out=out)
+                  container=container, aws=aws, clock=clock, out=out, err=err)
+        init_default_pointer(target=target, provider=provider, aws=aws, out=out, err=err)
+        rederive_variants(target=target, provider=provider, engines=engines, version=version, aws=aws, clock=clock, out=out,
+                          err=err)
     except Exception as exc:  # 含 AWS 侧异常：cdk 已改过账户，一律归「四步失败」这一类、不抛 traceback
-        out(f"{exc}\n{_steps_unfinished(target, provider=provider)}")
+        err(f"{exc}\n{_steps_unfinished(target, provider=provider)}")
         return EXIT_FAILED
-    cleanup_pass(prefix=target.prefix, engines=engines, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb, clock=clock, out=out)
+    cleanup_pass(prefix=target.prefix, engines=engines, ssm=aws.ssm, ecs=aws.ecs, ddb=aws.ddb, clock=clock, out=out, err=err)
     return EXIT_OK
 
 
@@ -1503,7 +1521,7 @@ def run_deploy_steps(*, target, provider: str, version: str, container, engines=
 # ---------------------------------------------------------------------------
 
 def list_workers(*, target, provider: str, cli_version: str | None, engines=None,
-                 aws: Aws | None = None, out=print, err=None, as_json: bool = False) -> int:
+                 aws: Aws | None = None, out=print, err=_to_stderr, as_json: bool = False) -> int:
     """按引擎列全部 variant，每个（引擎，variant）一行：digest、推送时间、镜像的 worker 协议版本与能力、revision；加上默认指针与
     待清理、孤儿 revision。
 
@@ -1516,18 +1534,17 @@ def list_workers(*, target, provider: str, cli_version: str | None, engines=None
     `cli_version` 只用于接口版本比不上时的说明；为 None 时与前端取不到发行版本时交来的值同样处理（`_cli_release`）。`target` 是
     provider 解析出的 `compose.CloudTarget`，人读输出里给出的部署命令按它带上定位的一段，`--provider` 带前端交来的 `provider`
     （`deploy_command`）。
+    两个出口（ADR 0041 决策三）：读到的内容（`--json` 文档，或人读的表头、表头之下对默认指针的说明、各引擎的表与待清理各行）写到
+    `out`；连不上 AWS、接口版本比不上与读失败的说明写到 `err`，带不带 `--json` 一样。
     """
     prefix = target.prefix
     cli_version = _cli_release(cli_version)
     engines = tuple(engines or names.ENGINES)
-    err = err or (lambda *a: print(*a, file=sys.stderr))
-    # diag 在建句柄**之前**定好：连不上 AWS 的诊断与数据版本比不上的说明同属诊断面，--json 下同样不能污染那个 JSON 文档
-    diag = err if as_json else out  # --json 下 stdout 只留一个 JSON 文档：比不上的说明 / 读失败诊断走 stderr（ADR 0041 决策三）
     if aws is None:
-        aws = _connect(region=target.region, profile=target.profile, out=diag)
+        aws = _connect(region=target.region, profile=target.profile, err=err)
         if aws is None:
             return EXIT_PRECONDITION
-    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, out=diag)
+    compared = _interface_gate(prefix=prefix, cli_version=cli_version, ssm=aws.ssm, err=err)
     if isinstance(compared, int):
         return compared
     # 接口版本比得上即读到了三个值（后端没有记下或读不懂时三个号都比不上，已在上面结束）
@@ -1552,7 +1569,7 @@ def list_workers(*, target, provider: str, cli_version: str | None, engines=None
                 "pending_cleanup": _pending_cleanup(aws, family=family, mapped=mapped),
             }
     except Exception as exc:  # 读侧命令：连不上/没权限也别抛 traceback（同 provider 其余读侧的口径）
-        diag(f"读不到 worker 镜像状态（SSM/ECS）：{exc}")
+        err(f"读不到 worker 镜像状态（SSM/ECS）：{exc}")
         return EXIT_PRECONDITION
     if as_json:  # 机读形态（ADR 0041 决策三）：同一份 doc、不另拼
         out(json.dumps(doc, ensure_ascii=False, indent=2))

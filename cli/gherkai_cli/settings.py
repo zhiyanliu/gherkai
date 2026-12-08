@@ -27,7 +27,7 @@ PER_CALL_OPTIONS = frozenset({"scope", "tags", "scenario", "step", "json", "quie
 # 推出，没有给单个资源另起名字的键（ADR 0033「命名：资源名由一个前缀推出」一节）
 CLOUD_OPTIONS = frozenset({"prefix", "worker_variant"})
 # 有环境变量层的选项：配置值**不写进 args**（否则配置越过环境变量，正是决策 2 要避免的），而是经各解析链的 config_* 形参
-# 插在环境变量之后（prefix 在 compose.resolve_cloud_target，region / profile 在 resolve_aws_identity，steps-dir 在 _steps_dir_or_error）。
+# 插在环境变量之后（prefix 在 compose.resolve_prefix，region / profile 在 resolve_aws_identity，steps-dir 在 _steps_dir_or_error）。
 # 用到这几条解析链的命令都有对应的选项，所以配置值只经各命令自己的选项定义转换
 ENV_LAYER_OPTIONS = frozenset({"prefix", "region", "profile", "steps_dir"})
 # 设备专用选项 → [devices] 的键（ADR 0053 决策 6 映射表）：命令行平铺带平台前缀、配置文件有节层级；它们有环境变量层
@@ -125,8 +125,8 @@ def uses_cloud_backend(args) -> bool:
     `--prefix`（ADR 0041 决策四「查哪一边由参数定」：两者等同）。`doctor` 的命令行同时显式给了 `--backend local` 与 `--prefix` 时两者相抵，
     入口在合成配置文件之前就以退出码 2 结束（`__main__._doctor_sides_gate`），不走到这里；配置文件里的 `backend = "local"` 加命令行的
     `--prefix` 不算相抵，命令行优先，按云端处理。按这一个判据的有：[cloud] 节是否生效、report-dir 是否按云端的键前缀原样保留（不相对
-    配置文件绝对化）、云端报告前缀的保留前缀检查，与 doctor 查哪一边。几处分开判断，任一处改了而别处没改，同一个 report-dir 就会先被
-    绝对化、再被当成键前缀检查。"""
+    配置文件绝对化）、部署前缀取值规则的入口检查、云端报告前缀的保留前缀检查，与 doctor 查哪一边。几处分开判断，任一处改了而别处
+    没改，同一个 report-dir 就会先被绝对化、再被当成键前缀检查。"""
     return getattr(args, "backend", None) == "cloud" or (
         getattr(args, "command", None) == "doctor" and getattr(args, "prefix", None) is not None)
 
@@ -223,6 +223,7 @@ def identity_layers(args) -> dict:
 
 
 def config_layers(args) -> dict:
-    """`compose.resolve_cloud_target` 的配置文件层：身份两项加 prefix（都有环境变量层，排在它之后）。"""
+    """`compose.resolve_cloud_target` 的配置文件层：身份两项加 prefix（都有环境变量层，排在它之后）。入口核部署前缀时取其中的 prefix
+    一项交给 `compose.resolve_prefix`。"""
     vals = getattr(args, "config_values", {})
     return {**identity_layers(args), "config_prefix": vals.get("prefix")}

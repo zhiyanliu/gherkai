@@ -1,8 +1,8 @@
-// lib/error-text.mts 的一行有界原因文本的边界单测（ADR 0042 决策一映射表 `act.error` / 决策三 `step_done.message`）。
+// lib/error-text.mts 的一行原因文本的边界单测（ADR 0042 决策一映射表 `act.error` / 决策三 `step_done.message`）。
 // 运行：npm test（只执行本文件的命令见 DEVELOPMENT.md「测试」节）。
 //
 // 一行化规则本身由跨语言夹具 engines/fixtures/one-line-text-cases.json 锁住（ADR 0042 决策一「一行化规则」）：oneLineError 是
-// Midscene 唯一一份一行化实现，本文件对它的夹具测试与 Nova 两份实现的测试读同一个文件、逐条相等。主路径（多行超长 → 首个非空行 + 折叠空白 + 封顶）在
+// Midscene 唯一一份一行化实现，本文件对它的夹具测试与 Nova 两份实现的测试读同一个文件、按各条的取行与封顶逐条相等。主路径（多行超长 → 首个非空行 + 折叠空白 + 封顶）在
 // run-scope.test.mts 与 evidence.test.mts 各锁住一条；这里另锁那两条照不出的抛出物形态与截断边界，逐条对称 Nova 侧
 // `_error_text` 的同名断言——两引擎格式相同是 ADR 0042 的要求（同一份 feature 在两侧运行，「原因」不该一侧一行、另一侧
 // 上千字符），退回 `${name}: ${message}` 的朴素写法时这些语义要有一条变红。
@@ -11,16 +11,43 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { errorText, oneLineError } from "../lib/error-text.mjs";
+import { errorText, oneLineError, type OneLineLines } from "../lib/error-text.mjs";
+import { redactSecrets } from "../lib/redact.mjs";
 import "../../testing/preload-check.mjs";
 
-const FIXTURE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures/one-line-text-cases.json");
-const CASES = (JSON.parse(fs.readFileSync(FIXTURE, "utf-8")) as { cases: Array<{ input: string; max: number; expected: string }> }).cases;
+const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../fixtures");
+const CASES = (JSON.parse(fs.readFileSync(path.join(FIXTURES, "one-line-text-cases.json"), "utf-8")) as {
+  cases: Array<{ input: string; lines: OneLineLines; max: number | null; expected: string }>;
+}).cases;
+const REDACTION_CASES = (JSON.parse(fs.readFileSync(path.join(FIXTURES, "redaction-cases.json"), "utf-8")) as {
+  cases: Array<[string, string]>;
+}).cases;
+
+test("夹具的取行只有两种写法（写错的取行字段会被当作另一种取法、悄悄比对通过）", () => {
+  assert.deepStrictEqual(new Set(CASES.map((c) => c.lines)), new Set(["first", "all"]));
+});
 
 test("oneLineError: 跨语言夹具逐条相等（两引擎每份一行化实现读同一个文件）", () => {
   assert.ok(CASES.length > 0);
-  for (const c of CASES) assert.equal(oneLineError(c.input, c.max), c.expected, `输入 ${JSON.stringify(c.input)}，封顶 ${c.max}`);
+  for (const c of CASES) {
+    assert.equal(oneLineError(c.input, c.max, c.lines), c.expected, `输入 ${JSON.stringify(c.input)}，取行 ${c.lines}，封顶 ${c.max}`);
+  }
 });
+
+for (const lines of ["first", "all"] as const) {
+  test(`oneLineError: 先对整段原文脱敏、再分行与折叠（取行 ${lines}，不截断）`, () => {
+    // 脱敏夹具的每条样本一行化之后与它的期望一行化之后相同：令牌或签名参数的值里带 U+0085、U+FEFF 一类字符的样本因此整段盖住
+    // （先折叠时它们变成空格，令牌的后半段露在外面）。对一行化夹具的每条输入，一行化原文与一行化脱敏之后的原文相同；结果再脱敏不变
+    for (const [raw, redacted] of REDACTION_CASES) {
+      assert.equal(oneLineError(raw, null, lines), oneLineError(redacted, null, lines), JSON.stringify(raw));
+    }
+    for (const text of [...REDACTION_CASES.map(([raw]) => raw), ...CASES.map((c) => c.input)]) {
+      const got = oneLineError(text, null, lines);
+      assert.equal(got, oneLineError(redactSecrets(text), null, lines), JSON.stringify(text));
+      assert.equal(redactSecrets(got), got, JSON.stringify(text));
+    }
+  });
+}
 
 test("夹具的期望值交给 JS 缺省的空白折叠后不变（输出只有词间的单个空格，对两种语言都是一行）", () => {
   for (const c of CASES) {
@@ -29,10 +56,16 @@ test("夹具的期望值交给 JS 缺省的空白折叠后不变（输出只有�
   }
 });
 
-test("errorText: 类型名首尾按空白字符集 W 去掉（不用 trim()：U+0085 不在 JS 的 trim 集合里）", () => {
+test("errorText: 类型名按一行化规则取全部行、不截断地折成一行（不用 trim()：U+0085 不在 JS 的 trim 集合里）", () => {
   const e = Object.assign(new Error("boom"), { name: "\u0085TimeoutError\ufeff " });
   assert.equal(errorText(e), "TimeoutError: boom");
-  assert.equal(errorText(Object.assign(new Error(""), { name: "\u001f\u3000" })), "Error", "类型名全由 W 组成时按无类型处理");
+  // name 可以被代码设成带换行的文字：拼上前缀之后整段仍是一行（与 Nova 的 `_error_text` 对 type() 建的类同一规则）
+  assert.equal(errorText(Object.assign(new Error("boom\nCall log: ..."), { name: "Plugin\nFailure" })), "Plugin Failure: boom");
+  assert.equal(errorText(Object.assign(new Error(""), { name: "Plugin\nFailure" })), "Plugin Failure");
+  assert.equal(errorText(Object.assign(new Error("boom"), { name: "\u0085Timeout\u2028Error\ufeff " })), "Timeout Error: boom");
+  assert.equal(errorText(Object.assign(new Error("boom"), { name: "E".repeat(400) })), `${"E".repeat(400)}: boom`);
+  assert.equal(errorText(Object.assign(new Error("boom"), { name: "\u001f\u3000" })), "boom", "类型名全由 W 组成时按无类型处理，只留信息");
+  assert.equal(errorText(Object.assign(new Error(""), { name: "\u001f\u3000" })), "Error", "信息也为空时写 Error");
 });
 
 test("errorText: message 为空 → 只留类型（不留悬着的冒号）", () => {

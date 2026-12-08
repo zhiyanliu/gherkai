@@ -1746,6 +1746,28 @@ class CloudTarget:
         return [self.kicker_lambda, self.reconciler_lambda, self.exit_observer_lambda]
 
 
+class PrefixSource(Enum):
+    """部署前缀取自解析链的哪一层（层次与顺序见 ADR 0053 决策 2）：运行侧的云端命令在入口核前缀时据它点名这个值取自哪里（ADR 0033
+    「命名」节「prefix 的取值规则」条）。"""
+
+    OPTION = "option"            # 命令行选项 --prefix
+    ENVIRONMENT = "environment"  # 环境变量 AWS_RESOURCE_PREFIX
+    CONFIG_FILE = "config_file"  # 项目配置文件的 [cloud] prefix
+    DEFAULT = "default"          # 三层都没有给，取 `names.DEFAULT_PREFIX`
+
+
+def resolve_prefix(prefix: str | None, *, config_prefix: str | None = None) -> "tuple[str, PrefixSource]":
+    """部署前缀的解析，连同取自哪一层：flag > `AWS_RESOURCE_PREFIX` > 配置文件 > `DEFAULT_PREFIX`（配置文件层排在环境变量之后，ADR 0053
+    决策 2）。顺序只写在这里：`resolve_cloud_target` 与运行侧云端命令在入口对前缀的检查都经它，两处判的是同一个解析值。空字符串与没有给
+    同样处理，落到下一层。只解析、不核取值规则（规则在 `names.validate_prefix`）。"""
+    for value, source in ((prefix, PrefixSource.OPTION),
+                          (os.environ.get("AWS_RESOURCE_PREFIX"), PrefixSource.ENVIRONMENT),
+                          (config_prefix, PrefixSource.CONFIG_FILE)):
+        if value:
+            return value, source
+    return _names.DEFAULT_PREFIX, PrefixSource.DEFAULT
+
+
 def resolve_cloud_target(
     *, prefix: str | None = None, region: str | None = None, profile: str | None = None,
     config_prefix: str | None = None, config_region: str | None = None, config_profile: str | None = None,
@@ -1753,14 +1775,15 @@ def resolve_cloud_target(
     """把入口前端已解析的 flag 值解析成 `CloudTarget`（纯字符串推导 + region 落实，不连 AWS）。
 
     配置文件层（ADR 0053 决策 2）排在环境变量之后、默认值之前，由入口前端经 config_* 形参传入：
-    - prefix：flag > `AWS_RESOURCE_PREFIX` > 配置文件 > `DEFAULT_PREFIX`；
+    - prefix：经 `resolve_prefix`（取值顺序见其 docstring）。这里只做推导、不核前缀的取值规则：运行侧的云端命令在入口的入参校验一层
+      核过（ADR 0033「命名」节「prefix 的取值规则」条）；
     - 各资源名（runs 表、events 表、产物桶、cluster、三个 Lambda）：只由 prefix 推出。没有给单个资源另起名字的参数、环境变量或配置键
       （ADR 0033「命名」一节；被拒方案是同一节末的「给表与桶单独起名的覆盖层」）：后端由 `deploy` 按一个前缀建全套，另指一张表或一个桶，
       指到的不是这个前缀对应的后端。推进器用的值由 IaC 注入它的环境变量（ADR 0016 决策 C）；
     - profile / region：经 `resolve_aws_identity`（取值顺序见其 docstring；region 落实成具体字符串）。
     """
     region, profile = resolve_aws_identity(region, profile, config_region=config_region, config_profile=config_profile)
-    prefix = prefix or os.environ.get("AWS_RESOURCE_PREFIX") or config_prefix or _names.DEFAULT_PREFIX
+    prefix, _source = resolve_prefix(prefix, config_prefix=config_prefix)
     # 两个推进 Lambda 的名字与处置方比对报告前缀所读的是同一份（`advancer_lambdas`），名字只由一处推出
     kicker_lambda, reconciler_lambda = advancer_lambdas(prefix)
     return CloudTarget(

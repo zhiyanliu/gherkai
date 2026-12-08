@@ -48,7 +48,7 @@ import {
 import { buildInstruction } from "./argument.mjs";
 // step 级机读证据（ADR 0042）：SDK 结构 → gherkai 自有 schema 的映射与落盘全住那个模块；此处只挂钩子。
 import { stepEvidenceRef, executionsLength, EVIDENCE_KIND, ENGINE, type EvidenceHook } from "./evidence.mjs";
-import { errorText, oneLineError } from "../lib/error-text.mjs";  // 失败原因压成一行有界文本（ADR 0042；与 evidence 侧同一规则）
+import { errorText, oneLineError } from "../lib/error-text.mjs";  // 失败原因压成一行（ADR 0042 决策一「一行化规则」；与 evidence 侧同一规则）
 import { redactSecrets } from "../lib/redact.mjs";  // stderr 诊断行的脱敏出口（见下 log）
 import "./deterministic.steps.mjs";  // 内建脚手架（ADR 0022 退役 bdd 层后迁入 worker/）——**先于**使用方 steps 注册
 import { EXTRA_HTTP_HEADERS_ENV, INCOMPLETE_DEFINITION_MESSAGE, SESSION_WARMUP_KEY, SESSION_WARMUP_URL_ENV } from "../lib/tunnel-warmup.mjs";
@@ -898,8 +898,8 @@ async function runStep(
     } else if (dispatch.matchError !== null) {
       // ① 确定性注册表（ADR 0022；内建导航也是其中一条，ADR 0020 第 3 条）：命中但关键字不在条目声明里（ADR 0050 决策 1）与
       //    命中多条都是注册表层面的写法 / 配置错误：直接记 engine_error，不经消息文本的网络启发（冲突消息内联 step 原文与各条
-      //    模式，其中的 ssl / timeout 字样不是网络故障；对齐 Nova 按异常类型分类）。消息走与其它失败同一条有界归一化（一行、
-      //    封顶）但不带异常类型名（类型名是内部指代，ADR 0039）；与 Nova 侧一致
+      //    模式，其中的 ssl / timeout 字样不是网络故障；对齐 Nova 按异常类型分类）。消息与异常文本的失败原因同一种取法（首个
+      //    非空行、封顶 300 个码点）但不带异常类型名（类型名是内部指代，ADR 0039）；与 Nova 侧一致
       verdict("error", "engine_error", oneLineError(dispatch.matchError.message));
     } else if (dispatch.selected !== null) {
       // 命中走精确 handler、不投票；AssertionError→failed，其它→error
@@ -914,9 +914,12 @@ async function runStep(
         try {
           await surface.execute(() => call(groups));
         } catch (e) {
-          // 断言异常记 failed；带归类标记的（守卫判过结果未知或会话丢失，即便 handler 抛的是断言）按标记归类
+          // 断言异常记 failed；带归类标记的（守卫判过结果未知或会话丢失，即便 handler 抛的是断言）按标记归类。断言的说明整段都是
+          // 判定的原因（node:assert 的两边的值在首行之后）：取全部行折成一行、不按码点截断，长度只受事件说明的上限约束（下面的
+          // boundEvent）；处理之后为空串时用 worker 自己的一句（ADR 0042 决策一「一行化规则」取行表）
           if (readClassification(e) === null && (e instanceof DeterministicAssertion || (e as Error).name === "AssertionError")) {
-            ev.status = "failed"; ev.errorType = "assertion_failed"; ev.message = (e as Error).message || `确定性断言未过：${text}`;
+            ev.status = "failed"; ev.errorType = "assertion_failed";
+            ev.message = oneLineError((e as Error).message, null, "all") || `确定性断言未过：${text}`;
           } else {
             fromHandler = true;
             throw e; // 其它异常 → 落到下面 catch，记 error

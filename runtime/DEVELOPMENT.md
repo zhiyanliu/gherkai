@@ -54,7 +54,7 @@
     装配决定，所以由这里给出，ADR 0054 决策三「持锁的描述符」、ADR 0030 决定四；每次调用新建一个，调用方不依赖是不是同一个实例）/
     `build_cloud_stores` / `local_result_store`（本机推进器用的判定存储：本地文件存储外面套 core 的 `RetryingResultStore`，保存失败按 1、2、4 秒退避重试；`build_local_stores` 与 `detached.assemble_local_run` 都经它装配，云端的组合根不套，ADR 0030 决定三「保存明细失败」条）/ `resolve_cloud_target`（返回 `CloudTarget`：由前缀推出的云资源完整名称 +
     region/profile 一处解析，没有单个资源的覆盖）/ `resolve_aws_identity`（profile 与 region 解析链的唯一实现，返回 (region, profile)，三层都没有给 profile
-    时为 None；`resolve_cloud_target` 与本机后台宿主都经它）/ `copyable_option`·`backend_locator`·`deploy_command`（给人照抄的命令里的「选项加值」、
+    时为 None；`resolve_cloud_target` 与本机后台宿主都经它）/ `resolve_prefix` 与 `PrefixSource`（部署前缀取值顺序的唯一实现，返回解析出的前缀连同它取自哪一层；只解析、不核取值规则；`resolve_cloud_target` 与两侧命令入口的前缀检查都经它，ADR 0053 决策 2）/ `copyable_option`·`backend_locator`·`deploy_command`（给人照抄的命令里的「选项加值」、
     定位一套云端后端的一段与 `gherkai deploy` 一族命令：解析出的 profile 不论来源都带、为 None 时不带，`backend_locator` 的前缀为 None 时写占位 `<前缀>`；`deploy_command` 的 `provider` 形参是
     `--provider` 的取值，运行侧传 `names.CLOUD_DEPLOY_PROVIDER`，部署侧传前端交来的 entry point 名，ADR 0041 决策六「照抄的云端命令」「照抄的部署命令」
     两条）/
@@ -113,7 +113,7 @@
 - `devicefarm.py` —— 部署与诊断用的 Device Farm 客户端（ADR 0051 决策 10「调用归属」「项目」、决策 6）：`project_name`（项目名 `{prefix}devices`）/ `read_project_arn`（从后端区域的 SSM 读项目 ARN，ssm client 由调用方注入）/ `resolve_or_create_project`（供 `deploy` 在 cdk 之前找回或建立项目；记录的项目已不存在时经 `warn` 回调立即发出警告）/ `verify_project`（供 `diff` 用 GetProject 只读核对 SSM 记录的项目：存在为 True，NotFound 为 False，不按名称列举、不建立）/ `list_open_sessions`（供 `doctor` 列出未到 COMPLETED 的会话）/ `is_access_denied`（provider 判定读 SSM 失败是否为无权限，与本模块共用一份错误码集合）；无权限归为 `DeviceFarmAccessDenied`（记录的项目已不存在而找回或新建又被拒时带 `stored_project_missing`）、同名项目多于一个归为 `AmbiguousProject`，其余 botocore 异常原样抛出。Python 侧唯一构造 devicefarm 客户端的地方，区域恒为 `names.DEVICE_FARM_REGION`（构造点、区域与延迟导入的护栏在 `tests/test_devicefarm_client_placement.py`）；不创建、不停止会话（护栏在 `tests/test_devicefarm.py`）
 - `app_upload.py` —— 安装包上传到 S3 应用前缀（ADR 0051 决策 9）：按内容哈希定键、managed 桶打标签与按保留承诺同键刷新、本机应用桶只做存在性复用；s3 client 由调用方注入
 - `names.py` —— 资源命名真源（零依赖；`deploy_aws/gherkai_deploy_aws/names.py` 直接 re-export 后再加 provider 特有常量，
-  避免复刻）：资源名（含 Device Farm 项目名与固定区域 `DEVICE_FARM_REGION`）/ SSM 路径 / Device Farm 项目 ARN 校验与会话 ARN 前缀、交互端点资源的推导（task role 授权用）/ 安装包在产物桶里的键前缀、标签与过期和保留天数（`APP_OBJECT_*`，IaC 与上传侧共用）/ 引擎产物子目录名 `ARTIFACT_SUBDIR` / ECR repo 名 / 血缘 tag 键 / worker 镜像 variant 名与对应关系记录的键（`validate_variant`
+  避免复刻）：资源名（含 Device Farm 项目名与固定区域 `DEVICE_FARM_REGION`）/ 部署前缀取值规则的唯一判定 `validate_prefix`（只许小写字母、数字与连字符，长度不超过 `prefix_max_len()`；用到前缀的部署命令与运行侧的云端命令在入口调它，合成期的 stack 也调它，ADR 0033「命名」节）/ SSM 路径 / Device Farm 项目 ARN 校验与会话 ARN 前缀、交互端点资源的推导（task role 授权用）/ 安装包在产物桶里的键前缀、标签与过期和保留天数（`APP_OBJECT_*`，IaC 与上传侧共用）/ 引擎产物子目录名 `ARTIFACT_SUBDIR` / ECR repo 名 / 血缘 tag 键 / worker 镜像 variant 名与对应关系记录的键（`validate_variant`
   是 variant 名的**唯一校验点**，variant 名就是 ECR 里的 tag，不带发行版本；`worker_variant_key` 拼 `worker-variant/<engine>/<variant>`，ADR 0038）
 - `tunnel.py` —— 隧道 provider（ADR 0035；鉴权按 ADR 0051 决策 13）：`TunnelProvider` 两个入口，前置检查 `check_prerequisites`（真正导入一次
   SDK、查环境变量 `NGROK_AUTHTOKEN`）与起隧道 `start(local_origin, *, closes_at, timeout_s)`。`NgrokTunnel` 经 ngrok 官方 Python SDK 在宿主进程里

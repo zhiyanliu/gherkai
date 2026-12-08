@@ -3,12 +3,21 @@
 与 Midscene 引擎 run-scope.test.ts **对称**：纯逻辑、注 fake nova、不连 AWS、零费用。
 覆盖 v1.0 最核心、最易回归的派发逻辑——四条互斥分支 + 投票判定 yes>votes_n/2 + 异常网络分类。
 事件经注入的 fake sink（_FakeSink，fixture `captured`）收集读回——sink 作参数注入 _run_step/_run_scenario
-（对称 Midscene testSink；ADR 0024 I/O 边缘可注入接口，此前 emit 是模块级、迁移后可注 fake 打桩）。
+（对称 Midscene testSink；ADR 0024 I/O 边缘可注入接口，此前 emit 是模块级、迁移后可注 fake 打桩）。说明的截断与整行的脱敏在真实的
+事件出口里，核它们的用例经 `_through_the_sink` 把真实的 EventSink 接到内存里的事件通道上。
 """
+import io
+import sys
+from pathlib import Path
+
 import pytest
 
 from gherkai_worker_novaact import deterministic as _d
 from gherkai_worker_novaact import run_scope as rs
+from gherkai_worker_novaact.lib.event_sink import EventSink
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "cli" / "tests"))
+from _exits import CallExit, call_exit, json_lines, typed  # noqa: E402
 
 
 class _Meta:
@@ -258,6 +267,94 @@ def test_deterministic_then_carries_no_votes(captured, outcome):
     assert done == [expected]  # 恰好一条，整条比对：没有 votes 键，也没有别的多余字段
 
 
+def _through_the_sink(nova, step, votes_n=1):
+    """经真实的事件出口执行一步：返回 (出口, 写到事件通道上的各条事件, 写进 worker 日志的各行)。说明的截断与整行的脱敏都在事件出口
+    （lib/event_sink.py 的 `EventSink.emit`），所以要核它们的用例从这里取事件，不经 `_FakeSink`。"""
+    out = io.StringIO()
+    logged: list[str] = []
+    got = call_exit(rs._run_step, nova, "sc:0", step, votes_n, EventSink(out=out, log=logged.append))
+    return got, json_lines(out.getvalue()), logged
+
+
+def _cut_notice(size: int, full: str) -> str:
+    """说明超过事件说明的上限时写进 worker 日志的那一行（lib/event_bounds.py）：size 是完整说明的字节数。"""
+    return f"worker: scenario sc:0 的 step 0 的说明长 {size} 字节，超过 8192 字节的上限，上报的说明只保留开头部分；完整说明：{full}"
+
+
+# 判为 failed 的确定性 step：断言的说明取全部行、折成一行、不按码点截断，处理之后为空串时用 worker 自己的一句（ADR 0042 决策一
+# 「一行化规则」取行表）；长度只受事件说明的上限约束（8192 字节，ADR 0024「单条事件的大小」条），所以从真实的事件出口取。第一格是
+# Playwright 的 expect 给了自定义说明时的形态（说明、期望值、实际值与调用记录各占一行）；令牌与签名参数的值里带 U+0085、U+FEFF 时
+# 整段盖住（一行化之前先对整段原文脱敏）；词间的 U+FEFF 折成空格（空白字符集 W 里有它，Python 的缺省空白集里没有）
+@pytest.mark.parametrize(("raised", "message", "logged"), [
+    ("购物车数量不对\nExpected value: '2'\nActual value: 3 \nCall log:\n  - Expect \"to_have_text\" with timeout 5000ms\n"
+     "  - waiting for locator(\"#count\")\n",
+     "购物车数量不对 Expected value: '2' Actual value: 3 Call log: - Expect \"to_have_text\" with timeout 5000ms "
+     "- waiting for locator(\"#count\")", []),
+    ("原因\r\n\r\n\t \r\n期望 2\r实际 3", "原因 期望 2 实际 3", []),
+    ("第一行\n" + "长" * 400, "第一行 " + "长" * 400, []),
+    ("期望 2\ufeff实际 3", "期望 2 实际 3", []),
+    ("断言未过 https://x.amazonaws.com/remote-endpoint/tok\x85rest\n实际 3",
+     "断言未过 https://x.amazonaws.com/remote-endpoint/*** 实际 3", []),
+    ("断言未过 https://h/?X-Amz-Signature=ab\ufeffcd&X-Amz-Date=20260101",
+     "断言未过 https://h/?X-Amz-Signature=***&X-Amz-Date=20260101", []),
+    # 折成一行之后恰是 8192 字节（8184 个码点）：整段写出，排在最后的实际值不丢，不写日志
+    ("期望 2\n" + "x" * 8174 + "\n实际 3", "期望 2 " + "x" * 8174 + " 实际 3", []),
+    # 折成一行之后是 9018 字节：上报的说明截到 8192 字节之内，折成一行的完整说明写一行日志
+    ("期望 2\n" + "x" * 9000 + "\n实际 3", "期望 2 " + "x" * 8183, [_cut_notice(9018, "期望 2 " + "x" * 9000 + " 实际 3")]),
+    ("\n\u3000\x85", "确定性断言未过：购物车数量是 3", []),
+    ("", "确定性断言未过：购物车数量是 3", []),
+], ids=["expect-style", "blank-lines-and-crlf", "longer-than-300", "bom-between-words", "endpoint-token-with-nel",
+        "signature-with-bom", "exactly-at-the-limit", "over-the-limit", "blank-after-folding", "empty"])
+def test_deterministic_assertion_message_is_folded_into_one_line(raised, message, logged):
+    saved = list(_d._REGISTRY)
+    try:
+        @_d.deterministic(r"^购物车数量是 (?P<n>\d+)$", description="测试：确定性断言", example="Then 购物车数量是 2",
+                          keywords=("Then",))
+        def _count_is(ctx, n):
+            raise AssertionError(raised)
+
+        nova = _FakeNova()
+        got = _through_the_sink(nova, _step("Then", "购物车数量是 3"))
+    finally:
+        _d._REGISTRY[:] = saved
+
+    assert typed((got, nova.calls)) == ((CallExit("failed", "", ""), [
+        {"type": "step_started", "scenarioId": "sc:0", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": "failed", "errorType": "assertion_failed",
+         "message": message},
+    ], logged), [])
+
+
+# worker 自己拼的句子（AI 断言未过多数票、确定性 step 带了多行参数、断言的说明为空时的那一句）不经一行化规则：嵌进去的 step 正文照原样，
+# 与 explain 里这一步的 text 逐字相同（ADR 0042 决策一导言）。Scenario Outline 的单元格写 `\n` 转义时，代入之后的正文里有真实的换行
+@pytest.mark.parametrize(("step", "ballots", "calls", "done"), [
+    (_step("Then", "页面显示\n成功"), [False], [("act_get", "页面显示\n成功")],
+     {"status": "failed", "votes": {"yes": 0, "total": 1}, "errorType": "assertion_failed",
+      "message": "AI 断言未过多数票（0/1）：页面显示\n成功"}),
+    ({**_step("Then", "购物车\n数量是 3"), "argument": {"kind": "docString", "content": "x"}}, [], [],
+     {"status": "error", "errorType": "engine_error", "message": "确定性 step 不接受多行参数（DataTable / DocString）：购物车\n数量是 3"}),
+    (_step("Then", "购物车\n数量是 3"), [], [],
+     {"status": "failed", "errorType": "assertion_failed", "message": "确定性断言未过：购物车\n数量是 3"}),
+], ids=["ai-assertion-votes", "deterministic-with-argument", "blank-assertion-message"])
+def test_sentences_the_worker_composes_keep_the_step_text_as_written(step, ballots, calls, done):
+    saved = list(_d._REGISTRY)
+    try:
+        @_d.deterministic(r"^购物车\n数量是 (?P<n>\d+)$", description="测试：确定性断言", example="Then 购物车数量是 2",
+                          keywords=("Then",))
+        def _count_is(ctx, n):
+            raise AssertionError("")
+
+        nova = _FakeNova(bool_seq=ballots)
+        got = _through_the_sink(nova, step)
+    finally:
+        _d._REGISTRY[:] = saved
+
+    assert typed((got, nova.calls)) == ((CallExit(done["status"], "", ""), [
+        {"type": "step_started", "scenarioId": "sc:0", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, **done},
+    ], []), calls)
+
+
 # ---- act 中途网络瞬时失败 → error/network_error（ADR 0028 act 中途分类，对称 Midscene）----
 def test_act_transient_network_is_network_error(captured):
     import socket
@@ -278,6 +375,27 @@ def test_act_non_network_is_engine_error(captured):
     r = rs._run_step(nova, "sc:0", _step("When", '"做事"'), 1, captured)
     assert r == "error"
     assert _done(captured)["errorType"] == "engine_error"
+
+
+# 拼进 step_done.message 的类名同样折成一行（ADR 0042 决策一「一行化规则」：取全部行、不截断）；折成空串时按没有类型处理，只留信息，
+# 信息也为空时写 Error（与 Midscene 的 errorText 同一规则）。分类照旧按异常本身（ConnectionError 的子类归网络瞬时故障），不看显示的文字
+@pytest.mark.parametrize(("name", "base", "raised", "error_type", "message"), [
+    ("Upstream\nReset", ConnectionError, "reset\nCall log: ...", "network_error", "Upstream Reset: reset"),
+    ("Plugin\nFailure", Exception, "", "engine_error", "Plugin Failure"),
+    ("\x85Timeout\u2028Error\ufeff ", Exception, "boom", "engine_error", "Timeout Error: boom"),
+    ("\x1f\u3000", Exception, "boom", "engine_error", "boom"),
+    ("\x1f\u3000", Exception, "", "engine_error", "Error"),
+    ("E" * 400, Exception, "boom", "engine_error", "E" * 400 + ": boom"),
+], ids=["line-break-in-name", "line-break-in-name-and-empty-message", "blanks-around-and-inside-name", "blank-name",
+        "blank-name-and-empty-message", "name-longer-than-300"])
+def test_error_message_folds_the_class_name_into_one_line(captured, name, base, raised, error_type, message):
+    nova = _FakeNova(act_raises=type(name, (base,), {})(raised))
+    r = rs._run_step(nova, "sc:0", _step("When", '"做事"'), 1, captured)
+    assert (r, nova.calls, list(captured)) == ("error", [("act", "做事")], [
+        {"type": "step_started", "scenarioId": "sc:0", "stepIndex": 0},
+        {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": "error", "errorType": error_type,
+         "message": message},
+    ])
 
 
 # ---- _classify_act_error：SDK 异常树细分（ADR 0024 errorType 细化）----

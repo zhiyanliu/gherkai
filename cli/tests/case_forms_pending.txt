@@ -19,9 +19,6 @@ cli/tests/test_project_config.py	entry-wrapped	2
 cli/tests/test_settle_cloud.py	exit-partial	8
 cli/tests/test_settle_cloud.py	json-loads	1
 cli/tests/test_skill_install.py	entry-main	1
-cli/tests/test_tunnel_cli.py	entry-main	1
-cli/tests/test_tunnel_cli.py	entry-readouterr	1
-cli/tests/test_tunnel_cli.py	entry-wrapped	1
 core/tests/test_conditional_writes.py	raises	3
 core/tests/test_ddb_run_store.py	raises	4
 core/tests/test_list_runs.py	raises	1
@@ -29,7 +26,6 @@ core/tests/test_local_run_store_lock.py	raises	9
 core/tests/test_plan.py	raises	3
 core/tests/test_run_status.py	raises	1
 core/tests/test_terminal.py	raises	1
-deploy_aws/tests/test_workers.py	exit-partial	19
 engines/novaact/tests/test_tunnel_warmup.py	entry-worker-main	4
 runtime/tests/test_backend_data_versions.py	raises	2
 runtime/tests/test_compose.py	raises	2

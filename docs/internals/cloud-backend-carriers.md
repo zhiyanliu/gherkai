@@ -112,7 +112,7 @@ cloud 提交是**定义期解析、运行期照抄**，这是「重推 variant �
 
 两条配套事实：
 
-- **两侧 prefix 必须一致**：部署侧与提交侧共用同一个解析函数 `compose.resolve_cloud_target`。部署侧的取值顺序是 flag > `AWS_RESOURCE_PREFIX` > `names.DEFAULT_PREFIX`；提交侧在环境变量之后、默认名之前，还有项目配置文件 `gherkai.toml` 的 `prefix` 一层，部署命令不读这个文件。项目在配置文件里写了 prefix 时，部署方要用 `--prefix` 或 `AWS_RESOURCE_PREFIX` 给出同一个值，CDK 建出的名才与提交侧推导的一致；不一致时 preflight 报出 prefix 并以退出码 2 结束。
+- **两侧 prefix 必须一致**：部署侧与提交侧共用同一个解析函数 `compose.resolve_cloud_target`，前缀的取值顺序只写在它调用的 `compose.resolve_prefix` 里；前缀的取值规则（只许小写字母、数字与连字符，有长度上限）由 `names.validate_prefix` 判定，两侧在命令入口、发出任何 AWS 请求之前核它（ADR 0033「命名」节）。部署侧的取值顺序是 flag > `AWS_RESOURCE_PREFIX` > `names.DEFAULT_PREFIX`；提交侧在环境变量之后、默认名之前，还有项目配置文件 `gherkai.toml` 的 `prefix` 一层，部署命令不读这个文件。项目在配置文件里写了 prefix 时，部署方要用 `--prefix` 或 `AWS_RESOURCE_PREFIX` 给出同一个值，CDK 建出的名才与提交侧推导的一致；不一致时 preflight 报出 prefix 并以退出码 2 结束。
 - **一个 variant 在每个引擎上只有一个当前镜像**：对应关系记录每个（引擎，variant）一条、键不带发行版本（`worker-variant/<engine>/<variant>`），不同发行版本推同一个 variant 写的是同一条记录；重派生与 `list-workers` 遍历的是全部记录（`workers.engine_mappings` 接收一次枚举好的参数序列，按引擎筛）。要让两套 step 并存用两个 variant 名，要让两个版本的后端并存用两个 prefix（上条）。
 
 云端后端只有 `submit --backend cloud` 一种执行方式，建 run 时 STATE 上带 `detached` 标记，它只作描述：kicker 的流过滤按条目与写的种类匹配，两个推进 Lambda 的各入口先过同一道闸（读运行态与提交记录的头），exit-observer 不读 runs 表，都不看这个标记。闸与 run 结束之后的清扫见 [`execution-and-reconciliation.md`](./execution-and-reconciliation.md) §7。

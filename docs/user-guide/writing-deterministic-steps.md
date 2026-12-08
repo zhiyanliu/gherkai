@@ -146,7 +146,7 @@ handler 只拿到上下文与具名组。多行参数只对 AI step 有效：命
 | handler 的行为 | 这一步的判定 | 说明 |
 |---|---|---|
 | 正常返回 | `passed` | 不投票 |
-| Nova Act：抛 `AssertionError`（`assert` 语句即可） | `failed` | 异常消息进 step 的错误信息 |
+| Nova Act：抛 `AssertionError`（`assert` 语句即可） | `failed` | 异常消息进 step 的错误信息，多行消息折成一行（各行以一个空格相连，空行去掉） |
 | Midscene：抛 `DeterministicAssertion` 或 `node:assert` 的 `AssertionError` | `failed` | 同上 |
 | 抛其它任何异常 | `error` | 属执行错误，不是断言未过 |
 

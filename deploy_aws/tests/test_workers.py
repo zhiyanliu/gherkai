@@ -55,7 +55,7 @@ from _deploy_exits import (  # noqa: E402
     fixed_clock,
     shells_of,
 )
-from _exits import AwsRequest, Exit, Raised, Table, aws_requests, json_doc, outcome, parse_output  # noqa: E402
+from _exits import AwsRequest, Exit, Raised, Table, aws_requests, json_doc, matching, outcome, parse_output, typed  # noqa: E402
 
 PREFIX = "gherkai-"
 VERSION = "1.4.0"
@@ -246,6 +246,10 @@ class FakeContainer:
             raise ContainerError("模拟 GHCR 拉取失败")
 
 
+# 不给 `digests` 时替身给出的第一个摘要（按序生成的第一个）
+FIRST_DIGEST = "sha256:" + "0" * 63 + "1"
+
+
 def _fake_push_digest_not_found(ref: str) -> str:
     """替身取不到摘要时 `PushDigestNotFound` 带的文字。生产一侧的措辞由 `test_container.py` 核；这里只用来核 workers 把它原样带进
     说明、接上自己的后半句。"""
@@ -369,17 +373,18 @@ class HookedEcs:
     - `on_describe(kw, n)`：第 n 次 describe（按 ARN 分别计数，从 1 计）之前调用，可改动 moto 里的状态或抛错。
     - `on_register(arn, n)`：第 n 次注册成功之后调用。
     - `after_tag(arn)`：每次 `TagResource` 成功返回之后调用。
+    - `tag_error`：`TagResource` 一律抛这个异常（请求不交给底层的 client）。
     - `untag_error`：`UntagResource` 一律抛这个异常。
     - `list_error`：`ListTaskDefinitions` 一律抛这个异常。
     - `tagged` 记下每次 `TagResource` 请求的 ARN，`listed` 记下每次 `ListTaskDefinitions` 请求的参数（请求发出即记，
       不论成败）；`untag_failed` 记下底层 `UntagResource` 报错的 ARN（`untag_error` 注入的不算）。
     """
 
-    def __init__(self, inner, *, registered_at=None, on_describe=None, on_register=None, after_tag=None,
+    def __init__(self, inner, *, registered_at=None, on_describe=None, on_register=None, after_tag=None, tag_error=None,
                  untag_error=None, list_error=None):
         self._inner = inner
         self.registered_at, self.on_describe, self.on_register = registered_at, on_describe, on_register
-        self.after_tag = after_tag
+        self.after_tag, self.tag_error = after_tag, tag_error
         self.untag_error, self.list_error = untag_error, list_error
         self.describes: dict[str, int] = {}
         self.registered: list[str] = []
@@ -412,6 +417,8 @@ class HookedEcs:
 
     def tag_resource(self, **kw):
         self.tagged.append(kw["resourceArn"])
+        if self.tag_error is not None:
+            raise self.tag_error
         resp = self._inner.tag_resource(**kw)
         if self.after_tag:
             self.after_tag(kw["resourceArn"])
@@ -532,42 +539,49 @@ def _command(argv: list[str], *, aws, container=None, version: str | None = VERS
     return rig.run(argv), rig
 
 
-def _push(aws, container, *, engine="novaact", variant="login", set_default=False, now=NOW, version=VERSION, clock=None):
+def _push(aws, container, *, engine="novaact", variant="login", set_default=False, now=NOW, version=VERSION, clock=None) -> Exit:
     """`gherkai deploy push-worker acme:img --engine <engine> --variant <variant> [--set-default] --prefix <PREFIX> --region <REGION>`
-    从命令行入口执行（`_command`）：容器引擎是 `container`，时钟停在 `now`（给出 `clock` 时用它）。返回（退出码，整个标准输出）；
-    push-worker 的说明都在标准输出，标准错误须为空。前缀与 region 调用时现读（真实账户装置改写这两个属性之后同样生效）。"""
+    从命令行入口执行（`_command`）：容器引擎是 `container`，时钟停在 `now`（给出 `clock` 时用它）。返回整份出口（`Exit`：退出码、整个
+    标准输出、整个标准错误）：做成了什么在标准输出，诊断、警告、过程说明与给读者的下一步在标准错误（ADR 0041 决策三）。前缀与 region
+    调用时现读（真实账户装置改写这两个属性之后同样生效）。"""
     got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", engine, f"--variant={variant}",
                           *(["--set-default"] if set_default else []), "--prefix", PREFIX, "--region", REGION],
                          aws=aws, container=container, version=version, clock=clock or _at(now))
-    assert got.err == "", got.err
-    return got.code, got.out
+    return got
 
 
-def _list_workers(*, out, aws=None, version: str | None = VERSION, profile: str | None = None) -> int:
-    """`gherkai deploy list-workers --prefix <PREFIX> --region <REGION> [--profile <profile>]` 从命令行入口执行（`_command`），返回退出码。
-    整个标准输出一次交给 `out`；标准错误不为空时照原样写回标准错误。"""
+def _list_workers(*, aws=None, version: str | None = VERSION, profile: str | None = None) -> Exit:
+    """`gherkai deploy list-workers --prefix <PREFIX> --region <REGION> [--profile <profile>]` 从命令行入口执行（`_command`），返回整份
+    出口（`Exit`）：读到的内容在标准输出，连不上、比不上与读失败的说明在标准错误。"""
     got, _rig = _command(["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION,
                           *(["--profile", profile] if profile is not None else [])], aws=aws, version=version)
-    if got.err:
-        sys.stderr.write(got.err)
-    if got.out:
-        out(got.out)
-    return got.code
+    return got
 
 
-def _deploy_steps(*, out, container, aws=None, version: str | None = VERSION, clock=None) -> int:
+def _deploy_steps(*, container, aws=None, version: str | None = VERSION, clock=None) -> Exit:
     """`gherkai deploy --vpc default --prefix <PREFIX> --region <REGION>` 从命令行入口执行（`_command`），停在 cdk 之后的镜像步骤里：
     后端没有这个 stack（第一次部署，cdk 之前不读 VPC 取值记录与数据版本），cdk 以 0 结束、不写参数，各步读到的是用例摆好的后端；Device
-    Farm 按名称找回装置给的项目。返回退出码；镜像步骤的说明（整个标准输出）交给 `out`。标准错误须是 cdk 之前的那几句：纯发行
-    版本先探活一次容器引擎（不可用只警告），之后是找回项目的那一句。"""
+    Farm 按名称找回装置给的项目。返回整份出口（`Exit`）：镜像步骤做成了什么在标准输出；标准错误先是 cdk 之前的那几句
+    （`_before_cdk`），再是镜像步骤的诊断、警告与各步的标题。"""
     got, _rig = _command(["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION], aws=aws, container=container,
                          version=version, clock=clock, cdk=Cdk(0))
+    return got
+
+
+def _synced_titles(version: str = VERSION) -> str:
+    """deploy 同步两个引擎的基础镜像时标准错误上的两个标题（过程）。"""
+    return "".join(f"\n== 基础镜像同步 {e}：ghcr.io/zhiyanliu/gherkai-worker-{e}:{version} ==\n" for e in ("novaact", "midscene"))
+
+
+# 第一次部署、后端没有默认指针也没有对应关系记录时，镜像步骤在标准输出上做成的结果：第 3 步初始化默认指针，第 4 步无事可做
+_FIRST_DEPLOY_DONE = "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n各 variant 的 worker 运行配置已是最新，无需更新\n"
+
+
+def _before_cdk(container, version: str | None = VERSION) -> str:
+    """`_deploy_steps` 那条 deploy 在 cdk 之前写到标准错误的几句：纯发行版本先探活一次容器引擎（不可用只警告），之后是找回项目的那一句。"""
     warned = getattr(container, "probe_error", None) if compose.is_pure_release(version or names.UNKNOWN_RELEASE_VERSION) else None
-    assert got.err == ((f"警告：{warned}\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。\n" if warned else "")
-                       + f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n"), got.err
-    if got.out:
-        out(got.out)
-    return got.code
+    return ((f"警告：{warned}\n     stack 照常部署；部署之后同步基础镜像要用容器引擎。\n" if warned else "")
+            + f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n")
 
 
 def _matching_compared() -> "dv.DataVersionsComparison":
@@ -618,11 +632,47 @@ def _seeded(templates: dict[str, str]) -> dict[str, str]:
 
 
 def _pushed(variant: str, digest: str, revision: int, *, engine: str = "novaact") -> str:
-    """push-worker 推送成功时标准输出末尾的那几行：引擎与 variant、ECR 里的 tag、digest、写进对应关系记录的 revision（这个 family 的
-    第 `revision` 个），与提交时怎样选用它。前缀、区域与账号调用时现读（真实账户装置改写这三个属性之后同样成立）。"""
+    """push-worker 推送成功时标准输出末尾的那一块：引擎与 variant、ECR 里的 tag、digest、写进对应关系记录的 revision（这个 family 的
+    第 `revision` 个）。前缀、区域与账号调用时现读（真实账户装置改写这三个属性之后同样成立）。"""
     return (f"\n✓ {engine} / variant {variant}\n  tag       {variant}\n  digest    {digest}\n"
-            f"  revision  arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}{engine}-worker:{revision}\n"
-            f"提交时用 --worker-variant {variant}\n")
+            f"  revision  arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}{engine}-worker:{revision}\n")
+
+
+def _aws_call_failed(reason: str) -> str:
+    """push-worker 在推送路径上遇到别的 AWS 调用失败时（兜底的那一支）标准错误上的整句：原错误与所需的部署方权限。前缀调用时现读。"""
+    return (f"AWS 调用失败：{reason}\n需要部署方权限（向 worker 镜像 ECR 仓库推送所需的 ecr:BatchCheckLayerAvailability/"
+            "InitiateLayerUpload/UploadLayerPart/CompleteLayerUpload/PutImage，另需 ecr:GetAuthorizationToken/DescribeImages、"
+            "ecs:RegisterTaskDefinition/ListTaskDefinitions/DescribeTaskDefinition/TagResource/UntagResource、"
+            f"iam:PassRole、SSM 读写 /{PREFIX}backend/*、运行记录表的 DescribeTable 与索引 Query），以及可用的凭证/region。\n")
+
+
+def _skipped(variant: str, revision: int, *, engine: str = "novaact") -> str:
+    """跳过注册时标准输出上的那一行（做成的结果：映射已指向这个 revision）。前缀调用时现读。"""
+    return f"{engine}/{variant}：映射已指向用当前模板与本 digest 注册的 {PREFIX}{engine}-worker:{revision}，跳过注册\n"
+
+
+# 写映射之前连续两次再读都不满足时 push-worker 标准错误上的那一句（novaact/login）
+_REREAD_GAVE_UP = ("连续两次未能确认刚注册的 novaact/login revision 可用且未被标记为待清理，映射没有改动。"
+                   "revision 可能已被标记为待清理、已注销或已删除，也可能尚未在查询结果中可见；请稍后重新执行这条命令。\n")
+
+
+def _not_on_the_other_engine(variant: str, other: str) -> str:
+    """`--set-default` 没有读到这个 variant 在另一个引擎上的有效登记时标准错误上的警告（推送命令带前端交来的 provider 名与这条
+    push-worker 的定位的一段）。前缀与 region 调用时现读。"""
+    return (f"警告：没有读到 variant `{variant}` 在 {other} 上的有效登记。\n"
+            f"     要在 {other} 上使用这个 variant，用 gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
+            f"--region {REGION} <镜像> --engine {other} --variant {variant} 推送。\n")
+
+
+def _submit_with(variant: str) -> str:
+    """push-worker 推送成功时标准错误末尾那一句：给读者的下一步，提交时怎样选用这个 variant。"""
+    return f"提交时用 --worker-variant {variant}\n"
+
+
+def _push_ok(variant: str, digest: str, revision: int, *, engine: str = "novaact", out: str = "", err: str = "") -> Exit:
+    """push-worker 推送成功的整份出口：标准输出是 `out` 加末尾那一块（`_pushed`），标准错误是 `err` 加末尾那一句（`_submit_with`）。
+    `out` 是那一块之前做成的结果（tag 原已存在时 digest 的变化、默认指针、清理回收），`err` 是之前的过程说明与警告。"""
+    return Exit(0, out + _pushed(variant, digest, revision, engine=engine), err + _submit_with(variant))
 
 
 def _listing_doc(*, novaact: list | None = None, pending: list | None = None, default_variant: str | None = None) -> dict:
@@ -729,7 +779,7 @@ def test_push_worker_happy_path(aws, monkeypatch):
     """示范：从命令行入口执行一次干净的推送（`gherkai deploy push-worker acme:img --engine novaact --variant login`）。tag 成 ECR
     目标引用、读它的标注 → 推送、digest 取自推送输出 → 从模板注册 revision（镜像按 digest、血缘 tags 齐）→ 写 SSM 对应关系记录，六个
     键（ADR 0038「push-worker 流程」步 7），协议版本与能力取自目标引用上的两个标注、不认识的键照原样记下。出口整份比对：退出码 0、
-    标准输出是成功的那几行、标准错误为空；容器引擎的整份调用序列（registry 取自取仓库地址那一次的应答、不拼 STS；推送之后不再
+    标准输出是点名推上去的镜像与 revision 的那一块、标准错误是提交时怎样选用它的那一句；容器引擎的整份调用序列（registry 取自取仓库地址那一次的应答、不拼 STS；推送之后不再
     inspect）；SSM、ECR 与 ECS 的整份请求序列（推送之后的清理只读：枚举记录、列举并描述两个 family 的 revision）；对应关系记录与注册的
     revision 读回整份。
 
@@ -751,7 +801,7 @@ def test_push_worker_happy_path(aws, monkeypatch):
 
     # 同一个 family 里，seed_backend 注册的模板是第 1 个 revision，这次推送注册的是第 2 个。前缀、region 与账号取本模块的
     # PREFIX、REGION 与 ACCOUNT（真实账户装置改写这三个属性之后同样成立）
-    assert got == Exit(0, _pushed("login", digest, 2), "")
+    assert got == _push_ok("login", digest, 2)
     repo_uri = f"{REGISTRY}/{PREFIX}novaact-worker"
     target = f"{repo_uri}:login"       # ECR 里的 tag 即 variant 名，不带发行版本
     assert c.calls == [("probe",), ("tag", "acme:img", target), ("inspect", target), ("login", REGISTRY, "AWS"), ("push", target)]
@@ -836,8 +886,7 @@ def test_push_steps_happen_in_the_order_the_flow_defines(aws):
     seed_backend(aws)
     t = _Timeline()
     spied = workers.Aws(ssm=t.client(aws.ssm, "ssm"), ecs=t.client(aws.ecs, "ecs"), ecr=t.client(aws.ecr, "ecr"), ddb=aws.ddb)
-    rc, text = _push(spied, t.container(FakeContainer()))
-    assert rc == 0, text
+    assert _push(spied, t.container(FakeContainer())) == _push_ok("login", FIRST_DIGEST, 2)
     before_push = t.events[:t.events.index(("container", "push"))]
     assert {source for source, _ in before_push} <= {"ssm", "ecr", "container"}
     assert [e for e in before_push if e[0] != "ssm"] == [
@@ -860,8 +909,7 @@ def test_digest_comes_from_the_push_output(aws):
                 f"{tag}: digest: {digest} size: 528"]
 
     c = FakeContainer(push_output=output)
-    rc, text = _push(aws, c)
-    assert rc == 0, text
+    assert _push(aws, c) == _push_ok("login", digest, 2)
     assert [k for k, *_ in c.calls].count("inspect") == 1
     record = _mapping(aws, "novaact", "login").value
     assert record["digest"] == digest
@@ -886,10 +934,9 @@ def test_push_output_without_exactly_one_result_line_exits_2_without_registering
     if tag_in_ecr:
         _put_image_with_tag(aws, "login")
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=aws.ecr, ddb=aws.ddb)
-    rc, text = _push(spies, FakeContainer(push_output=lines))
-    assert rc == 2, text
     target = f"{REGISTRY}/{PREFIX}novaact-worker:login"
-    assert text == _fake_push_digest_not_found(target) + "没有注册 revision，也没有写对应关系记录。\n"
+    assert _push(spies, FakeContainer(push_output=lines)) == Exit(
+        2, "", _fake_push_digest_not_found(target) + "没有注册 revision，也没有写对应关系记录。\n")
     assert spies.ecs.calls == [] and "put_parameter" not in spies.ssm.calls
     assert _stored(aws) == _seeded(templates)
 
@@ -917,8 +964,8 @@ class _PushedByTheEngine(FakeContainer):
 
 
 def test_push_worker_ends_with_the_engines_sentence_when_the_push_output_has_no_result_line(aws, tmp_path):
-    """经真实的 `ContainerEngine`：推送以 0 退出、输出里没有结果行时，push-worker 的整份输出是容器引擎一侧那一句接上没有注册 revision、
-    也没有写记录，以退出码 2 结束；ECS 一次都没有调用，对应关系记录不存在。"""
+    """经真实的 `ContainerEngine`：推送以 0 退出、输出里没有结果行时，push-worker 以退出码 2 结束，标准输出为空，标准错误是转来的推送
+    输出与容器引擎一侧那一句、接上没有注册 revision 也没有写记录；ECS 一次都没有调用，对应关系记录不存在。"""
     from gherkai_deploy_aws.container import ContainerEngine
 
     script = tmp_path / "docker"
@@ -926,13 +973,12 @@ def test_push_worker_ends_with_the_engines_sentence_when_the_push_output_has_no_
     script.chmod(0o755)
     templates = seed_backend(aws)
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=aws.ecr, ddb=aws.ddb)
-    rc, text = _push(spies, _PushedByTheEngine(ContainerEngine("docker", binary=str(script))))
-    assert rc == 2
     target = f"{REGISTRY}/{PREFIX}novaact-worker:login"
-    # 推送输出原样转给使用者（标准输出不是终端时逐行转写），之后是容器引擎一侧那一句与 push-worker 接上的半句
-    assert text == ("The push refers to repository [r]\n5f70bf18a086: Pushed\n"
-                    f"`{script} push {target}` 以 0 结束，但输出里没有恰好一行「login: digest: sha256:<64 位十六进制> size: <字节数>」"
-                    f"形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。没有注册 revision，也没有写对应关系记录。\n")
+    # 推送输出原样转到使用者的标准错误（那不是终端时逐行转写），之后是容器引擎一侧那一句与 push-worker 接上的半句
+    assert _push(spies, _PushedByTheEngine(ContainerEngine("docker", binary=str(script)))) == Exit(2, "", (
+        "The push refers to repository [r]\n5f70bf18a086: Pushed\n"
+        f"`{script} push {target}` 以 0 结束，但输出里没有恰好一行「login: digest: sha256:<64 位十六进制> size: <字节数>」"
+        f"形态的推送结果，没有从推送输出里取到这次推上去的镜像的摘要。没有注册 revision，也没有写对应关系记录。\n"))
     assert spies.ecs.calls == [] and "put_parameter" not in spies.ssm.calls
     assert _stored(aws) == _seeded(templates)
 
@@ -945,12 +991,11 @@ def test_arch_mismatch_exits_2_before_pushing_or_any_ecs_call(aws):
     seed_backend(aws)
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(arch="arm64")
-    rc, text = _push(aws, c)
-    assert rc == 2
-    assert text == ("镜像 'acme:img' 的平台是 linux/arm64，worker 固定 linux/amd64（云端 worker 任务是 X86_64）。\n"
-                    "重 build 时带上平台：docker build --platform linux/amd64 -t acme:img .\n"
-                    "（arm Mac 上漏 `--platform` 的后果本来要拖到 Fargate 启动期 `exec format error` 才暴露，这里提前拦下。）\n")
-    assert _rebuild_command(text, "重 build 时带上平台：") == ["docker", "build", "--platform", "linux/amd64", "-t", "acme:img", "."]
+    got = _push(aws, c)
+    assert got == Exit(2, "", ("镜像 'acme:img' 的平台是 linux/arm64，worker 固定 linux/amd64（云端 worker 任务是 X86_64）。\n"
+                               "重 build 时带上平台：docker build --platform linux/amd64 -t acme:img .\n"
+                               "（arm Mac 上漏 `--platform` 的后果本来要拖到 Fargate 启动期 `exec format error` 才暴露，这里提前拦下。）\n"))
+    assert _rebuild_command(got.err, "重 build 时带上平台：") == ["docker", "build", "--platform", "linux/amd64", "-t", "acme:img", "."]
     assert aws.ecr.calls == ["get_authorization_token"] and aws.ecs.calls == []
     assert [k for k, *_ in c.calls] == ["probe", "tag", "inspect"]
 
@@ -969,12 +1014,11 @@ def test_push_rejects_multi_platform_index_without_amd64_content_with_its_own_hi
     seed_backend(aws)
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(arch=None, os_=None, multi_platform=True)
-    rc, text = _push(aws, c)
-    assert rc == 2
-    assert text == ("镜像 'acme:img' 在本机是多平台索引，但没有 linux/amd64 的内容可推（worker 固定 linux/amd64，云端 worker 任务是"
-                    " X86_64）。\n重 build 时只构建这一个平台：docker build --platform linux/amd64 -t acme:img .\n"
-                    "（容器引擎用的是 containerd 镜像存储：多平台镜像只有拉取或构建到本机的平台才有内容。）\n")
-    assert _rebuild_command(text, "重 build 时只构建这一个平台：") == [
+    got = _push(aws, c)
+    assert got == Exit(2, "", ("镜像 'acme:img' 在本机是多平台索引，但没有 linux/amd64 的内容可推（worker 固定 linux/amd64，云端 worker 任务是"
+                               " X86_64）。\n重 build 时只构建这一个平台：docker build --platform linux/amd64 -t acme:img .\n"
+                               "（容器引擎用的是 containerd 镜像存储：多平台镜像只有拉取或构建到本机的平台才有内容。）\n"))
+    assert _rebuild_command(got.err, "重 build 时只构建这一个平台：") == [
         "docker", "build", "--platform", "linux/amd64", "-t", "acme:img", "."]
     assert aws.ecr.calls == ["get_authorization_token"] and aws.ecs.calls == []
     assert [k for k, *_ in c.calls] == ["probe", "tag", "inspect"]
@@ -985,8 +1029,9 @@ def test_missing_local_image_exits_2(aws):
     templates = seed_backend(aws)
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(exists=False)
-    rc, text = _push(spies, c)
-    assert rc == 2 and text.startswith("本地找不到镜像 'acme:img'：push-worker 只推已经构建好的镜像")
+    assert _push(spies, c) == Exit(2, "", (
+        "本地找不到镜像 'acme:img'：push-worker 只推已经构建好的镜像，不替你 build。\n"
+        "定制镜像的 Dockerfile 模板见 https://github.com/zhiyanliu/gherkai/blob/HEAD/docs/user-guide/cloud-backend.md 。\n"))
     assert [k for k, *_ in c.calls] == ["probe", "tag"]
     assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
     assert "put_parameter" not in spies.ssm.calls
@@ -1000,34 +1045,33 @@ _LABEL_P, _LABEL_C = names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION, names.IMAGE_LABE
 _INHERIT = "gherkai 发布的基础镜像带这个标注，以它为 FROM 构建的镜像会继承。没有推送这个镜像。"
 
 
-def _rejected_before_pushing(aws, labels: dict, *, version: str = VERSION, engine: str = "novaact") -> str:
-    """用带 `labels` 的镜像执行一次 push-worker：断言以退出码 2 结束，标注读自打好 tag 的目标引用，读原 digest、登录、推送都没有发生，
-    ECS 一次都没有调用，SSM 没有写，对应关系记录不存在；返回输出。"""
+def _rejected_before_pushing(aws, labels: dict, *, version: str = VERSION, engine: str = "novaact") -> Exit:
+    """用带 `labels` 的镜像执行一次 push-worker：断言标注读自打好 tag 的目标引用，读原 digest、登录、推送都没有发生，ECS 一次都没有调用，
+    SSM 没有写，对应关系记录不存在；返回整份出口，由用例与写出的期望整份比对。"""
     templates = seed_backend(aws)
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(labels=labels)
-    rc, text = _push(spies, c, engine=engine, version=version)
-    assert rc == 2, text
+    got = _push(spies, c, engine=engine, version=version)
     target = f"{REGISTRY}/{PREFIX}{engine}-worker:login"
     assert c.calls == [("probe",), ("tag", "acme:img", target), ("inspect", target)]
     assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
     assert "put_parameter" not in spies.ssm.calls
     assert _stored(aws) == _seeded(templates)
-    return text
+    return got
 
 
 def test_image_without_the_protocol_label_is_rejected_before_pushing(aws):
     """没有协议版本标注：说明这个镜像的元数据里没有它、读不出镜像的 worker 协议版本，基础镜像带它、FROM 会继承；不是比出了不同，
     不加固定话。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=None))
-    assert text == (f"镜像 acme:img 的元数据里没有 worker 协议版本标注（{_LABEL_P}），读不出镜像的 worker 协议版本。{_INHERIT}\n")
+    got = _rejected_before_pushing(aws, image_labels("novaact", protocol=None))
+    assert got == Exit(2, "", f"镜像 acme:img 的元数据里没有 worker 协议版本标注（{_LABEL_P}），读不出镜像的 worker 协议版本。{_INHERIT}\n")
 
 
 @pytest.mark.parametrize("value", ["", "abc", "0", "-1", "2.0", " 2", "2 ", "٢", "1e1", "02", "00"])
 def test_protocol_label_that_is_not_a_decimal_positive_integer_is_rejected_before_pushing(aws, value):
     """协议版本标注不是十进制正整数（空串、文字、0、负数、小数、带空白、非 ASCII 的数字、指数写法、带前导零）：点名这个标注与读到的值。"""
-    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
-    assert text == (f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {value!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
+    got = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {value!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
                     f"没有推送这个镜像。\n")
 
 
@@ -1035,23 +1079,23 @@ def test_a_long_protocol_label_is_quoted_up_to_200_bytes_cut_at_a_character_boun
     """说明里引用的标注原值至多 200 字节、截在字符边界：第 200 个字节落在一个三字节汉字中间时，引用的是它之前的 199 个字符，
     汉字与之后的内容都不出现。"""
     value = "a" * 199 + "汉" + "b" * 5000
-    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
-    assert text == (f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {'a' * 199!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
+    got = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: value})
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 {'a' * 199!r}，不是十进制正整数，读不出镜像的 worker 协议版本。"
                     f"没有推送这个镜像。\n")
 
 
 def test_a_long_ascii_protocol_label_is_quoted_up_to_exactly_200_bytes(aws):
     """原值长于 200 字节、全是单字节字符：引出的恰是前 200 个字节，不多不少。"""
-    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: "a" * 250})
-    assert text == (f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 '{'a' * 200}'，不是十进制正整数，读不出镜像的 worker 协议版本。"
+    got = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: "a" * 250})
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本标注（{_LABEL_P}）是 '{'a' * 200}'，不是十进制正整数，读不出镜像的 worker 协议版本。"
                     f"没有推送这个镜像。\n")
 
 
 def test_a_protocol_label_with_more_digits_than_the_interpreter_converts_is_a_different_protocol_version(aws):
     """协议版本标注是十进制正整数、位数超过解释器整数位数的上限（`sys.get_int_max_str_digits()`，缺省 4300）：它是一个与本机不同的协议
     版本，以协议版本不同的那一句结束，镜像一侧引出原值的前 200 个字节、不做整数转换；不归为 AWS 调用失败，不带解释器的原话。"""
-    text = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: "1" * 4301})
-    assert text == (f"镜像 acme:img 的 worker 协议版本是 {'1' * 200}，本机 gherkai {VERSION} 是 {P}，这个后端记下的也是 {P}。"
+    got = _rejected_before_pushing(aws, {**image_labels("novaact"), _LABEL_P: "1" * 4301})
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本是 {'1' * 200}，本机 gherkai {VERSION} 是 {P}，这个后端记下的也是 {P}。"
                     f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n")
 
 
@@ -1059,22 +1103,23 @@ def test_a_protocol_label_with_more_digits_than_the_interpreter_converts_is_a_di
 def test_protocol_label_differing_from_the_cli_states_the_three_values_and_the_fixed_sentence(aws, version, shown):
     """协议版本标注与命令行工具的不同：写镜像、本机与后端三方的值，末尾加固定话（ADR 0037 决策 7「说明的要点」表「推送：协议版本
     不同」一行）；本机的发行版本取不到时写「未知」。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1), version=version)
-    assert text == (f"镜像 acme:img 的 worker 协议版本是 {P + 1}，本机 {shown} {P}，这个后端记下的也是 {P}。没有推送这个镜像。"
+    got = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1), version=version)
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本是 {P + 1}，本机 {shown} {P}，这个后端记下的也是 {P}。没有推送这个镜像。"
                     f"{DATA_VERSIONS_MUST_MATCH}\n")
 
 
 def test_protocol_label_is_judged_before_the_capability_label(aws):
     """协议版本标注的三项排在能力标注各项之前：协议版本不同的镜像同时缺能力标注时，报的是协议版本不同（能力标注的名字不在跨版本
-    不变的约定之内，协议版本不同的一方可能读不到它）。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1, capabilities=_NO_LABEL))
-    assert text.startswith(f"镜像 acme:img 的 worker 协议版本是 {P + 1}，") and _LABEL_C not in text
+    不变的约定之内，协议版本不同的一方可能读不到它）：整份说明是协议版本不同的那一句，没有提到能力标注。"""
+    got = _rejected_before_pushing(aws, image_labels("novaact", protocol=P + 1, capabilities=_NO_LABEL))
+    assert got == Exit(2, "", f"镜像 acme:img 的 worker 协议版本是 {P + 1}，本机 gherkai {VERSION} 是 {P}，这个后端记下的也是 {P}。"
+                              f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n")
 
 
 def test_image_without_the_capability_label_is_rejected_before_pushing(aws):
     """没有能力标注：与缺协议版本标注同样处理（不设缺省），说明点名这个标注、读不出镜像的能力。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_NO_LABEL))
-    assert text == f"镜像 acme:img 的元数据里没有能力标注（{_LABEL_C}），读不出镜像的能力。{_INHERIT}\n"
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_NO_LABEL))
+    assert got == Exit(2, "", f"镜像 acme:img 的元数据里没有能力标注（{_LABEL_C}），读不出镜像的能力。{_INHERIT}\n")
 
 
 def _caps_text(engine: str, extra: str) -> str:
@@ -1089,8 +1134,8 @@ def _caps_text(engine: str, extra: str) -> str:
     _caps_text("novaact", ', "later_key": -Infinity'), _caps_text("novaact", ', "session_warmup": NaN, "session_warmup": true'),
 ])
 def test_capability_label_that_is_not_a_json_object_is_rejected_before_pushing(aws, value):
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=value))
-    assert text == f"镜像 acme:img 的能力标注（{_LABEL_C}）不是 JSON 对象。没有推送这个镜像。\n"
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities=value))
+    assert got == Exit(2, "", f"镜像 acme:img 的能力标注（{_LABEL_C}）不是 JSON 对象。没有推送这个镜像。\n")
 
 
 @pytest.mark.parametrize("extra, said", [
@@ -1104,8 +1149,8 @@ def test_capability_label_that_cannot_be_written_back_as_standard_json_is_reject
     """能力标注读得出、读出的对象写不回标准 JSON 的 UTF-8 文本（超出双精度浮点数范围、读成无穷的数字，不成对的代理项），或其中有超出可读
     范围的整数字面量：这三种文法合法，不说成不是 JSON 对象，在标注校验这一步拒绝，说明点名能力标注、陈述是哪一种；不带解释器的报错原话，也不归为 AWS
     调用失败。这样的对象记进对应关系记录，记录与 list-workers --json 的输出就不是标准 JSON，或在算记录大小、写记录时以编码错误失败。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_caps_text("novaact", extra)))
-    assert text == f"镜像 acme:img 的能力标注（{_LABEL_C}）{said}。没有推送这个镜像。\n"
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities=_caps_text("novaact", extra)))
+    assert got == Exit(2, "", f"镜像 acme:img 的能力标注（{_LABEL_C}）{said}。没有推送这个镜像。\n")
 
 
 @pytest.mark.parametrize("drop, said", [("engine", "缺 engine（所属的引擎）"), ("targets", "缺 targets（支持的测试目标）")])
@@ -1114,23 +1159,23 @@ def test_capability_label_missing_a_required_key_is_rejected_before_pushing(aws,
     不是数据版本不合，不加固定话。"""
     caps = capabilities_for("novaact")
     del caps[drop]
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
-    assert text == (f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
+    assert got == Exit(2, "", f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
                     f"没有推送这个镜像。\n")
 
 
 def test_capability_label_naming_another_engine_states_both_engines(aws):
     """能力标注里的引擎与 `--engine` 不同：陈述两边的值，句子是 ADR 写定的那一句；不是数据版本不合，不加固定话。"""
-    text = _rejected_before_pushing(aws, image_labels("midscene"))
-    assert text == "镜像 acme:img 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。\n"
+    got = _rejected_before_pushing(aws, image_labels("midscene"))
+    assert got == Exit(2, "", "镜像 acme:img 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。\n")
 
 
 def test_capability_label_missing_a_key_is_judged_before_naming_another_engine(aws):
     """缺必有键排在引擎不同之前（ADR 0038「读出」一段的次序）：引擎写错、同时缺 targets 时，报的是缺 targets。"""
     caps = capabilities_for("midscene")
     del caps["targets"]
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
-    assert text == (f"镜像 acme:img 的能力标注（gherkai.worker-capabilities）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定："
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities=caps))
+    assert got == Exit(2, "", f"镜像 acme:img 的能力标注（gherkai.worker-capabilities）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定："
                     "缺 targets（支持的测试目标）。没有推送这个镜像。\n")
 
 
@@ -1141,15 +1186,15 @@ def test_capability_label_missing_a_key_is_judged_before_naming_another_engine(a
 ])
 def test_capability_label_with_a_known_key_out_of_contract_is_rejected_before_pushing(aws, change, said):
     """能力标注里已知键的取值不合约定：经与本机读能力自述同一处的契约校验，说明点名那一项。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact", capabilities={**capabilities_for("novaact"), **change}))
-    assert text == (f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
+    got = _rejected_before_pushing(aws, image_labels("novaact", capabilities={**capabilities_for("novaact"), **change}))
+    assert got == Exit(2, "", f"镜像 acme:img 的能力标注（{_LABEL_C}）不合本机 gherkai {VERSION} 的 worker 协议版本 {P} 的约定：{said}。"
                     f"没有推送这个镜像。\n")
 
 
 def test_engine_label_of_a_midscene_push_is_judged_against_midscene(aws):
     """引擎的判据是这次推送给的引擎：推给 midscene 的镜像，能力标注写 midscene 才放行，写 novaact 即被拒。"""
-    text = _rejected_before_pushing(aws, image_labels("novaact"), engine="midscene")
-    assert text == "镜像 acme:img 的能力标注写的引擎是 novaact，这次推送给的是 midscene。没有推送这个镜像。\n"
+    got = _rejected_before_pushing(aws, image_labels("novaact"), engine="midscene")
+    assert got == Exit(2, "", "镜像 acme:img 的能力标注写的引擎是 novaact，这次推送给的是 midscene。没有推送这个镜像。\n")
 
 
 # ---- 记录大小（ADR 0038「push-worker 流程」步 2）----
@@ -1182,8 +1227,7 @@ def test_record_size_is_checked_in_characters_before_pushing(aws, fill):
     templates = seed_backend(aws)
     at_limit = _padded(templates["novaact"], 4096, fill)
     c = FakeContainer(labels=image_labels("novaact", capabilities=at_limit))
-    rc, text = _push(aws, c)
-    assert rc == 0, text
+    assert _push(aws, c) == _push_ok("login", FIRST_DIGEST, 2)
     assert _mapping(aws, "novaact", "login").value["capabilities"] == at_limit
     if fill == "汉":
         assert len(json.dumps(at_limit, ensure_ascii=False).encode("utf-8")) > 4096
@@ -1191,12 +1235,11 @@ def test_record_size_is_checked_in_characters_before_pushing(aws, fill):
     over = _padded(templates["novaact"], 4097, fill)
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(labels=image_labels("novaact", capabilities=over))
-    rc, text = _push(spies, c, variant="big")
-    assert rc == 2, text
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "big"))
     caps_size = len(json.dumps(over, ensure_ascii=False))
-    assert text == (f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
-                    f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。\n")
+    assert _push(spies, c, variant="big") == Exit(2, "", (
+        f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
+        f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。\n"))
     assert not any(k in ("login", "push") for k, *_ in c.calls)
     assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
 
@@ -1210,8 +1253,7 @@ def test_record_size_counts_a_character_outside_the_bmp_as_two(aws):
     at_limit["padding"] += "\U0001F600"
     assert _longest_record_size(templates["novaact"], at_limit) == 4096
     c = FakeContainer(labels=image_labels("novaact", capabilities=at_limit))
-    rc, text = _push(aws, c)
-    assert rc == 0, text
+    assert _push(aws, c) == _push_ok("login", FIRST_DIGEST, 2)
     assert _mapping(aws, "novaact", "login").value["capabilities"] == at_limit
 
     over = _padded(templates["novaact"], 4095, "x")
@@ -1222,12 +1264,11 @@ def test_record_size_counts_a_character_outside_the_bmp_as_two(aws):
     assert len(json.dumps(record, ensure_ascii=False)) == 4096  # 按字符个数没有超
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer(labels=image_labels("novaact", capabilities=over))
-    rc, text = _push(spies, c, variant="big")
-    assert rc == 2, text
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "big"))
     caps_size = len(json.dumps(over, ensure_ascii=False)) + 1
-    assert text == (f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
-                    f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。\n")
+    assert _push(spies, c, variant="big") == Exit(2, "", (
+        f"推送之后要写下的对应关系记录（{path}）至多有 4097 个字符，超过 SSM 标准参数的上限 4096 个字符；其中镜像 acme:img"
+        f" 的能力标注（{_LABEL_C}）里的对象占 {caps_size} 个字符。没有推送这个镜像。\n"))
     assert not any(k in ("login", "push") for k, *_ in c.calls)
     assert spies.ecr.calls == ["get_authorization_token"] and spies.ecs.calls == []
 
@@ -1247,14 +1288,11 @@ def test_push_ends_on_an_interface_version_mismatch_before_any_container_ecr_or_
     seed_backend(aws, stamp="1.5.2", data_versions=_interface_plus_one())
     aws = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer()
-    rc, text = _push(aws, c, version="1.6.0")
-    assert rc == 2
     i = LOCAL_DV[names.BACKEND_INTERFACE_FIELD]
-    assert text == (f"本机 gherkai 1.6.0 与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：本机 {i}，"
-                    f"后端记下的是 {i + 1}（后端记下的发行版本：1.5.2）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}\n")
-    rc, text = _push(aws, c, version=names.UNKNOWN_RELEASE_VERSION)
-    assert rc == 2
-    assert text.startswith(f"本机 gherkai 未知与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：")
+    for version, shown in (("1.6.0", "gherkai 1.6.0 "), (names.UNKNOWN_RELEASE_VERSION, "gherkai 未知")):
+        assert _push(aws, c, version=version) == Exit(2, "", (
+            f"本机 {shown}与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：本机 {i}，"
+            f"后端记下的是 {i + 1}（后端记下的发行版本：1.5.2）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}\n"))
     assert c.calls == [] and aws.ecr.calls == [] and aws.ecs.calls == []
 
 
@@ -1266,11 +1304,10 @@ def test_push_ends_on_a_cli_protocol_mismatch_with_the_same_read(aws):
     reading = ReadingSsm(aws.ssm)
     aws = workers.Aws(ssm=reading, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
     c = FakeContainer()
-    rc, text = _push(aws, c, version=names.UNKNOWN_RELEASE_VERSION)
-    assert rc == 2
     p = LOCAL_DV[names.WORKER_PROTOCOL_FIELD]
-    assert text == (f"本机 gherkai 未知的 worker 协议版本是 {p}，这个后端记下的是 {p + 1}（后端记下的发行版本：1.5.2）。"
-                    f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n")
+    assert _push(aws, c, version=names.UNKNOWN_RELEASE_VERSION) == Exit(2, "", (
+        f"本机 gherkai 未知的 worker 协议版本是 {p}，这个后端记下的是 {p + 1}（后端记下的发行版本：1.5.2）。"
+        f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n"))
     assert c.calls == [] and aws.ecr.calls == [] and aws.ecs.calls == []
     assert reading.reads == [names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), names.ssm_path(PREFIX, "version")]
 
@@ -1280,32 +1317,30 @@ def test_push_without_recorded_data_versions_names_the_full_path_and_the_region_
     （注入句柄时调用方不给 region，区域只能取自 client）。"""
     seed_backend(aws, stamp=None, data_versions=None)
     c = FakeContainer()
-    rc, text = _push(aws, c)
-    assert rc == 2 and c.calls == []
-    assert text.startswith(f"在区域 {REGION} 的 /{PREFIX}backend/data-versions 读不到这个后端记下的数据版本"
-                           "（这个前缀与区域下也没有记下发行版本）。")
-    assert text.endswith(DATA_VERSIONS_MUST_MATCH + "\n")
+    assert _push(aws, c) == Exit(2, "", (
+        f"在区域 {REGION} 的 /{PREFIX}backend/data-versions 读不到这个后端记下的数据版本（这个前缀与区域下也没有记下发行版本）。"
+        f"本机 gherkai {VERSION} 的云端后端接口版本是 {LOCAL_DV[names.BACKEND_INTERFACE_FIELD]}。{DATA_VERSIONS_MUST_MATCH}\n"))
+    assert c.calls == []
 
 
 def test_push_reads_the_data_versions_parameter_as_standard_json(aws):
     """数据版本参数的内容按标准 JSON 读（ADR 0037 决策 7「读的一方」的「标准 JSON」条）：三个键都在、取值合约定，只是被后一个重复键盖掉的
-    那个值是 NaN，同样读不懂；以退出码 2 结束、不碰容器引擎，说明是读不懂的那一句、引出原值，此外不向标准输出与标准错误写任何东西。"""
+    那个值是 NaN，同样读不懂；以退出码 2 结束、不碰容器引擎，说明是读不懂的那一句、引出原值，写在标准错误上，标准输出为空。"""
     seed_backend(aws)
     raw = '{"run_record_format": NaN, ' + json.dumps(LOCAL_DV)[1:]
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), Value=raw, Type="String", Overwrite=True)
     c = FakeContainer()
     got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant=login", "--prefix", PREFIX,
                           "--region", REGION], aws=aws, container=c)
-    assert (got, c.calls) == (Exit(2, (f"/{PREFIX}backend/data-versions 的内容读不懂：{raw}（后端记下的发行版本：{VERSION}；本机 gherkai "
-                                       f"{VERSION}）。{DATA_VERSIONS_MUST_MATCH}\n"), ""), [])
+    assert (got, c.calls) == (Exit(2, "", (f"/{PREFIX}backend/data-versions 的内容读不懂：{raw}（后端记下的发行版本：{VERSION}；本机 "
+                                           f"gherkai {VERSION}）。{DATA_VERSIONS_MUST_MATCH}\n")), [])
 
 
 def test_push_with_matching_data_versions_reads_the_parameter_once_and_not_the_stamp(aws):
     """三个值都相同：照常推送；数据版本参数只读一次，版本戳不读（发行版本只在比不上时进说明）。"""
     seed_backend(aws)
     reading = ReadingSsm(aws.ssm)
-    rc, text = _push(workers.Aws(ssm=reading, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
-    assert rc == 0, text
+    assert _push(workers.Aws(ssm=reading, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok("login", FIRST_DIGEST, 2)
     dv_path, stamp_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY), names.ssm_path(PREFIX, "version")
     assert reading.reads.count(dv_path) == 1 and stamp_path not in reading.reads
 
@@ -1316,10 +1351,9 @@ def test_dedupe_skips_register_when_template_and_digest_match(aws):
     templates = seed_backend(aws)
     digest = "sha256:" + "d" * 64
     c = FakeContainer(digests=[digest, digest])
-    assert _push(aws, c) == (0, _pushed("login", digest, 2))
+    assert _push(aws, c) == _push_ok("login", digest, 2)
     first = _revisions(aws, "novaact")
-    assert _push(aws, c) == (0, f"novaact/login：映射已指向用当前模板与本 digest 注册的 {PREFIX}novaact-worker:2，跳过注册\n"
-                             + _pushed("login", digest, 2))
+    assert _push(aws, c) == _push_ok("login", digest, 2, out=_skipped("login", 2))
     assert (_revisions(aws, "novaact"), _tags(aws, _novaact_revision(2))) == (
         first, {"gherkai:variant": "login", "gherkai:version": VERSION, "gherkai:digest": digest, "gherkai:template": templates["novaact"]}
     ), "同二元组不该再注册一个 revision"
@@ -1331,7 +1365,7 @@ def test_dedupe_skip_leaves_a_readable_record_exactly_as_it_was(aws):
     血缘 tags 同样不动。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "d" * 64
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
     raw = json.dumps({**_mapping(aws, "novaact", "login").value, "written_by_a_later_release": [1]})
     aws.ssm.put_parameter(Name=path, Value=raw, Type="String", Overwrite=True)
@@ -1339,8 +1373,7 @@ def test_dedupe_skip_leaves_a_readable_record_exactly_as_it_was(aws):
     puts: list[str] = []
     ssm = HookedSsm(aws.ssm, before_put=lambda kw: puts.append(kw["Name"]))
     assert _push(workers.Aws(ssm=ssm, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest]),
-                 now=NOW + timedelta(hours=1)) == (
-        0, f"novaact/login：映射已指向用当前模板与本 digest 注册的 {PREFIX}novaact-worker:2，跳过注册\n" + _pushed("login", digest, 2))
+                 now=NOW + timedelta(hours=1)) == _push_ok("login", digest, 2, out=_skipped("login", 2))
     stored = aws.ssm.get_parameter(Name=path)["Parameter"]["Value"]
     assert (puts, stored, _revisions(aws, "novaact"), _tags(aws, _novaact_revision(2))) == (
         [], raw, first,
@@ -1384,14 +1417,13 @@ def test_interrupted_push_registers_a_new_revision_when_executed_again(aws):
     templates = seed_backend(aws)
     digest = "sha256:" + "e" * 64
     broken = workers.Aws(ssm=_failing_mapping_put(aws), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)
-    rc, _ = _push(broken, FakeContainer(digests=[digest]))
-    assert rc == 2
+    assert _push(broken, FakeContainer(digests=[digest])) == Exit(2, "", _aws_call_failed("模拟中断：写映射之前进程被结束"))
     # 上次注册、没有写进映射的是第 2 个 revision，ACTIVE 的里只有它带这个 variant 的血缘 tags（第 1 个是模板，不带 tag）；重新执行注册
     # 第 3 个、写进映射，第 2 个仍在
     assert (_revisions(aws, "novaact"), _tags(aws, _novaact_revision(1)), _tags(aws, _novaact_revision(2))) == (
         [_novaact_revision(1), _novaact_revision(2)], {},
         {"gherkai:variant": "login", "gherkai:version": VERSION, "gherkai:digest": digest, "gherkai:template": templates["novaact"]})
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 3))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 3)
     assert (_mapping(aws, "novaact", "login"), _revisions(aws, "novaact")) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=digest),
         [_novaact_revision(1), _novaact_revision(2), _novaact_revision(3)])
@@ -1407,9 +1439,8 @@ def test_an_unmapped_revision_is_never_written_into_a_mapping(aws, history):
     if history == "tag_removed":
         _retire_now(aws, left, NOW - timedelta(hours=2))
         aws.ecs.untag_resource(resourceArn=left, tagKeys=[names.TAG_RETIRED_AT])
-    rc, text = _push(aws, FakeContainer(digests=[digest]))
-    assert rc == 0, text
-    assert _mapping(aws, "novaact", "login").value["revision_arn"] != left
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 3)
+    assert _mapping(aws, "novaact", "login").value["revision_arn"] == _novaact_revision(3) != left
 
 
 def test_same_digest_under_another_variant_gets_its_own_revision(aws):
@@ -1417,8 +1448,8 @@ def test_same_digest_under_another_variant_gets_its_own_revision(aws):
     重推后共用的 revision 被回收，另一 variant 的映射悬空）。每个新注册的 revision 只被发起注册的那条映射引用。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "a" * 64
-    assert _push(aws, FakeContainer(digests=[digest]), variant="base") == (0, _pushed("base", digest, 2))
-    assert _push(aws, FakeContainer(digests=[digest]), variant="login") == (0, _pushed("login", digest, 3))
+    assert _push(aws, FakeContainer(digests=[digest]), variant="base") == _push_ok("base", digest, 2)
+    assert _push(aws, FakeContainer(digests=[digest]), variant="login") == _push_ok("login", digest, 3)
     assert (_mapping(aws, "novaact", "base"), _mapping(aws, "novaact", "login")) == (
         _record("novaact", revision=_novaact_revision(2), template=templates["novaact"], digest=digest),
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=digest))
@@ -1433,7 +1464,7 @@ def test_push_target_and_record_do_not_depend_on_the_release_version(aws):
     digest = "sha256:" + "5" * 64
     dev = "1.4.0.post3.dev0+28c1684"      # 带本地段与 dev 段：拼不进 docker tag 的那种发行版本
     first = FakeContainer(digests=[digest])
-    assert _push(aws, first, version=dev) == (0, _pushed("login", digest, 2))
+    assert _push(aws, first, version=dev) == _push_ok("login", digest, 2)
     target = f"{REGISTRY}/{PREFIX}novaact-worker:login"
     steps = [("probe",), ("tag", "acme:img", target), ("inspect", target), ("login", REGISTRY, "AWS"), ("push", target)]
     record = _record("novaact", revision=_novaact_revision(2), template=templates["novaact"], digest=digest)
@@ -1442,24 +1473,24 @@ def test_push_target_and_record_do_not_depend_on_the_release_version(aws):
     before = _revisions(aws, "novaact")
 
     second = FakeContainer(digests=[digest])
-    assert _push(aws, second, version=VERSION) == (
-        0, f"novaact/login：映射已指向用当前模板与本 digest 注册的 {PREFIX}novaact-worker:2，跳过注册\n" + _pushed("login", digest, 2))
+    assert _push(aws, second, version=VERSION) == _push_ok("login", digest, 2, out=_skipped("login", 2))
     assert (second.calls, _revisions(aws, "novaact"), _mapping(aws, "novaact", "login"), _tags(aws, _novaact_revision(2))) == (
         steps, before, record, lineage)
 
 
 def test_repush_retires_the_replaced_revision_and_prints_digest_change(aws):
-    """重推同名 variant（新 digest）：新 revision 上位、**旧的只打退休 tag、不删**，并打印「原 digest → 新 digest」。"""
+    """重推同名 variant（新 digest）：新 revision 上位、**旧的只打退休 tag、不删**，并在标准输出上写「原 digest → 新 digest」，那一行
+    以引擎与 variant 开头。"""
     templates = seed_backend(aws)
     old_digest, new_digest = "sha256:" + "1" * 64, "sha256:" + "2" * 64
     c = FakeContainer(digests=[old_digest, new_digest])
-    assert _push(aws, c) == (0, _pushed("login", old_digest, 2))
+    assert _push(aws, c) == _push_ok("login", old_digest, 2)
     # 真 ECR 里 tag 会指向新 digest；moto 侧手工把「tag 原已存在」摆出来（push 前的 describe-images 那一问）。原 digest 是仓库为这份镜像
     # 给出的摘要，取自摆放时的应答；说明里写它的前 12 位十六进制
     in_ecr = _put_image_with_tag(aws, "login")
-    assert _push(aws, c, now=NOW + timedelta(minutes=5)) == (
-        0, f"tag login 原已存在：原 digest {in_ecr[:19]} → 新 digest sha256:{'2' * 12}（重推同名 variant 放行；运行中 run 手里的旧 revision"
-           " 按 digest 指着旧镜像层、不受影响）\n" + _pushed("login", new_digest, 3))
+    assert _push(aws, c, now=NOW + timedelta(minutes=5)) == _push_ok("login", new_digest, 3, out=(
+        f"novaact/login：tag login 原已存在，原 digest {in_ecr[:19]} → 新 digest sha256:{'2' * 12}（重推同名 variant 放行；运行中 run "
+        "手里的旧 revision 按 digest 指着旧镜像层、不受影响）\n"))
     assert (_mapping(aws, "novaact", "login"), _tags(aws, _novaact_revision(2)), _revisions(aws, "novaact")) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=new_digest,
                 pushed_at="2026-09-08T12:05:00+00:00"),
@@ -1474,12 +1505,11 @@ def test_skip_branch_requires_the_mapped_revision_to_be_active(aws):
     不打 `gherkai:retired-at`（ADR 0038 步 5 与「注册与回收的竞争」段其三）。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "d" * 64
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
     dangling = _novaact_revision(2)
     aws.ecs.deregister_task_definition(taskDefinition=dangling)
-    assert _push(aws, FakeContainer(digests=[digest])) == (
-        0, f"novaact/login：未能确认映射所指的 {PREFIX}novaact-worker:2 仍可用（可能已注销或已删除），重新注册一个\n"
-           + _pushed("login", digest, 3))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 3, err=(
+        f"novaact/login：未能确认映射所指的 {PREFIX}novaact-worker:2 仍可用（可能已注销或已删除），重新注册一个\n"))
     assert (_mapping(aws, "novaact", "login"), _tags(aws, dangling)) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=digest),
         {"gherkai:variant": "login", "gherkai:version": VERSION, "gherkai:digest": digest, "gherkai:template": templates["novaact"]})
@@ -1493,10 +1523,29 @@ def test_skip_branch_removes_a_stale_retired_at_from_the_mapped_revision(aws):
     arn = _mapping(aws, "novaact", "login").value["revision_arn"]
     _retire_now(aws, arn, NOW - timedelta(minutes=10))
     # 写默认指针失败、命令在末尾的清理之前返回：摘除只能来自跳过分支本身
-    rc, text = _push(workers.Aws(ssm=_failing_default_pointer_put(aws), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
-                     FakeContainer(digests=[digest]), set_default=True)
-    assert rc == 2 and "跳过注册" in text, text
+    assert _push(workers.Aws(ssm=_failing_default_pointer_put(aws), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
+                 FakeContainer(digests=[digest]), set_default=True) == Exit(
+        2, _skipped("login", 2), _aws_call_failed("模拟失败：写默认指针被拒"))
     assert names.TAG_RETIRED_AT not in _tags(aws, arn)
+
+
+def _retired_at_not_removed(revision: str) -> str:
+    """写映射的一方摘除在用 revision 上的退休时刻失败（`UntagResource` 抛出 Throttling）时标准错误上的那一句警告；`revision` 写成
+    `<family>:<号>`。"""
+    return (f"警告：未能去掉在用 revision {revision} 上的退休时刻（Throttling）。不影响本次结果，之后 push-worker 或 gherkai deploy "
+            "末尾的清理会再去掉它。\n")
+
+
+def test_failing_to_remove_retired_at_in_the_skip_branch_only_warns(aws):
+    """重推同一个 digest 走跳过分支，确认映射所指的 revision 仍为 ACTIVE 之后摘除 `gherkai:retired-at` 失败只警告：推送照常以 0 结束，
+    跳过注册的那一行与推送成功的那一块在标准输出上，警告与提交时怎样选用它的那一句在标准错误上（ADR 0041 决策三：警告是诊断）。从命令行
+    入口执行，整份出口比对。前缀调用时现读。"""
+    seed_backend(aws)
+    digest = "sha256:" + "d" * 64
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
+    ecs = HookedEcs(aws.ecs, untag_error=RuntimeError("Throttling"))
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == _push_ok(
+        "login", digest, 2, out=_skipped("login", 2), err=_retired_at_not_removed(f"{PREFIX}novaact-worker:2"))
 
 
 def _deny_describe_of(arn: str, code: str = "ClientException"):
@@ -1517,8 +1566,8 @@ def test_skip_branch_read_failure_other_than_client_exception_fails_the_command_
     arn = _mapping(aws, "novaact", "login").value["revision_arn"]
     before = _revisions(aws, "novaact")
     ecs = HookedEcs(aws.ecs, on_describe=_deny_describe_of(arn, code))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest]))
-    assert rc == 2 and code in text, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == Exit(
+        2, "", _aws_call_failed(str(_client_error(code))))
     assert ecs.listed == [] and ecs.registered == []
     assert _revisions(aws, "novaact") == before
 
@@ -1532,8 +1581,8 @@ def test_skip_branch_client_exception_on_a_revision_still_listed_as_active_fails
     arn = _mapping(aws, "novaact", "login").value["revision_arn"]
     before = _revisions(aws, "novaact")
     ecs = HookedEcs(aws.ecs, on_describe=_deny_describe_of(arn))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest]))
-    assert rc == 2 and "ClientException" in text, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == Exit(
+        2, "", _aws_call_failed(str(_client_error("ClientException"))))
     assert len(ecs.listed) == 1 and ecs.registered == []
     assert _revisions(aws, "novaact") == before and _mapping(aws, "novaact", "login").value["revision_arn"] == arn
 
@@ -1546,8 +1595,8 @@ def test_skip_branch_fails_the_command_when_listing_cannot_confirm_the_revision_
     arn = _mapping(aws, "novaact", "login").value["revision_arn"]
     before = _revisions(aws, "novaact")
     ecs = HookedEcs(aws.ecs, on_describe=_deny_describe_of(arn), list_error=_client_error("AccessDeniedException"))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest]))
-    assert rc == 2 and "AccessDeniedException" in text, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == Exit(
+        2, "", _aws_call_failed(str(_client_error("AccessDeniedException"))))
     assert ecs.registered == [] and _revisions(aws, "novaact") == before
 
 
@@ -1577,14 +1626,13 @@ def test_skip_branch_treats_a_deleted_revision_as_a_missing_mapping(aws):
     处理，新注册一个替换映射，不给已删除的那个打 tag。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "d" * 64
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
     gone = _novaact_revision(2)
     deleted = _Deleted(aws)
     deleted.delete(gone)
     ecs = HookedEcs(aws.ecs, on_describe=deleted.hook)
-    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == (
-        0, f"novaact/login：未能确认映射所指的 {PREFIX}novaact-worker:2 仍可用（可能已注销或已删除），重新注册一个\n"
-           + _pushed("login", digest, 3))
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(digests=[digest])) == _push_ok(
+        "login", digest, 3, err=f"novaact/login：未能确认映射所指的 {PREFIX}novaact-worker:2 仍可用（可能已注销或已删除），重新注册一个\n")
     assert (_mapping(aws, "novaact", "login"), ecs.registered, ecs.tagged) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=digest),
         [_novaact_revision(3)], [])
@@ -1594,11 +1642,11 @@ def test_digest_change_does_not_tag_a_replaced_revision_that_is_no_longer_active
     """改 digest 重推、映射所指的旧 revision 已注销：替换映射之后不对它发打标请求（已不是 ACTIVE 的不打，ADR 0038
     「注册与回收的竞争」段其三），也不打印打标失败的警告。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64])) == (0, _pushed("login", "sha256:" + "1" * 64, 2))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64])) == _push_ok("login", "sha256:" + "1" * 64, 2)
     aws.ecs.deregister_task_definition(taskDefinition=_novaact_revision(2))
     ecs = HookedEcs(aws.ecs)
     assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
-                 FakeContainer(digests=["sha256:" + "2" * 64])) == (0, _pushed("login", "sha256:" + "2" * 64, 3))
+                 FakeContainer(digests=["sha256:" + "2" * 64])) == _push_ok("login", "sha256:" + "2" * 64, 3)
     assert (_mapping(aws, "novaact", "login"), ecs.tagged) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest="sha256:" + "2" * 64), [])
 
@@ -1616,8 +1664,7 @@ def test_reread_before_writing_the_mapping_registers_again_once(aws):
     （ADR 0038 步 6）。"""
     seed_backend(aws)
     ecs = HookedEcs(aws.ecs, on_register=_tag_on_register(aws, times=1))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
-    assert rc == 0, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok("login", FIRST_DIGEST, 3)
     first, second = ecs.registered
     assert _mapping(aws, "novaact", "login").value["revision_arn"] == second
     assert names.TAG_RETIRED_AT in _tags(aws, first) and names.TAG_RETIRED_AT not in _tags(aws, second)
@@ -1630,9 +1677,9 @@ def test_reread_failing_twice_fails_the_command_without_touching_the_mapping(aws
     _push(aws, FakeContainer(digests=[old_digest]))
     before = _mapping(aws, "novaact", "login").value
     ecs = HookedEcs(aws.ecs, on_register=_tag_on_register(aws, times=2))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
-                     FakeContainer(digests=["sha256:" + "2" * 64]))
-    assert rc == 2 and "请稍后重新执行这条命令" in text and len(ecs.registered) == 2
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
+                 FakeContainer(digests=["sha256:" + "2" * 64])) == Exit(2, "", _REREAD_GAVE_UP)
+    assert len(ecs.registered) == 2
     assert _mapping(aws, "novaact", "login") == before
 
 
@@ -1652,8 +1699,7 @@ def test_reread_finding_the_new_revision_deleted_registers_again(aws):
     （ADR 0038 步 6），不让命令以读取错误结束。"""
     seed_backend(aws)
     ecs = _ecs_deleting_on_register(aws, times=1)
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
-    assert rc == 0, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok("login", FIRST_DIGEST, 3)
     first, second = ecs.registered
     assert _mapping(aws, "novaact", "login").value["revision_arn"] == second
     assert first not in _revisions(aws, "novaact")
@@ -1665,9 +1711,9 @@ def test_reread_finding_both_new_revisions_deleted_fails_the_command(aws):
     _push(aws, FakeContainer(digests=["sha256:" + "1" * 64]))
     before = _mapping(aws, "novaact", "login").value
     ecs = _ecs_deleting_on_register(aws, times=2)
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
-                     FakeContainer(digests=["sha256:" + "2" * 64]))
-    assert rc == 2 and "请稍后重新执行这条命令" in text and len(ecs.registered) == 2, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
+                 FakeContainer(digests=["sha256:" + "2" * 64])) == Exit(2, "", _REREAD_GAVE_UP)
+    assert len(ecs.registered) == 2
     assert _mapping(aws, "novaact", "login") == before
 
 
@@ -1698,8 +1744,7 @@ def test_reread_not_yet_listing_the_new_revision_registers_a_second_one(aws):
     第二个写进映射。第一个实际仍为 ACTIVE（未列出不证明它已被注销或删除），只是多出一条从未被映射引用的 revision。"""
     seed_backend(aws)
     ecs = _UnlistedEcs(aws.ecs, times=1)
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
-    assert rc == 0, text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok("login", FIRST_DIGEST, 3)
     first, second = ecs.registered
     assert first != second and _mapping(aws, "novaact", "login").value["revision_arn"] == second
     assert {first, second} <= set(_revisions(aws, "novaact"))
@@ -1712,11 +1757,9 @@ def test_reread_not_yet_listing_either_new_revision_fails_the_command(aws):
     _push(aws, FakeContainer(digests=["sha256:" + "1" * 64]))
     before = _mapping(aws, "novaact", "login").value
     ecs = _UnlistedEcs(aws.ecs, times=2)
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
-                     FakeContainer(digests=["sha256:" + "2" * 64]))
-    assert rc == 2 and len(ecs.registered) == 2, text
-    assert ("连续两次未能确认刚注册的 novaact/login revision 可用且未被标记为待清理，映射没有改动。"
-            "revision 可能已被标记为待清理、已注销或已删除，也可能尚未在查询结果中可见；请稍后重新执行这条命令。") in text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
+                 FakeContainer(digests=["sha256:" + "2" * 64])) == Exit(2, "", _REREAD_GAVE_UP)
+    assert len(ecs.registered) == 2
     assert _mapping(aws, "novaact", "login") == before
     assert set(ecs.registered) <= set(_revisions(aws, "novaact"))
 
@@ -1743,8 +1786,9 @@ def test_new_revision_reclaimed_by_real_cleanup_passes_before_the_reread_is_regi
         assert arn in passes[-1].deleted
 
     ecs = HookedEcs(aws.ecs, on_register=reclaim)
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), clock=clock)
-    assert rc == 0, text
+    # 第二次注册的编号与被回收的那个相同（moto 重用编号，见上）
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), clock=clock) == _push_ok(
+        "login", FIRST_DIGEST, 2)
     assert len(passes) == 2 and len(ecs.registered) == 2
     mapped = _mapping(aws, "novaact", "login").value["revision_arn"]
     assert mapped == ecs.registered[1] and mapped in _revisions(aws, "novaact")
@@ -1766,17 +1810,33 @@ def test_writing_the_mapping_is_followed_by_removing_retired_at_from_the_new_rev
 
     # 写默认指针失败、命令在末尾的清理之前返回：摘除只能来自写映射之后的那一步
     ssm = HookedSsm(aws.ssm, before_put=before_put)
-    rc, text = _push(workers.Aws(ssm=ssm, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), set_default=True)
-    assert rc == 2, text
+    assert _push(workers.Aws(ssm=ssm, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), set_default=True) == Exit(
+        2, "", _aws_call_failed("模拟失败：写默认指针被拒"))
     assert names.TAG_RETIRED_AT not in _tags(aws, _mapping(aws, "novaact", "login").value["revision_arn"])
 
 
 def test_failing_to_remove_retired_at_after_writing_the_mapping_only_warns(aws):
+    """写映射之后摘除新 revision 上的 `gherkai:retired-at` 失败只警告：推送照常以 0 结束，警告在标准错误上、点名 revision 与原错误。"""
     seed_backend(aws)
     ecs = HookedEcs(aws.ecs, untag_error=RuntimeError("Throttling"))
-    rc, text = _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer())
-    assert rc == 0, text
-    assert "警告：未能去掉在用 revision" in text and "Throttling" in text
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok(
+        "login", FIRST_DIGEST, 2, err=(f"警告：未能去掉在用 revision {PREFIX}novaact-worker:2 上的退休时刻（Throttling）。不影响本次结果，"
+                                       "之后 push-worker 或 gherkai deploy 末尾的清理会再去掉它。\n"))
+
+
+def test_failing_to_record_the_retirement_of_the_replaced_revision_only_warns(aws):
+    """重推同名 variant（新 digest）时给被替换的旧 revision 记录退休时刻失败只警告：推送照常以 0 结束，推上去的镜像照旧在标准输出上，
+    警告在标准错误上、点名旧 revision 与原错误（ADR 0038 步 8；ADR 0041 决策三：警告是诊断）。整份出口比对。"""
+    seed_backend(aws)
+    new_digest = "sha256:" + "2" * 64
+    c = FakeContainer(digests=[FIRST_DIGEST, new_digest])
+    assert _push(aws, c) == _push_ok("login", FIRST_DIGEST, 2)
+    ecs = HookedEcs(aws.ecs, tag_error=RuntimeError("Throttling"))
+    old = _novaact_revision(2)
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), c, now=NOW + timedelta(minutes=5)) == _push_ok(
+        "login", new_digest, 3, err=(f"警告：给被替换的旧 revision 记录退休时刻失败（{old}）：Throttling\n"
+                                     "     不影响本次结果：它已不在映射里，之后的清理会补记退休时刻，满 1 小时后回收。\n"))
+    assert names.TAG_RETIRED_AT not in _tags(aws, old)
 
 
 def test_retired_at_of_the_replaced_revision_is_read_after_the_mapping_write(aws):
@@ -1796,10 +1856,9 @@ def test_retired_at_of_the_replaced_revision_is_read_after_the_mapping_write(aws
         if "/worker-variant/" in kw["Name"]:
             written.append(clock.peek())
 
-    rc, text = _push(workers.Aws(ssm=HookedSsm(aws.ssm, before_put=before_put, after_put=after_put),
-                                 ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
-                     FakeContainer(digests=["sha256:" + "2" * 64]), clock=clock)
-    assert rc == 0, text
+    assert _push(workers.Aws(ssm=HookedSsm(aws.ssm, before_put=before_put, after_put=after_put),
+                             ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
+                 FakeContainer(digests=["sha256:" + "2" * 64]), clock=clock) == _push_ok("login", "sha256:" + "2" * 64, 3)
     assert workers._parse_ts(_tags(aws, old)[names.TAG_RETIRED_AT]) >= written[0]
 
 
@@ -1807,21 +1866,19 @@ def test_set_default_writes_pointer_and_warns_about_the_other_engine(aws):
     """`--set-default`：写指针；没有读到该 variant 在**另一个引擎**上的有效登记 → **警告不拦**（单引擎团队不必凭空推
     另一引擎），说明只陈述读到的（ADR 0038 步 7）。"""
     seed_backend(aws)
-    rc, text = _push(aws, FakeContainer(), set_default=True)
+    got = _push(aws, FakeContainer(), set_default=True)
     assert aws.ssm.get_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
                                  )["Parameter"]["Value"] == "login"
     # 推送命令带前端交来的 provider 名与这条 push-worker 的定位的一段；照抄之后解析出的子命令与各选项由
-    # cli/tests/test_copyable_deploy_commands.py 核。推送给的那个引擎（novaact）不比、不警告。revision 是写进对应关系记录的那一个
-    assert (rc, text) == (0, "默认指针已设为 login（提交时不给 --worker-variant 即用它）\n"
-                             "警告：没有读到 variant `login` 在 midscene 上的有效登记。\n"
-                             f"     要在 midscene 上使用这个 variant，用 gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
-                             f"--region {REGION} <镜像> --engine midscene --variant login 推送。\n"
-                             "\n"
-                             "✓ novaact / variant login\n"
-                             "  tag       login\n"
-                             f"  digest    sha256:{'0' * 63}1\n"
-                             f"  revision  {_mapping(aws, 'novaact', 'login').value['revision_arn']}\n"
-                             "提交时用 --worker-variant login\n")
+    # cli/tests/test_copyable_deploy_commands.py 核。推送给的那个引擎（novaact）不比、不警告。revision 是写进对应关系记录的那一个。
+    # 默认指针设成了什么是结果、在标准输出上；警告在标准错误上
+    assert got == Exit(0, ("默认指针已设为 login（提交时不给 --worker-variant 即用它）\n"
+                           "\n"
+                           "✓ novaact / variant login\n"
+                           "  tag       login\n"
+                           f"  digest    sha256:{'0' * 63}1\n"
+                           f"  revision  {_mapping(aws, 'novaact', 'login').value['revision_arn']}\n"),
+                       (_not_on_the_other_engine("login", "midscene") + "提交时用 --worker-variant login\n"))
 
 
 @pytest.mark.parametrize("denied", [False, True], ids=["record-missing", "read-denied"])
@@ -1850,8 +1907,11 @@ def test_set_default_has_written_the_pointer_by_the_time_it_reads_the_other_engi
                     raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": "denied"}}, "GetParameter")
             return self._inner.get_parameter(**kw)
 
-    rc, text = _push(workers.Aws(ssm=Ssm(aws.ssm), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), set_default=True)
-    assert rc == (2 if denied else 0), text
+    got = _push(workers.Aws(ssm=Ssm(aws.ssm), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer(), set_default=True)
+    pointer_set = "默认指针已设为 login（提交时不给 --worker-variant 即用它）\n"
+    assert got == (Exit(2, pointer_set, _aws_call_failed(
+        "An error occurred (AccessDeniedException) when calling the GetParameter operation: denied")) if denied else
+        _push_ok("login", FIRST_DIGEST, 2, out=pointer_set, err=_not_on_the_other_engine("login", "midscene")))
     assert pointer_at_read == ["login"]
     assert aws.ssm.get_parameter(Name=pointer)["Parameter"]["Value"] == "login"
 
@@ -1861,9 +1921,9 @@ def test_set_default_no_warning_once_both_engines_have_it(aws):
     指针都写下了，没有别的写。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "0" * 63 + "1"   # 每个替身推送的第一份摘要
-    assert _push(aws, FakeContainer(), engine="midscene") == (0, _pushed("login", digest, 2, engine="midscene"))
-    assert _push(aws, FakeContainer(), engine="novaact", set_default=True) == (
-        0, "默认指针已设为 login（提交时不给 --worker-variant 即用它）\n" + _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(), engine="midscene") == _push_ok("login", digest, 2, engine="midscene")
+    assert _push(aws, FakeContainer(), engine="novaact", set_default=True) == _push_ok(
+        "login", digest, 2, out="默认指针已设为 login（提交时不给 --worker-variant 即用它）\n")
     assert _stored(aws) == {
         **_seeded(templates),
         f"/{PREFIX}backend/worker-variant/midscene/login": json.dumps(_record(
@@ -1881,18 +1941,23 @@ def test_set_default_reads_the_other_engines_record_and_warns_when_it_is_unreada
     seed_backend(aws)
     other = names.ssm_path(PREFIX, names.worker_variant_key("midscene", "login"))
     aws.ssm.put_parameter(Name=other, Value="{ 这不是 JSON", Type="String")
-    rc, text = _push(aws, FakeContainer(), set_default=True)
-    assert rc == 0 and "没有读到 variant `login` 在 midscene 上的有效登记" in text
-    rc, text = _push(aws, FakeContainer(), engine="midscene", set_default=True)
-    assert rc == 0 and "有效登记" not in text, text     # 这次另一引擎是 novaact，记录读得懂
+    pointer_set = "默认指针已设为 login（提交时不给 --worker-variant 即用它）\n"
+    assert _push(aws, FakeContainer(), set_default=True) == _push_ok(
+        "login", FIRST_DIGEST, 2, out=pointer_set, err=_not_on_the_other_engine("login", "midscene"))
+    # 这次另一引擎是 novaact，记录读得懂：不警告
+    assert _push(aws, FakeContainer(), engine="midscene", set_default=True) == _push_ok(
+        "login", FIRST_DIGEST, 2, engine="midscene", out=pointer_set)
 
 
 def test_missing_template_points_at_gherkai_deploy(aws):
     """模板参数由 **stack 资源**写（随 cdk 事务）——缺它就是「这个 prefix 还没部署」，提示指向 `gherkai deploy`。"""
     seed_backend(aws)
     aws.ssm.delete_parameter(Name=names.ssm_path(PREFIX, names.worker_template_key("novaact")))
-    rc, text = _push(aws, FakeContainer())
-    assert rc == 2 and "gherkai deploy" in text
+    assert _push(aws, FakeContainer()) == Exit(2, "", (
+        f"读不到 novaact 的 worker task-def 模板（SSM /{PREFIX}backend/worker-template/novaact）：这个参数由 stack 随 `gherkai deploy` "
+        "的 cdk 事务写入。\n"
+        f"出路：先运行 `gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …`（本 prefix 的后端可能还没部署，"
+        "或上次部署用的 CLI 版本还没有 worker 镜像机制）。\n"))
 
 
 _TAG_FORM = "variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 `-`，总长不超过 128 个字符。"
@@ -1967,10 +2032,8 @@ def test_push_rejects_a_template_parameter_that_is_not_this_engines_revision_bef
     path, value = _put_bad_template(aws, templates, kind)
     c = FakeContainer()
     spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
-    rc, text = _push(spies, c)
-    assert rc == 2, text
     # 整份输出逐字比：只比出路那一句或逐个要素，照不出插在前面各句之间的另一条出路
-    assert text == _bad_template_said(path, value) + "\n"
+    assert _push(spies, c) == Exit(2, "", _bad_template_said(path, value) + "\n")
     assert c.calls == [("probe",)]
     assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])
     # 参数只有布置下的那些：novaact 的模板参数是写进去的那个不合形态的值，没有写对应关系记录
@@ -1982,24 +2045,24 @@ def test_base_sync_and_rederive_judge_the_template_parameter_as_push_does(aws, k
     """基础镜像同步与重派生经同一个函数取模板：同一个值在 push-worker、基础镜像同步与重派生上判定相同、说明相同，都在 inspect、
     推送与任何 ECR、ECS 调用之前拒绝（基础镜像同步的 pull 在取模板之前）；已有的对应关系记录不变。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer())[0] == 0
+    assert _push(aws, FakeContainer()) == _push_ok("login", FIRST_DIGEST, 2)
     before = _mapping(aws, "novaact", "login").value
     path, value = _put_bad_template(aws, templates, kind)
     said = Raised(workers.WorkerCommandError, _bad_template_said(path, value))
-    assert _push(aws, FakeContainer()) == (2, _bad_template_said(path, value) + "\n")
+    assert _push(aws, FakeContainer()) == Exit(2, "", _bad_template_said(path, value) + "\n")
     spies = workers.Aws(ssm=aws.ssm, ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
     c = FakeContainer()
-    out, text = _out()
+    (out, data), (err, diag) = _out(), _out()
     assert outcome(workers.sync_base, target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
-                   compared=_matching_compared(), container=c, aws=spies, clock=_at(NOW), out=out) == said
-    # 先拉基础镜像、写出这一步的标题，取模板时拒绝
+                   compared=_matching_compared(), container=c, aws=spies, clock=_at(NOW), out=out, err=err) == said
+    # 先拉基础镜像、往诊断出口写出这一步的标题，取模板时拒绝
     base = f"ghcr.io/zhiyanliu/gherkai-worker-novaact:{VERSION}"
-    assert (c.calls, text()) == ([("pull", base, "linux/amd64")], f"\n== 基础镜像同步 novaact：{base} ==")
+    assert (c.calls, data(), diag()) == ([("pull", base, "linux/amd64")], "", f"\n== 基础镜像同步 novaact：{base} ==")
     # 重派生在写出任何东西之前拒绝
-    out, text = _out()
+    (out, data), (err, diag) = _out(), _out()
     assert outcome(workers.rederive_variants, target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=spies,
-                   clock=_at(NOW), out=out) == said
-    assert text() == ""
+                   clock=_at(NOW), out=out, err=err) == said
+    assert (data(), diag()) == ("", "")
     assert (spies.ecs.calls, spies.ecr.calls, spies.ddb.calls) == ([], [], [])
     assert _mapping(aws, "novaact", "login") == before
 
@@ -2011,20 +2074,22 @@ def test_deploy_steps_do_not_promise_that_rerunning_fixes_a_bad_template_paramet
     收尾句结束。收尾句陈述 stack 已生效、排除原因后可以重新执行，不预告重新执行的结果：参数没有改回时再执行仍在同一处结束，整段
     输出里因此没有「幂等收敛」一类的话，与前一句「把它改回」不相抵（ADR 0038「四步的失败语义」）。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer())[0] == 0  # 先有一条对应关系记录，开发版本的重派生才会去取模板
+    # 先有一条对应关系记录，开发版本的重派生才会去取模板
+    assert _push(aws, FakeContainer()) == _push_ok("login", FIRST_DIGEST, 2)
     path, value = _put_bad_template(aws, templates, kind)
-    out, text = _out()
-    rc = _deploy_steps(version=version, container=FakeContainer(), aws=aws,
-                                  clock=_at(NOW), out=out)
-    # 整份输出逐字比：纯发行版本先拉 novaact 的基础镜像再取模板；开发版本跳过同步（警告里推 base 的命令）、初始化默认指针，在
-    # 重派生取模板处结束
-    before = (f"\n== 基础镜像同步 novaact：ghcr.io/zhiyanliu/gherkai-worker-novaact:{VERSION} ==\n" if version == VERSION else
-              f"警告：CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
-              f"     dev 版要能运行：本地 build 一份镜像后 `gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
-              f"--region {REGION} <镜像> --engine <e> --variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
-              "`--worker-variant base`，或推那个同名 variant）。\n"
-              "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n")
-    assert (rc, text()) == (1, f"{before}{_bad_template_said(path, value)}\n{_steps_unfinished_said()}\n")
+    c = FakeContainer()
+    got = _deploy_steps(version=version, container=c, aws=aws, clock=_at(NOW))
+    # 整份输出逐字比：纯发行版本先拉 novaact 的基础镜像（标题在标准错误上）再取模板；开发版本跳过同步（标准错误上的警告里推 base 的
+    # 命令）、初始化默认指针（结果在标准输出上），在重派生取模板处结束
+    if version == VERSION:
+        done, before = "", f"\n== 基础镜像同步 novaact：ghcr.io/zhiyanliu/gherkai-worker-novaact:{VERSION} ==\n"
+    else:
+        done = "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n"
+        before = (f"警告：CLI 版本 {version} 不是纯发行版（含 .dev/.post/本地段）——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
+                  f"     dev 版要能运行：本地 build 一份镜像后 `gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
+                  f"--region {REGION} <镜像> --engine <e> --variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 "
+                  "`--worker-variant base`，或推那个同名 variant）。\n")
+    assert got == Exit(1, done, f"{_before_cdk(c, version)}{before}{_bad_template_said(path, value)}\n{_steps_unfinished_said()}\n")
 
 
 def test_deploy_steps_end_with_the_same_closing_sentence_when_the_clients_cannot_be_built(aws, monkeypatch):
@@ -2034,10 +2099,10 @@ def test_deploy_steps_end_with_the_same_closing_sentence_when_the_clients_cannot
         raise RuntimeError("You must specify a region.")
 
     monkeypatch.setattr(workers, "make_aws", no_clients)
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION, container=FakeContainer(), clock=_at(NOW), out=out)
-    assert (rc, text()) == (1, "连不上 AWS：You must specify a region.\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
-                               f"{_steps_unfinished_said()}\n")
+    c = FakeContainer()
+    assert _deploy_steps(version=VERSION, container=c, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}连不上 AWS：You must specify a region.\n需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"
+        f"{_steps_unfinished_said()}\n"))
 
 
 class _RecordingSsm(ReadingSsm):
@@ -2082,8 +2147,7 @@ def test_deploy_steps_reread_the_data_versions_after_connecting_and_before_probi
 
     monkeypatch.setattr(workers, "make_aws", connect)
     c = _ProbeSeesReads(events)
-    out, _ = _out()
-    assert _deploy_steps(version=VERSION, container=c, clock=_at(NOW), out=out) == 0
+    assert _deploy_steps(version=VERSION, container=c, clock=_at(NOW)) == Exit(0, _FIRST_DEPLOY_DONE, _before_cdk(c) + _synced_titles())
     # 第一次探活是 deploy 在 cdk 之前的那一次（纯发行版本、第一次部署：只警告不拦），那时还没有建连；第二次是三步开头的那一次
     [(_, before_cdk), (_, seen)] = [e for e in events if e[0] == "probe"]
     dv_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)
@@ -2113,8 +2177,7 @@ def test_deploy_steps_stop_with_exit_1_and_do_nothing_when_the_reread_does_not_m
     events: list = []
     spied = workers.Aws(ssm=_RecordingSsm(aws.ssm, events), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
     c = FakeContainer()
-    out, text = _out()
-    assert _deploy_steps(version=VERSION, container=c, aws=spied, clock=_at(NOW), out=out) == 1
+    got = _deploy_steps(version=VERSION, container=c, aws=spied, clock=_at(NOW))
     # 容器引擎只有 deploy 在 cdk 之前的那一次探活（纯发行版本、第一次部署：只警告不拦），三步开头不探活
     assert c.calls == [("probe",)] and (spied.ecs.calls, spied.ecr.calls, spied.ddb.calls) == ([], [], [])
     assert events == [("read", dv_path), ("read", names.ssm_path(PREFIX, names.BACKEND_VERSION_KEY))]
@@ -2126,8 +2189,8 @@ def test_deploy_steps_stop_with_exit_1_and_do_nothing_when_the_reread_does_not_m
         "not json": (f"后端现在记下的数据版本读不懂（{shown} 的内容：not json）：run 记录格式版本 后端读不懂 · 本次 2；"
                      "worker 协议版本 后端读不懂 · 本次 2；云端后端接口版本 后端读不懂 · 本次 1"),
     }.get(raw, "后端现在记下的数据版本与本次部署的不同：run 记录格式版本 后端 3 · 本次 2")
-    assert text() == (f"本次部署的 stack 已生效，{compared}（后端记下的发行版本：{VERSION}，本次是 gherkai {VERSION}）。"
-                      f"本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}\n")
+    assert got == Exit(1, "", (f"{_before_cdk(c)}本次部署的 stack 已生效，{compared}（后端记下的发行版本：{VERSION}，本次是 gherkai "
+                               f"{VERSION}）。本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}\n"))
     # 参数只有布置下的那些：没有写默认指针，也没有写别的
     assert _stored(aws) == {f"/{PREFIX}backend/worker-template/novaact": templates["novaact"],
                             f"/{PREFIX}backend/worker-template/midscene": templates["midscene"],
@@ -2140,11 +2203,11 @@ def test_deploy_steps_write_unknown_for_this_release_when_the_reread_does_not_ma
     （ADR 0037 决策 7 总则 4）；退出码同样是 1。"""
     rf = names.RUN_RECORD_FORMAT_FIELD
     seed_backend(aws, data_versions={**LOCAL_DV, rf: LOCAL_DV[rf] + 1})
-    out, text = _out()
-    assert _deploy_steps(version=names.UNKNOWN_RELEASE_VERSION, container=FakeContainer(),
-                                    aws=aws, clock=_at(NOW), out=out) == 1
-    assert f"（后端记下的发行版本：{VERSION}，本次是 gherkai 未知）。" in text()
-    assert names.UNKNOWN_RELEASE_VERSION not in text()
+    c = FakeContainer()
+    assert _deploy_steps(version=names.UNKNOWN_RELEASE_VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c, names.UNKNOWN_RELEASE_VERSION)}本次部署的 stack 已生效，后端现在记下的数据版本与本次部署的不同：run 记录格式版本 "
+        f"后端 {LOCAL_DV[rf] + 1} · 本次 {LOCAL_DV[rf]}（后端记下的发行版本：{VERSION}，本次是 gherkai 未知）。本次没有同步基础镜像、"
+        f"没有初始化默认指针、没有重派生既有变体。{DATA_VERSIONS_MUST_MATCH}\n"))
 
 
 def test_deploy_steps_stop_with_exit_1_and_the_closing_sentence_when_the_reread_fails(aws):
@@ -2155,12 +2218,10 @@ def test_deploy_steps_stop_with_exit_1_and_the_closing_sentence_when_the_reread_
     spied = workers.Aws(ssm=_RecordingSsm(aws.ssm, events, deny=_client_error("AccessDeniedException")),
                         ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=Spy(aws.ddb))
     c = FakeContainer()
-    out, text = _out()
-    assert _deploy_steps(version=VERSION, container=c, aws=spied, clock=_at(NOW), out=out) == 1
     dv_path = names.ssm_path(PREFIX, names.DATA_VERSIONS_KEY)
-    assert text() == (f"在区域 {REGION} 读取 {dv_path}（这个后端记下的数据版本）失败：{_client_error('AccessDeniedException')}。\n"
-                      f"{_steps_unfinished_said()}\n")
-    assert DATA_VERSIONS_MUST_MATCH not in text()
+    assert _deploy_steps(version=VERSION, container=c, aws=spied, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}在区域 {REGION} 读取 {dv_path}（这个后端记下的数据版本）失败：{_client_error('AccessDeniedException')}。\n"
+        f"{_steps_unfinished_said()}\n"))
     assert events == [("read", dv_path)]
     # 容器引擎只有 deploy 在 cdk 之前的那一次探活（纯发行版本、第一次部署：只警告不拦），三步开头不探活
     assert c.calls == [("probe",)] and (spied.ecs.calls, spied.ecr.calls, spied.ddb.calls) == ([], [], [])
@@ -2173,9 +2234,22 @@ def _retire_now(aws, arn, when: datetime):
 
 
 def _cleanup(aws, now, *, ecs=None, ssm=None, ddb=None, engines=names.ENGINES):
-    out, text = _out()
-    return workers.cleanup_pass(prefix=PREFIX, engines=engines, ssm=ssm or aws.ssm, ecs=ecs or aws.ecs,
-                                ddb=ddb or aws.ddb, clock=now if callable(now) else _at(now), out=out), text()
+    """执行一趟清理 pass，返回（结果，（写到数据出口的文字，写到诊断出口的文字））：回收了哪些是结果，警告是诊断。"""
+    (out, data), (err, diag) = _out(), _out()
+    outcome = workers.cleanup_pass(prefix=PREFIX, engines=engines, ssm=ssm or aws.ssm, ecs=ecs or aws.ecs,
+                                   ddb=ddb or aws.ddb, clock=now if callable(now) else _at(now), out=out, err=err)
+    return outcome, (data(), diag())
+
+
+def _reclaim_skipped(reason: str) -> str:
+    """清理留下全部成熟候选时诊断出口上的那一句警告，`reason` 是没有通过的那一步（写出的字面量）。"""
+    return (f"警告：{reason}，无法确认哪些旧的 worker revision 仍在使用，这次没有回收旧的 revision；"
+            "下次 push-worker 或 gherkai deploy 会再试。")
+
+
+def _changed_during_the_pass(revision: str, detail: str) -> str:
+    """注销之前的最后核对发现候选有变化时诊断出口上的那一句警告；`revision` 写成 `<family>:<号>`。"""
+    return f"警告：{revision} 在这次清理期间有变化（{detail}），这次不回收它；之后的清理会按届时的状态重新判断。"
 
 
 def _unmapped_retired(aws, templates, *, retired_at: datetime, variant: str = "login",
@@ -2422,8 +2496,7 @@ def test_cleanup_treats_a_revision_referenced_only_outside_the_worker_variant_ro
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "worker-image/novaact/1.4.9-login"), Type="String",
                           Value=json.dumps({"template_arn": templates["novaact"], "revision_arn": old_only,
                                             "digest": "sha256:" + "9" * 64, "pushed_at": NOW.isoformat()}))
-    rc, text = _push(aws, FakeContainer(digests=["sha256:" + "8" * 64]), variant="base")
-    assert rc == 0, text
+    assert _push(aws, FakeContainer(digests=["sha256:" + "8" * 64]), variant="base") == _push_ok("base", "sha256:" + "8" * 64, 3)
     in_use = _mapping(aws, "novaact", "base").value["revision_arn"]
     ecs = HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1))
     outcome, _ = _cleanup(aws, NOW, ecs=ecs)
@@ -2521,23 +2594,24 @@ def _novaact_revision(number: int) -> str:
     return f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker:{number}"
 
 
-def _push_output_after_the_cleanup(case: str) -> str:
-    """`_ODD_RECORD_TAILS` 里那一种记录之下推送另一个 variant（base）的整份标准输出：末尾的清理在前，推送成功的几行在后（新注册的是
-    第 3 个 revision）；只有嵌套过深的那一份让被指着的第 2 个 revision 不算引用、满静默期而被回收。前缀调用时现读。"""
+def _push_output_after_the_cleanup(case: str) -> Exit:
+    """`_ODD_RECORD_TAILS` 里那一种记录之下推送另一个 variant（base）的整份出口：标准输出上末尾的清理回收了什么在前，推送成功的那一块在后
+    （新注册的是第 3 个 revision），标准错误是提交时怎样选用它的那一句；只有嵌套过深的那一份让被指着的第 2 个 revision 不算引用、满静默期
+    而被回收。前缀调用时现读。"""
     reclaimed = {"nan": "", "long-integer": "", "deep-nesting": f"清理：回收 1 个 revision（{PREFIX}novaact-worker:2）\n"}[case]
-    return reclaimed + _pushed("base", "sha256:" + "5" * 64, 3)
+    return _push_ok("base", "sha256:" + "5" * 64, 3, out=reclaimed)
 
 
 @pytest.mark.parametrize("case", list(_ODD_RECORD_TAILS))
 def test_push_worker_cleanup_counts_an_odd_record_as_a_reference_only_when_it_yields_a_revision_arn(aws, case):
     """`gherkai deploy push-worker acme:img --engine novaact --variant base` 末尾的清理：NaN 与 4301 位整数的那两份取得到 `revision_arn`，
     被指着的 revision 算引用、不回收，清理不说话；嵌套十万层的那一份取不到，清理照常进行、回收那个满静默期的 revision，不整趟放弃、
-    不带解释器的原话。出口整份比对：退出码 0、标准输出整份、标准错误为空。"""
+    不带解释器的原话。出口整份比对：退出码 0、标准输出整份、标准错误只有提交时怎样选用它的那一句。"""
     _skip_on_a_real_account(case)
     _retired_revision_under_an_odd_record(aws, _ODD_RECORD_TAILS[case])
     got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "base", "--prefix", PREFIX,
                           "--region", REGION], aws=aws, container=FakeContainer(digests=["sha256:" + "5" * 64]))
-    assert got == Exit(0, _push_output_after_the_cleanup(case), "")
+    assert got == _push_output_after_the_cleanup(case)
 
 
 @pytest.mark.parametrize("case", list(_ODD_RECORD_TAILS))
@@ -2548,7 +2622,7 @@ def test_push_worker_cleanup_keeps_the_revision_an_odd_record_points_at_unless_i
     arn = _retired_revision_under_an_odd_record(aws, _ODD_RECORD_TAILS[case])
     got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "base", "--prefix", PREFIX,
                           "--region", REGION], aws=aws, container=FakeContainer(digests=["sha256:" + "5" * 64]))
-    assert got == Exit(0, _push_output_after_the_cleanup(case), "")
+    assert got == _push_output_after_the_cleanup(case)
     if case == "deep-nesting":
         assert (_revisions(aws, "novaact"), _inactive_revisions(aws, "novaact")) == ([_novaact_revision(1), _novaact_revision(3)], [])
         return
@@ -2667,10 +2741,10 @@ def test_reread_failure_removes_this_passes_backfills_and_keeps_every_candidate(
             raise RuntimeError("Throttling")
 
     ssm = HookedSsm(aws.ssm, before_enumeration=fail_second)
-    outcome, text = _cleanup(aws, NOW, ssm=ssm, ecs=HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1)))
+    outcome, (data, text) = _cleanup(aws, NOW, ssm=ssm, ecs=HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1)))
     assert outcome.deleted == () and mature in _revisions(aws, "novaact")
     assert names.TAG_RETIRED_AT not in _tags(aws, orphan)
-    assert "重新读取 worker 镜像映射失败" in text and "下次 push-worker 或 gherkai deploy 会再试" in text
+    assert (data, text) == ("", _reclaim_skipped("重新读取 worker 镜像映射失败（Throttling）"))
 
 
 def _change_on_final_check(aws, arn: str, change: str):
@@ -2692,15 +2766,22 @@ def _change_on_final_check(aws, arn: str, change: str):
 @pytest.mark.parametrize("change", ["rewritten", "removed", "inactive", "read_fails"])
 def test_final_check_skips_a_candidate_that_changed_and_continues_with_the_others(aws, change):
     """注销之前逐个再读：`gherkai:retired-at` 与判定成熟时逐字相同、且仍为 ACTIVE 才注销；被改写、被摘掉、已不是 ACTIVE
-    或读取失败的本趟跳过并打一行警告，其余候选照常核对（ADR 0038「引用检查」段⑤）。"""
+    或读取失败的本趟跳过并打一行警告，其余候选照常核对（ADR 0038「引用检查」段⑤）。回收了哪一个是结果，在数据出口上；跳过的那一个
+    的警告在诊断出口上，两个出口都整份比对。前缀调用时现读。"""
+    skipped = f"{PREFIX}novaact-worker:2"
+    warned = {"rewritten": _changed_during_the_pass(skipped, "退休时刻已改变"),
+              "removed": _changed_during_the_pass(skipped, "退休时刻已被去掉"),
+              "inactive": _changed_during_the_pass(skipped, "已不是 ACTIVE"),
+              "read_fails": f"警告：读取 {skipped} 的当前状态失败（Throttling），这次不回收它；之后的清理会重新判断。"}[change]
     templates = seed_backend(aws)
     changed = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3), variant="login")
     other = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3), variant="base", digest="sha256:" + "c" * 64)
+    assert (changed, other) == (_novaact_revision(2), _novaact_revision(3))
     ecs = HookedEcs(aws.ecs, on_describe=_change_on_final_check(aws, changed, change))
-    outcome, text = _cleanup(aws, NOW, ecs=ecs)
+    outcome, said = _cleanup(aws, NOW, ecs=ecs)
     assert changed not in outcome.deleted and changed not in ecs.deregistered
     assert outcome.deleted == (other,), outcome
-    assert workers._short_arn(changed) in text and "这次不回收它" in text
+    assert said == (f"清理：回收 1 个 revision（{PREFIX}novaact-worker:3）", warned)
 
 
 def _after_mapping_reread(ecs: HookedEcs, ddb: HookedDdb, arn: str, act, seen: list):
@@ -2720,8 +2801,8 @@ SNAPSHOT_DONE = [(names.RUNS_STATUS_GROUP_GSI, names.STATUS_GROUP_LIVE)]   # 这
 
 
 def _final_check_pass(aws, arn: str, change: str, *, at: datetime, value: datetime | None = None):
-    """一趟在快照与映射重读之后、最后核对之前被改动了候选 tag 的清理 → (outcome, text, ecs)：`rewritten` 改写为
-    `value`，`removed` 摘掉。断言改动确实落在这个位置。"""
+    """一趟在快照与映射重读之后、最后核对之前被改动了候选 tag 的清理 → (outcome, (数据出口的文字, 诊断出口的文字), ecs)：
+    `rewritten` 改写为 `value`，`removed` 摘掉。断言改动确实落在这个位置。"""
     def act():
         if change == "rewritten":
             _retire_now(aws, arn, value)
@@ -2730,9 +2811,9 @@ def _final_check_pass(aws, arn: str, change: str, *, at: datetime, value: dateti
 
     ecs, ddb, seen = HookedEcs(aws.ecs), HookedDdb(aws.ddb), []
     ssm = HookedSsm(aws.ssm, after_enumeration=_after_mapping_reread(ecs, ddb, arn, act, seen))
-    outcome, text = _cleanup(aws, at, ssm=ssm, ecs=ecs, ddb=ddb)
+    outcome, said = _cleanup(aws, at, ssm=ssm, ecs=ecs, ddb=ddb)
     assert seen == [(1, SNAPSHOT_DONE)], seen
-    return outcome, text, ecs
+    return outcome, said, ecs
 
 
 def test_candidate_whose_retired_at_is_rewritten_before_the_final_check_is_judged_again_by_the_new_value(aws):
@@ -2748,10 +2829,11 @@ def test_candidate_whose_retired_at_is_rewritten_before_the_final_check_is_judge
     守的是：最后核对比较的是 tag 的值，不只是 tag 在不在；被跳过的候选之后按届时的值重新判定，不沿用这一趟的旧值。"""
     templates = seed_backend(aws)
     arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
-    outcome, text, ecs = _final_check_pass(aws, arn, "rewritten", at=NOW, value=NOW)
+    assert arn == _novaact_revision(2)
+    outcome, said, ecs = _final_check_pass(aws, arn, "rewritten", at=NOW, value=NOW)
     assert arn not in ecs.deregistered and arn not in outcome.deleted
     assert any(a == arn and "退休时刻已改变" in why for a, why in outcome.kept), outcome
-    assert workers._short_arn(arn) in text and "这次不回收它" in text
+    assert said == ("", _changed_during_the_pass(f"{PREFIX}novaact-worker:2", "退休时刻已改变"))
     assert arn in _revisions(aws, "novaact") and _tags(aws, arn)[names.TAG_RETIRED_AT] == NOW.isoformat()
 
     ecs = HookedEcs(aws.ecs)
@@ -2780,10 +2862,11 @@ def test_candidate_whose_retired_at_is_removed_before_the_final_check_is_backfil
     晚于注入的时钟，补打那一趟起的描述按注入的时钟覆盖这个字段（moto 不返回它）。"""
     templates = seed_backend(aws)
     arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
-    outcome, text, ecs = _final_check_pass(aws, arn, "removed", at=NOW)
+    assert arn == _novaact_revision(2)
+    outcome, said, ecs = _final_check_pass(aws, arn, "removed", at=NOW)
     assert arn not in ecs.deregistered and arn not in outcome.deleted
     assert any(a == arn and "退休时刻已被去掉" in why for a, why in outcome.kept), outcome
-    assert workers._short_arn(arn) in text and "这次不回收它" in text
+    assert said == ("", _changed_during_the_pass(f"{PREFIX}novaact-worker:2", "退休时刻已被去掉"))
     assert arn in _revisions(aws, "novaact") and names.TAG_RETIRED_AT not in _tags(aws, arn)
 
     cleaner = HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1))
@@ -3070,20 +3153,21 @@ def test_final_check_keeps_a_revision_a_push_wrote_after_the_backfilling_pass_re
         # 三方都还没有写 SSM：参数只有布置下的那些，没有对应关系记录
         assert _stored(aws) == _seeded(templates)
 
-        p0_outcome, p0_text = p0.release_until_done()
+        p0_outcome, (p0_data, p0_text) = p0.release_until_done()
         assert p0_outcome.deleted == () and p0_ecs.untagged == [r]
-        assert "重新读取 worker 镜像映射失败" in p0_text
+        assert (p0_data, p0_text) == ("", _reclaim_skipped("重新读取 worker 镜像映射失败（Throttling）"))
         assert names.TAG_RETIRED_AT not in _tags(aws, r)
 
-        rc, q_text = q.release_until_done()
-        assert rc == 0, q_text
+        q_got = q.release_until_done()
+        assert q_got == _push_ok("login", FIRST_DIGEST, 2)
         assert q_ecs.registered == [r], "再读看到 ACTIVE、不带 tag，不应重新注册"
         assert _mapping(aws, "novaact", "login").value["revision_arn"] == r
 
-        p1_outcome, p1_text = p1.release_until_done()
+        p1_outcome, (p1_data, p1_text) = p1.release_until_done()
     assert r not in p1_ecs.deregistered and p1_outcome.deleted == ()
     assert any(a == r and "退休时刻已被去掉" in why for a, why in p1_outcome.kept), p1_outcome
-    assert workers._short_arn(r) in p1_text and "这次不回收它" in p1_text
+    assert (r, p1_data, p1_text) == (
+        _novaact_revision(2), "", _changed_during_the_pass(f"{PREFIX}novaact-worker:2", "退休时刻已被去掉"))
     assert _mapping(aws, "novaact", "login").value["revision_arn"] == r and r in _revisions(aws, "novaact")
 
 
@@ -3101,8 +3185,7 @@ def test_final_check_keeps_a_revision_whose_mapping_is_replaced_while_the_pass_h
 
     守的是：清理凭旧值收下的候选，替换的一步在最后核对之前写入新时刻时不被注销，R 之后从新时刻起算静默期。"""
     seed_backend(aws)
-    rc, text = _push(aws, FakeContainer(digests=["sha256:" + "4" * 64]))
-    assert rc == 0, text
+    assert _push(aws, FakeContainer(digests=["sha256:" + "4" * 64])) == _push_ok("login", "sha256:" + "4" * 64, 2)
     stale = _mapping(aws, "novaact", "login").value["revision_arn"]
     t0 = NOW - timedelta(hours=3)
     _retire_now(aws, stale, t0)
@@ -3129,15 +3212,16 @@ def test_final_check_keeps_a_revision_whose_mapping_is_replaced_while_the_pass_h
         assert p_ecs.deregistered == []
         assert _tags(aws, stale)[names.TAG_RETIRED_AT] == t0.isoformat()
 
-        rc, q_text = q.release_until_done()
-        assert rc == 0, q_text
+        q_got = q.release_until_done()
+        assert q_got == _push_ok("login", "sha256:" + "8" * 64, 3)
         assert q_ecs.tagged == [stale]
         assert _tags(aws, stale)[names.TAG_RETIRED_AT] == replaced_at.isoformat()
 
-        p_outcome, p_text = p.release_until_done()
+        p_outcome, (p_data, p_text) = p.release_until_done()
     assert stale not in p_ecs.deregistered and p_outcome.deleted == ()
     assert any(a == stale and "退休时刻已改变" in why for a, why in p_outcome.kept), p_outcome
-    assert workers._short_arn(stale) in p_text and "这次不回收它" in p_text
+    assert (stale, p_data, p_text) == (
+        _novaact_revision(2), "", _changed_during_the_pass(f"{PREFIX}novaact-worker:2", "退休时刻已改变"))
     assert stale in _revisions(aws, "novaact")
     assert _tags(aws, stale)[names.TAG_RETIRED_AT] == replaced_at.isoformat()
 
@@ -3222,8 +3306,8 @@ def test_reread_removes_the_backfilled_tag_of_a_revision_a_held_push_writes_into
             p_outcome, _ = p.release_until_done()
             assert p_ecs.untagged == [r] and p_ecs.untag_failed == [] and p_ssm.enumerations == 2
 
-        rc, q_text = q.release_until_done()
-    assert rc == 0, q_text
+        q_got = q.release_until_done()
+    assert q_got == _push_ok("login", FIRST_DIGEST, 2)
     assert q_ecs.registered == [r]
     assert p_outcome.deleted == () and p_ecs.deregistered == [] and q_ecs.deregistered == [], p_outcome
     assert _mapping(aws, "novaact", "login").value["revision_arn"] == r and r in _revisions(aws, "novaact")
@@ -3290,8 +3374,8 @@ def test_reread_keeps_a_mature_candidate_that_a_held_push_writes_into_its_mappin
 
         q.release_until_held()
         assert q_ecs.untagged == [r] and q_ecs.untag_failed == []
-        rc, q_text = q.release_until_done()
-    assert rc == 0, q_text
+        q_got = q.release_until_done()
+    assert q_got == _push_ok("login", FIRST_DIGEST, 2)
     assert q_ecs.registered == [r] and q_ecs.deregistered == []
     assert _mapping(aws, "novaact", "login").value["revision_arn"] == r and r in _revisions(aws, "novaact")
     assert names.TAG_RETIRED_AT not in _tags(aws, r)
@@ -3300,15 +3384,19 @@ def test_reread_keeps_a_mature_candidate_that_a_held_push_writes_into_its_mappin
 @pytest.mark.parametrize("index_status", [INDEX_MISSING, "CREATING", "UPDATING", "DELETING", "describe_fails"])
 def test_readiness_check_only_lets_an_active_index_through(aws, index_status):
     """就绪检查：状态分组索引的 `IndexStatus` 为 `ACTIVE` 才继续；缺失、`CREATING`、`UPDATING`、`DELETING` 或
-    `DescribeTable` 本身失败，全部候选留下、打一行警告、不 `Query`（ADR 0038「引用检查」段②）。"""
+    `DescribeTable` 本身失败，全部候选留下、打一行警告、不 `Query`（ADR 0038「引用检查」段②）。数据出口为空，诊断出口恰是点名
+    没有通过的原因的那一句。前缀调用时现读。"""
     templates = seed_backend(aws)
     arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
     ddb = (HookedDdb(aws.ddb, describe_error=RuntimeError("AccessDenied")) if index_status == "describe_fails"
            else HookedDdb(aws.ddb, index_status=index_status))
-    outcome, text = _cleanup(aws, NOW, ddb=ddb)
+    reason = {INDEX_MISSING: "运行记录表上没有索引 status_group-run_id-index",
+              "describe_fails": f"读取运行记录表 {PREFIX}runs 的状态失败（AccessDenied）"}.get(
+        index_status, f"运行记录表的索引 status_group-run_id-index 尚未就绪（当前状态 {index_status}）")
+    outcome, (data, text) = _cleanup(aws, NOW, ddb=ddb)
     assert outcome.deleted == () and arn in _revisions(aws, "novaact")
     assert "query" not in ddb.calls
-    assert "这次没有回收旧的 revision" in text
+    assert (data, text) == ("", _reclaim_skipped(reason))
 
 
 def test_readiness_check_with_an_active_index_proceeds_to_one_snapshot(aws):
@@ -3326,10 +3414,10 @@ def test_readiness_check_looks_at_the_status_group_index_only(aws):
     templates = seed_backend(aws)
     arn = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3))
     ddb = HookedDdb(aws.ddb, gsis=[{"IndexName": "other-index", "IndexStatus": "ACTIVE"}])
-    outcome, text = _cleanup(aws, NOW, ddb=ddb)
+    outcome, (data, text) = _cleanup(aws, NOW, ddb=ddb)
     assert outcome.deleted == () and arn in _revisions(aws, "novaact")
     assert "query" not in ddb.calls
-    assert names.RUNS_STATUS_GROUP_GSI in text and "这次没有回收旧的 revision" in text
+    assert (data, text) == ("", _reclaim_skipped("运行记录表上没有索引 status_group-run_id-index"))
 
 
 def test_snapshot_query_failure_keeps_every_candidate_but_still_rereads_for_backfills(aws):
@@ -3339,9 +3427,9 @@ def test_snapshot_query_failure_keeps_every_candidate_but_still_rereads_for_back
     orphan = _register_unmapped(aws, templates, digest="sha256:" + "9" * 64, variant="stray")
     ssm = HookedSsm(aws.ssm, before_enumeration=lambda n: _write_mapping_to(aws, orphan) if n == 2 else None)
     ddb = HookedDdb(aws.ddb, query_error=RuntimeError("ProvisionedThroughputExceeded"))
-    outcome, text = _cleanup(aws, NOW, ssm=ssm, ddb=ddb, ecs=HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1)))
+    outcome, (data, text) = _cleanup(aws, NOW, ssm=ssm, ddb=ddb, ecs=HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1)))
     assert outcome.deleted == () and mature in _revisions(aws, "novaact")
-    assert "查询运行记录表失败" in text
+    assert (data, text) == ("", _reclaim_skipped("查询运行记录表失败（ProvisionedThroughputExceeded）"))
     assert ssm.enumerations == 2 and names.TAG_RETIRED_AT not in _tags(aws, orphan)
 
 
@@ -3387,13 +3475,41 @@ def test_cleanup_skips_the_whole_pass_when_the_mappings_cannot_be_listed(aws):
     ecs = HookedEcs(aws.ecs, registered_at=NOW - timedelta(days=1))
     assert _cleanup(aws, NOW, ssm=_BrokenSsm(), ecs=ecs) == (
         workers.CleanupOutcome(deleted=(), kept=()),
-        "警告：读不全 worker 镜像映射（AccessDenied: ssm:GetParametersByPath）——本次跳过清理（读不全就分不清哪些还在用，宁可不清也不误删）。")
+        ("", "警告：读不全 worker 镜像映射（AccessDenied: ssm:GetParametersByPath）——本次跳过清理（读不全就分不清哪些还在用，宁可不清也"
+             "不误删）。"))
     # 在用的 revision 仍是 ACTIVE，也没有被补打退休时刻：tags 只有推送时打的血缘
     family = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker"
     assert (arn, _revisions(aws, "novaact"), _tags(aws, arn)) == (
         f"{family}:2", [f"{family}:1", f"{family}:2"],
         {"gherkai:variant": "login", "gherkai:version": VERSION, "gherkai:digest": "sha256:" + "0" * 63 + "1",
          "gherkai:template": f"{family}:1"})
+
+
+def _family_not_listed(engine: str) -> str:
+    """末尾的清理列不出 `engine` 的 family 时标准错误上的那一句警告（`ListTaskDefinitions` 以 AccessDeniedException 被拒）。前缀调用时
+    现读。"""
+    return (f"警告：清理旧 revision 时列不出 {PREFIX}{engine}-worker 的 revision：An error occurred (AccessDeniedException) when "
+            "calling the Op operation: AccessDeniedException（留到下次清理）\n")
+
+
+def test_push_worker_says_the_warnings_of_its_cleanup_on_standard_error(aws):
+    """push-worker 末尾的清理列不出 family 的 revision（`ListTaskDefinitions` 被拒，推送本身不列 family）：推送照常以 0 结束，标准输出
+    只有推送成功的那一块，清理的警告（每个引擎的 family 各一句，留到下次清理）与提交时怎样选用它的那一句在标准错误上（ADR 0041 决策三：
+    警告是诊断）。从命令行入口执行，整份出口比对。"""
+    seed_backend(aws)
+    ecs = HookedEcs(aws.ecs, list_error=_client_error("AccessDeniedException"))
+    assert _push(workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), FakeContainer()) == _push_ok(
+        "login", FIRST_DIGEST, 2, err=_family_not_listed("novaact") + _family_not_listed("midscene"))
+
+
+def test_deploy_says_the_warnings_of_its_cleanup_on_standard_error(aws):
+    """deploy 第四步末尾的清理列不出 family 的 revision（同上）：部署照常以 0 结束，标准输出是三步做成的结果，标准错误依次是 cdk 之前的
+    那一句、基础镜像同步的两个标题与清理的两句警告。从命令行入口执行，整份出口比对。"""
+    seed_backend(aws)
+    c = FakeContainer()
+    ecs = HookedEcs(aws.ecs, list_error=_client_error("AccessDeniedException"))
+    assert _deploy_steps(container=c, aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW)) == Exit(
+        0, _FIRST_DEPLOY_DONE, _before_cdk(c) + _synced_titles() + _family_not_listed("novaact") + _family_not_listed("midscene"))
 
 
 def test_cleanup_never_touches_the_template_revision(aws):
@@ -3492,8 +3608,7 @@ def test_push_worker_runs_a_cleanup_pass_at_the_end(aws):
     stale = _register_unmapped(aws, templates, digest="sha256:" + "7" * 64, variant="old")
     _retire_now(aws, stale, NOW - timedelta(hours=3))
     # 早已退休的是第 2 个 revision，这次推送注册的是第 3 个
-    assert _push(aws, FakeContainer()) == (
-        0, f"清理：回收 1 个 revision（{PREFIX}novaact-worker:2）\n" + _pushed("login", "sha256:" + "0" * 63 + "1", 3))
+    assert _push(aws, FakeContainer()) == _push_ok("login", FIRST_DIGEST, 3, out=f"清理：回收 1 个 revision（{PREFIX}novaact-worker:2）\n")
     # 退休满静默期且无引用 → 该被这次 pass 回收：注销之后删除，ACTIVE 与 INACTIVE 里都没有它
     assert (_revisions(aws, "novaact"), _inactive_revisions(aws, "novaact")) == ([_novaact_revision(1), _novaact_revision(3)], [])
 
@@ -3501,15 +3616,17 @@ def test_push_worker_runs_a_cleanup_pass_at_the_end(aws):
 # --------------------------------------------------------------------------- deploy 三步
 
 def test_init_default_pointer_only_when_missing(aws):
+    """默认指针缺失时初始化为 base，已存在时照原样保留（默认指针记的是团队意图，升级不重置，ADR 0038）：两种都是做成的结果、写到数据
+    出口，诊断出口上没有警告。"""
     seed_backend(aws)
-    out, text = _out()
-    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out) == "base"
+    (out, data), (err, diag) = _out(), _out()
+    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out, err=err) == "base"
+    assert (data(), diag()) == ("默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）", "")
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY), Value="common",
                           Type="String", Overwrite=True)
-    out2, text2 = _out()
-    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out2) == "common"
-    assert "已保留默认 worker 镜像 variant `common`" in text2(), "默认指针记的是团队意图，升级不重置（ADR 0038）"
-    assert "警告" not in text2()
+    (out, data), (err, diag) = _out(), _out()
+    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out, err=err) == "common"
+    assert (data(), diag()) == ("已保留默认 worker 镜像 variant `common`（部署不改动已有的默认设置）", "")
 
 
 _TAG_RULE = "variant 名就是 ECR 里的镜像 tag：以字母、数字或下划线开头，其后只含字母、数字、下划线、`.` 与 `-`，总长不超过 128 个字符。"
@@ -3530,11 +3647,13 @@ def test_default_pointer_is_read_as_is_and_any_value_counts_as_present(aws, valu
     path = names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
     aws.ssm.put_parameter(Name=path, Value=value, Type="String", Overwrite=True)
     assert workers.read_default_variant(aws.ssm, PREFIX) == value
-    out, text = _out()
-    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out) == value
+    (out, data), (err, text) = _out(), _out()
+    assert workers.init_default_pointer(target=_target(), provider=PROVIDER, aws=aws, out=out, err=err) == value
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == value
     # 重设的命令带前端交来的 provider 名与这次 deploy 的定位的一段；照抄之后解析出的子命令与各选项由
-    # cli/tests/test_copyable_deploy_commands.py 核。不说成保留了一个 variant：整份输出逐字比，没有「已保留」那一句
+    # cli/tests/test_copyable_deploy_commands.py 核。不说成保留了一个 variant：整份输出逐字比，数据出口上没有「已保留」那一句，
+    # 警告在诊断出口上
+    assert data() == ""
     assert text() == (f"警告：后端的默认 worker variant 指针（SSM /{PREFIX}backend/worker-default）读到的值不能用作 variant 名。{reason}"
                       "这个参数由 `gherkai deploy` 初始化、由 `push-worker --set-default` 写入，通常是被手工改过。\n"
                       f"     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy --provider {PROVIDER} push-worker "
@@ -3558,8 +3677,8 @@ def _pointer_facts(value: str) -> str:
 @pytest.mark.parametrize("value", list(_POINTER_FORMS))
 def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_variant_name(aws, value):
     """从命令行入口执行 `gherkai deploy --vpc default`，默认指针读到的是带前导空格的 base 或保留名 latest：第 3 步不改写它，警告点名参数、
-    写明读到的值与应有的形态与由谁写入，再给重设的命令；部署照常完成，退出码 0。整份出口比：标准输出是三步的说明，标准错误是找回项目
-    的那一句；默认指针读回仍是原值。"""
+    写明读到的值与应有的形态与由谁写入，再给重设的命令；部署照常完成，退出码 0。整份出口比：标准输出是三步做成的结果（这里只有各
+    variant 已是最新），标准错误依次是找回项目的那一句、基础镜像同步的两个标题与默认指针的警告；默认指针读回仍是原值。"""
     seed_backend(aws)
     aws.ssm.put_parameter(Name=f"/{PREFIX}backend/vpc", Value="default", Type="String")
     aws.ssm.put_parameter(Name=f"/{PREFIX}backend/worker-default", Value=value, Type="String")
@@ -3568,12 +3687,12 @@ def test_deploy_step_three_says_who_writes_a_default_pointer_that_is_not_a_varia
                     stacks={REGION: [f"BackendStack-{PREFIX[:-1]}"]}, clock=fixed_clock(NOW), tz=AS_ARRANGED, shells=shells_of(aws))
     got = rig.run(["deploy", "--vpc", "default", "--prefix", PREFIX, "--region", REGION])
     base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
-    assert got == Exit(0, (
+    assert got == Exit(0, "各 variant 的 worker 运行配置已是最新，无需更新\n", (
+        f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n"
         f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n\n== 基础镜像同步 midscene：{base['midscene']} ==\n"
         f"警告：{_pointer_facts(value)}\n"
         f"     部署不改动已有的默认设置，这个值照原样保留。要重设，用 gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} "
-        f"--region {REGION} <镜像> --engine <e> --variant <名> --set-default。\n"
-        "各 variant 的 worker 运行配置已是最新，无需更新\n"), f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n")
+        f"--region {REGION} <镜像> --engine <e> --variant <名> --set-default。\n"))
     assert aws.ssm.get_parameter(Name=f"/{PREFIX}backend/worker-default")["Parameter"]["Value"] == value
 
 
@@ -3582,8 +3701,8 @@ def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_s
     读 stack、VPC 取值、数据版本与 Device Farm 项目记录（都相同：不输出、不另读版本戳、不数 run），找回项目、交给 cdk；cdk 之后的三步
     开头重读一次数据版本，第 2 步拉这次的发行版本在 GHCR 上的基础镜像、走推送同一条路径推成 `base`（在目标引用上读两个标注，记录
     记下协议版本与能力，digest 取自推送输出），第 3 步把缺失的默认指针初始化为 base，第 4 步各 variant 已是最新（ADR 0038「`gherkai
-    deploy` 的 worker 镜像四步」，ADR 0037 决策 7「`deploy` 入口的检查」）。出口整份比对：退出码 0、标准输出是三步的说明、标准错误是
-    找回项目的那一句；容器引擎与 cdk 的整份调用序列；全部 AWS 请求的整份序列（没有 DynamoDB 请求：不数 run）；这个前缀下的参数读回整份。
+    deploy` 的 worker 镜像四步」，ADR 0037 决策 7「`deploy` 入口的检查」）。出口整份比对：退出码 0、标准输出是三步做成的结果、标准错误
+    是找回项目的那一句与基础镜像同步的两个标题（过程，ADR 0041 决策三）；容器引擎与 cdk 的整份调用序列；全部 AWS 请求的整份序列（没有 DynamoDB 请求：不数 run）；这个前缀下的参数读回整份。
 
     注册的 revision 的期望由用例摆下的模板读回之后拼出，理由同推送的示范：模板的各个字段原样带走，只有镜像栏换成按 digest 的引用。"""
     templates = seed_backend(aws)
@@ -3600,9 +3719,9 @@ def test_deploy_with_matching_data_versions_runs_cdk_and_then_the_worker_image_s
 
     base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
     target = {e: f"{REGISTRY}/{PREFIX}{e}-worker:base" for e in ("novaact", "midscene")}
-    assert got == Exit(0, (f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n\n== 基础镜像同步 midscene：{base['midscene']} ==\n"
-                           "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n各 variant 的 worker 运行配置已是最新，无需更新\n"),
-                       f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n")
+    assert got == Exit(0, "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n各 variant 的 worker 运行配置已是最新，无需更新\n",
+                       (f"沿用 Device Farm 里已有的同名项目 {PREFIX}devices：{DEVICE_FARM_PROJECT}\n"
+                        f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n\n== 基础镜像同步 midscene：{base['midscene']} ==\n"))
     # cdk 之前探活一次（纯发行版本、协议版本不变：只警告不拦），三步开头再探活一次，之后两个引擎各拉、打 tag、读标注、登录、推送
     assert c.calls == [("probe",), ("probe",),
                        *[call for e in ("novaact", "midscene") for call in (
@@ -3672,13 +3791,11 @@ def test_sync_base_rejects_a_base_image_whose_capability_label_names_another_eng
     seed_backend(aws)
     c = FakeContainer(labels=image_labels("midscene"))
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
-    assert rc == 1
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
-    assert text() == (f"\n== 基础镜像同步 novaact：{ref} ==\n"
-                      f"镜像 {ref} 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。\n"
-                      f"{_steps_unfinished_said()}\n")
+    assert _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}\n== 基础镜像同步 novaact：{ref} ==\n"
+        f"镜像 {ref} 的能力标注写的引擎是 midscene，这次推送给的是 novaact。没有推送这个镜像。\n"
+        f"{_steps_unfinished_said()}\n"))
     assert not any(call[0] in ("login", "push") for call in c.calls)
     assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
     assert "put_parameter" not in spies.ssm.calls
@@ -3695,13 +3812,11 @@ def test_sync_base_rejects_a_capability_label_that_cannot_be_written_back_with_e
     seed_backend(aws)
     c = FakeContainer(labels=image_labels("novaact", capabilities=_caps_text("novaact", extra)))
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
-    assert rc == 1
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
-    assert text() == (f"\n== 基础镜像同步 novaact：{ref} ==\n"
-                      f"镜像 {ref} 的能力标注（gherkai.worker-capabilities）{said}。没有推送这个镜像。\n"
-                      f"{_steps_unfinished_said()}\n")
+    assert _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}\n== 基础镜像同步 novaact：{ref} ==\n"
+        f"镜像 {ref} 的能力标注（gherkai.worker-capabilities）{said}。没有推送这个镜像。\n"
+        f"{_steps_unfinished_said()}\n"))
     assert not any(call[0] in ("login", "push") for call in c.calls)
     assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
     assert "put_parameter" not in spies.ssm.calls
@@ -3719,14 +3834,12 @@ def test_sync_base_rejects_a_base_image_of_another_protocol_version_with_the_thr
     seed_backend(aws)
     c = FakeContainer(labels={**image_labels("novaact"), names.IMAGE_LABEL_WORKER_PROTOCOL_VERSION: label})
     spies = workers.Aws(ssm=Spy(aws.ssm), ecs=Spy(aws.ecs), ecr=Spy(aws.ecr), ddb=aws.ddb)
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW), out=out)
-    assert rc == 1
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
     p = WORKER_PROTOCOL_VERSION
-    assert text() == (f"\n== 基础镜像同步 novaact：{ref} ==\n"
-                      f"镜像 {ref} 的 worker 协议版本是 {shown}，本机 gherkai {VERSION} 是 {p}，这个后端记下的也是 {p}。"
-                      f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n{_steps_unfinished_said()}\n")
+    assert _deploy_steps(version=VERSION, container=c, aws=spies, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}\n== 基础镜像同步 novaact：{ref} ==\n"
+        f"镜像 {ref} 的 worker 协议版本是 {shown}，本机 gherkai {VERSION} 是 {p}，这个后端记下的也是 {p}。"
+        f"没有推送这个镜像。{DATA_VERSIONS_MUST_MATCH}\n{_steps_unfinished_said()}\n"))
     assert not any(call[0] in ("login", "push") for call in c.calls)
     assert spies.ecs.calls == [] and spies.ecr.calls == ["get_authorization_token"]
     assert "put_parameter" not in spies.ssm.calls
@@ -3740,20 +3853,23 @@ def test_sync_base_rejects_a_base_image_of_another_protocol_version_with_the_thr
 def test_sync_base_skips_non_pure_release_but_deploy_continues(aws, dev):
     """dev 版（`.dev`/`.post`/本地段）**GHCR 上不存在对应基础镜像** → 明确警告 + 跳过基础镜像同步，第 3/4 步照常执行。
 
-    判据复用 `compose.is_pure_release`（决策 2b：非纯净版本一定带 `+`/`.dev`）。硬失败会逼 contributor 绕过命令。
+    判据复用 `compose.is_pure_release`（决策 2b：非纯净版本一定带 `+`/`.dev`）。硬失败会逼 contributor 绕过命令。两种情形各说各的原因
+    （ADR 0038 四步第 2 步）：取不到时写「未知」，不显示字面量，也不说成带 .dev/.post/本地段。警告在标准错误上，第 3/4 步做成的结果在
+    标准输出上。
     """
     seed_backend(aws, stamp=dev)
     c = FakeContainer()
-    out, text = _out()
-    rc = _deploy_steps(version=dev, container=c, aws=aws, clock=_at(NOW), out=out)
-    assert rc == 0
-    assert not any(k == "pull" for k, *_ in c.calls), "dev 版不该去拉 GHCR"
-    assert "GHCR" in text() and "push-worker" in text()
-    # 两种情形各说各的原因（ADR 0038 四步第 2 步）：取不到时写「未知」，不显示字面量，也不说成带 .dev/.post/本地段
     if dev == names.UNKNOWN_RELEASE_VERSION:
-        assert "CLI 版本未知" in text() and ".dev" not in text() and dev not in text()
+        reason, lead = "CLI 版本未知（取不到发行版本，例如直接从源码执行）", "从源码执行时要能运行"
     else:
-        assert f"CLI 版本 {dev} 不是纯发行版" in text()
+        reason, lead = f"CLI 版本 {dev} 不是纯发行版（含 .dev/.post/本地段）", "dev 版要能运行"
+    assert _deploy_steps(version=dev, container=c, aws=aws, clock=_at(NOW)) == Exit(0, (
+        "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n各 variant 的 worker 运行配置已是最新，无需更新\n"), (
+        f"{_before_cdk(c, dev)}警告：{reason}——GHCR 上不存在对应基础镜像，跳过基础镜像同步。\n"
+        f"     {lead}：本地 build 一份镜像后 `gherkai deploy --provider {PROVIDER} push-worker --prefix {PREFIX} --region {REGION} "
+        "<镜像> --engine <e> --variant base`（默认指针缺失时会初始化为 base；已设为别的 variant 时，提交时用 `--worker-variant base`，"
+        "或推那个同名 variant）。\n"))
+    assert not any(k == "pull" for k, *_ in c.calls), "dev 版不该去拉 GHCR"
     assert aws.ssm.get_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY)
                                  )["Parameter"]["Value"] == "base", "第 3 步照常执行"
 
@@ -3764,15 +3880,12 @@ def test_sync_base_pull_failure_names_the_image_and_the_engines_words_without_as
     seed_backend(aws)
     c = FakeContainer()
     c.pull_fails = True
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW), out=out)
-    assert rc == 1, "cdk 已成功而后续步骤失败 → 退出码 1"
     ref = "ghcr.io/zhiyanliu/gherkai-worker-novaact:1.4.0"
-    # 整份输出与样例逐字相等：拉的是哪一份、容器引擎的原话，之后只有收尾句，没有一句断定原因或预告重新执行的结果
-    assert text() == (f"\n== 基础镜像同步 novaact：{ref} ==\n拉不到 novaact 的基础镜像 {ref}：模拟 GHCR 拉取失败\n"
-                      f"{_steps_unfinished_said()}\n")
-    for said in ("半发布态", "PyPI", "幂等收敛", "等镜像发布"):
-        assert said not in text()
+    # 整份输出与样例逐字相等：cdk 已成功而后续步骤失败 → 退出码 1；拉的是哪一份、容器引擎的原话，之后只有收尾句，没有一句断定原因或
+    # 预告重新执行的结果
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}\n== 基础镜像同步 novaact：{ref} ==\n拉不到 novaact 的基础镜像 {ref}：模拟 GHCR 拉取失败\n"
+        f"{_steps_unfinished_said()}\n"))
 
 
 def test_rederive_registers_from_the_new_template_and_retires_the_old(aws):
@@ -3790,9 +3903,10 @@ def test_rederive_registers_from_the_new_template_and_retires_the_old(aws):
     new_templates = seed_backend(aws, cpu="2048")            # 模拟 cdk 换出新模板 revision
     assert new_templates["novaact"] != before["template_arn"]
 
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     results = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
-                                        aws=aws, clock=_at(NOW + timedelta(days=3)), out=out)
+                                        aws=aws, clock=_at(NOW + timedelta(days=3)), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     after = _mapping(aws, "novaact", "login")
     # 同一个 family 里：第 1 个 revision 是原模板，第 2 个是推送注册的，第 3 个是新模板，重派生注册的是第 4 个（前缀、region 与账号
     # 取本模块的 PREFIX、REGION 与 ACCOUNT）
@@ -3817,9 +3931,10 @@ def test_rederive_skips_when_template_arn_is_unchanged(aws):
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
     raw = aws.ssm.get_parameter(Name=path)["Parameter"]["Value"]
     ssm = Spy(aws.ssm)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     results = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=names.ENGINES, version=VERSION,
-                                        aws=workers.Aws(ssm=ssm, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW), out=out)
+                                        aws=workers.Aws(ssm=ssm, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert (results, text(), _revisions(aws, "novaact")) == ([], "各 variant 的 worker 运行配置已是最新，无需更新", before)
     assert "put_parameter" not in ssm.calls
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
@@ -3838,9 +3953,10 @@ def test_rederive_covers_every_record_regardless_of_the_pushing_release_version(
     old_value = json.dumps(_mapping(aws, "novaact", "login").value)
     aws.ssm.put_parameter(Name=old_root, Value=old_value, Type="String")
     new_templates = seed_backend(aws, cpu="2048")
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     results = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=names.ENGINES, version=VERSION,
-                                        aws=aws, clock=_at(NOW), out=out)
+                                        aws=aws, clock=_at(NOW), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     # revision 号按注册的先后：:1 与 :4 是先后两个模板，:2、:3 是两次推送注册的，重派生按记录的先后注册 :5、:6
     assert (results, text()) == (
         [workers.PushOutcome(engine="novaact", variant="base", digest="sha256:" + "2" * 64, revision_arn=_novaact_revision(5)),
@@ -3868,9 +3984,10 @@ def test_rederive_registers_nothing_for_a_record_without_a_protocol_version_next
     new_templates = seed_backend(aws, cpu="2048")
     active_before = set(_revisions(aws, "novaact"))
     ecs = HookedEcs(aws.ecs)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     results = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
-                                        aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW), out=out)
+                                        aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     # weird 不注册、不报：重派生只为 login 注册 :5（:1 与 :4 是先后两个模板，:2、:3 是两次推送注册的）
     assert (results, text()) == (
         [workers.PushOutcome(engine="novaact", variant="login", digest="sha256:" + "1" * 64, revision_arn=_novaact_revision(5))],
@@ -3896,9 +4013,10 @@ def test_rederive_enumerates_ssm_once_and_reads_the_template_once_per_engine(aws
 
     ssm_spy, ecs_counter = Spy(aws.ssm), CountingEcs(aws.ecs)
     counted = workers.Aws(ssm=ssm_spy, ecs=ecs_counter, ecr=aws.ecr, ddb=aws.ddb)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     results = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=names.ENGINES, version=VERSION,
-                                        aws=counted, clock=_at(NOW), out=out)
+                                        aws=counted, clock=_at(NOW), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     midscene = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}midscene-worker"
     assert (results, text()) == (
         [workers.PushOutcome(engine="novaact", variant="base", digest="sha256:" + "2" * 64, revision_arn=_novaact_revision(5)),
@@ -3914,6 +4032,31 @@ def test_rederive_enumerates_ssm_once_and_reads_the_template_once_per_engine(aws
     assert ecs_counter.described.count(new_templates["midscene"]) == 2, ecs_counter.described
 
 
+def test_deploy_says_the_warnings_of_its_image_steps_on_standard_error(aws):
+    """deploy 改了模板（cpu）、login 的记录还指着旧模板派生的 revision，cdk 之后的镜像步骤里摘除 `gherkai:retired-at` 一律失败
+    （`UntagResource` 抛出 Throttling）：各处只警告，部署照常以 0 结束（ADR 0041 决策三：警告是诊断，同一句在各处落在同一条流）。
+    摘除失败出在三处：第 2 步把两个引擎的 base 写进映射之后（novaact 的第 4 个、midscene 的第 3 个 revision）；第 4 步重派生跳过两条
+    已是新模板的 base 记录时；重派生给 login 注册第 5 个 revision、写进映射之后（被替换的第 2 个照常记下退休时刻）。从命令行入口执行，
+    整份出口比对：标准输出是三步做成的结果，标准错误依次是 cdk 之前的那一句、两个同步标题各自之后的警告与重派生的三句警告。前缀
+    调用时现读。"""
+    seed_backend(aws)
+    assert _push(aws, FakeContainer(digests=["sha256:" + "3" * 64])) == _push_ok("login", "sha256:" + "3" * 64, 2)
+    seed_backend(aws, cpu="2048")     # 模拟 cdk 换出新模板：novaact 的第 3 个、midscene 的第 2 个 revision
+    c = FakeContainer()
+    ecs = HookedEcs(aws.ecs, untag_error=RuntimeError("Throttling"))
+    novaact, midscene = f"{PREFIX}novaact-worker", f"{PREFIX}midscene-worker"
+    base = {e: f"ghcr.io/zhiyanliu/gherkai-worker-{e}:{VERSION}" for e in ("novaact", "midscene")}
+    assert _deploy_steps(container=c, aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb), clock=_at(NOW)) == Exit(0, (
+        "默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）\n"
+        f"novaact/login 的 worker 运行配置已按本次部署更新为 {novaact}:5（旧配置 {novaact}:2 已标记待清理）\n"), (
+        _before_cdk(c)
+        + f"\n== 基础镜像同步 novaact：{base['novaact']} ==\n" + _retired_at_not_removed(f"{novaact}:4")
+        + f"\n== 基础镜像同步 midscene：{base['midscene']} ==\n" + _retired_at_not_removed(f"{midscene}:3")
+        + _retired_at_not_removed(f"{novaact}:4") + _retired_at_not_removed(f"{novaact}:5")
+        + _retired_at_not_removed(f"{midscene}:3")))
+    assert _tags(aws, _novaact_revision(2))[names.TAG_RETIRED_AT] == NOW.isoformat()
+
+
 def test_interrupted_rederive_registers_again_when_executed_again(aws):
     """重派生中断在注册与写映射之间，重新执行时再注册一个、不沿用上次注册的那个（ADR 0038 deploy 第 4 步，被拒方案「孤儿复用」）。"""
     seed_backend(aws)
@@ -3923,18 +4066,20 @@ def test_interrupted_rederive_registers_again_when_executed_again(aws):
     # revision 号按注册的先后：:1 与 :3 是先后两个模板，:2 是推送注册的，中断那次注册 :4
     family = f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{PREFIX}novaact-worker"
     broken = workers.Aws(ssm=_failing_mapping_put(aws), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     assert outcome(workers.rederive_variants, target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=broken,
-                   clock=_at(NOW), out=out) == Raised(RuntimeError, "模拟中断：写映射之前进程被结束")
+                   clock=_at(NOW), out=out, err=err) == Raised(RuntimeError, "模拟中断：写映射之前进程被结束")
+    assert warned() == ""   # 诊断出口上没有任何一句
     # 中断在写映射之前：一句都没有报出，映射不变
     assert (text(), _mapping(aws, "novaact", "login"), _revisions(aws, "novaact")) == (
         "", before, [f"{family}:{n}" for n in (1, 2, 3, 4)])
 
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     # 重新执行再注册一个（:5）、写进映射，不沿用中断那次注册的 :4；说明只有更新的那一句
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
-                                     aws=aws, clock=_at(NOW), out=out) == [
+                                     aws=aws, clock=_at(NOW), out=out, err=err) == [
         workers.PushOutcome(engine="novaact", variant="login", digest="sha256:" + "3" * 64, revision_arn=f"{family}:5")]
+    assert warned() == ""   # 诊断出口上没有任何一句
     # 记录换成新模板派生的 :5，其余各项照旧
     assert (text(), _mapping(aws, "novaact", "login")) == (
         f"novaact/login 的 worker 运行配置已按本次部署更新为 {PREFIX}novaact-worker:5（旧配置 {PREFIX}novaact-worker:2 已标记待清理）",
@@ -3959,9 +4104,10 @@ def test_revision_left_by_an_interrupted_rederive_is_backfilled_and_reclaimed_af
     seed_backend(aws, cpu="2048")
     interrupted = HookedEcs(aws.ecs)
     broken = workers.Aws(ssm=_failing_mapping_put(aws), ecs=interrupted, ecr=aws.ecr, ddb=aws.ddb)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     assert outcome(workers.rederive_variants, target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=broken,
-                   clock=_at(NOW), out=out) == Raised(RuntimeError, "模拟中断：写映射之前进程被结束")
+                   clock=_at(NOW), out=out, err=err) == Raised(RuntimeError, "模拟中断：写映射之前进程被结束")
+    assert warned() == ""   # 诊断出口上没有任何一句
     [left] = interrupted.registered
     # 中断在写映射之前：一句都没有报出，映射不变
     assert (text(), _mapping(aws, "novaact", "login")) == ("", before)
@@ -3969,10 +4115,11 @@ def test_revision_left_by_an_interrupted_rederive_is_backfilled_and_reclaimed_af
 
     rederived_at = NOW + timedelta(minutes=5)
     again = HookedEcs(aws.ecs)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     [result] = workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
                                          aws=workers.Aws(ssm=aws.ssm, ecs=again, ecr=aws.ecr, ddb=aws.ddb),
-                                         clock=_at(rederived_at), out=out)
+                                         clock=_at(rederived_at), out=out, err=err)
+    assert warned() == ""   # 诊断出口上没有任何一句
     # 新注册的是 :5（:1 与 :3 是先后两个模板，:2 是推送注册的，:4 是中断那次注册的）；说明只有更新的那一句
     assert text() == (f"novaact/login 的 worker 运行配置已按本次部署更新为 {PREFIX}novaact-worker:5"
                       f"（旧配置 {PREFIX}novaact-worker:2 已标记待清理）")
@@ -4008,11 +4155,12 @@ def test_rederive_reregisters_when_the_mapped_revision_is_no_longer_active(aws):
     _push(aws, FakeContainer(digests=["sha256:" + "3" * 64]))
     before = _mapping(aws, "novaact", "login").value
     aws.ecs.deregister_task_definition(taskDefinition=before["revision_arn"])
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     # 模板仍是 :1，已注销的是推送注册的 :2，新注册 :3；记录只换 revision
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
-                                     aws=aws, clock=_at(NOW), out=out) == [
+                                     aws=aws, clock=_at(NOW), out=out, err=err) == [
         workers.PushOutcome(engine="novaact", variant="login", digest="sha256:" + "3" * 64, revision_arn=_novaact_revision(3))]
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert (text(), _mapping(aws, "novaact", "login")) == (
         f"novaact/login 原用的 worker 运行配置 {PREFIX}novaact-worker:2 未能确认仍可用（可能已注销或已删除），"
         f"已按记录的镜像重新注册为 {PREFIX}novaact-worker:3",
@@ -4028,12 +4176,13 @@ def test_rederive_with_a_changed_template_does_not_tag_a_replaced_revision_that_
     aws.ecs.deregister_task_definition(taskDefinition=before["revision_arn"])
     new_templates = seed_backend(aws, cpu="2048")
     ecs = HookedEcs(aws.ecs)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     # 已注销的是推送注册的 :2，新模板是 :3，重派生注册 :4；说明里没有「已标记待清理」那半句
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION,
                                      aws=workers.Aws(ssm=aws.ssm, ecs=ecs, ecr=aws.ecr, ddb=aws.ddb),
-                                     clock=_at(NOW), out=out) == [
+                                     clock=_at(NOW), out=out, err=err) == [
         workers.PushOutcome(engine="novaact", variant="login", digest="sha256:" + "3" * 64, revision_arn=_novaact_revision(4))]
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert (text(), _mapping(aws, "novaact", "login")) == (
         f"novaact/login 的 worker 运行配置已按本次部署更新为 {PREFIX}novaact-worker:4",
         {**before, "template_arn": new_templates["novaact"], "revision_arn": _novaact_revision(4)})
@@ -4048,10 +4197,11 @@ def test_rederive_skip_removes_a_stale_retired_at_and_does_not_read_the_template
     arn = _mapping(aws, "novaact", "login").value["revision_arn"]
     _retire_now(aws, arn, NOW)
     counter = CountingEcs(aws.ecs)
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=names.ENGINES, version=VERSION,
                                      aws=workers.Aws(ssm=aws.ssm, ecs=counter, ecr=aws.ecr, ddb=aws.ddb),
-                                     clock=_at(NOW), out=out) == []
+                                     clock=_at(NOW), out=out, err=err) == []
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert text() == "各 variant 的 worker 运行配置已是最新，无需更新"
     assert counter.described == [arn], f"只该读映射所指的 revision：{counter.described}"
     assert templates["novaact"] not in counter.described
@@ -4061,13 +4211,12 @@ def test_rederive_skip_removes_a_stale_retired_at_and_does_not_read_the_template
 def test_run_deploy_steps_reports_a_missing_container_engine_as_exit_1(aws):
     """cdk 已成功、机器上没有容器引擎 → 退出码 1 + 「stack 已生效」与装好之后重新运行的办法（不是退出码 2：账户已被改过）。"""
     seed_backend(aws)
-    out, text = _out()
-    rc = _deploy_steps(version=VERSION,
-                                 container=FakeContainer(probe_error="找不到容器引擎 `docker`"),
-                                 aws=aws, clock=_at(NOW), out=out)
-    # 与部署四步别的失败同一句收尾（ADR 0038「四步的失败语义」），不预告重新执行的结果。整份输出逐字比
-    assert (rc, text()) == (1, "找不到容器引擎 `docker`\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n"
-                               f"{_steps_unfinished_said()}\n")
+    c = FakeContainer(probe_error="找不到容器引擎 `docker`")
+    # 与部署四步别的失败同一句收尾（ADR 0038「四步的失败语义」），不预告重新执行的结果。整份输出逐字比：cdk 之前那一次探活只警告，
+    # 两句都在标准错误上，标准输出为空
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(1, "", (
+        f"{_before_cdk(c)}找不到容器引擎 `docker`\n同步基础镜像要 pull/push，deploy 的机器需要容器引擎。\n"
+        f"{_steps_unfinished_said()}\n"))
 
 
 def test_deploy_steps_are_idempotent(aws):
@@ -4075,12 +4224,60 @@ def test_deploy_steps_are_idempotent(aws):
     seed_backend(aws)
     c = FakeContainer(digests=["sha256:" + "4" * 64, "sha256:" + "5" * 64,
                                "sha256:" + "4" * 64, "sha256:" + "5" * 64])
-    out, _ = _out()
-    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW), out=out) == 0
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(
+        0, _FIRST_DEPLOY_DONE, _before_cdk(c) + _synced_titles())
     first = {e: _revisions(aws, e) for e in names.ENGINES}
-    assert _deploy_steps(version=VERSION, container=c, aws=aws,
-                                    clock=_at(NOW + timedelta(minutes=1)), out=out) == 0
+    # 第二趟：两个引擎的 base 都跳过注册（结果，各自点名引擎），默认指针照原样保留
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW + timedelta(minutes=1))) == Exit(0, (
+        _skipped("base", 2) + _skipped("base", 2, engine="midscene")
+        + "已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n各 variant 的 worker 运行配置已是最新，无需更新\n"),
+        _before_cdk(c) + _synced_titles())
     assert {e: _revisions(aws, e) for e in names.ENGINES} == first
+
+
+class _PullFailsFor(FakeContainer):
+    """拉取 `engine` 的基础镜像时失败（容器引擎的原话是「模拟 GHCR 拉取失败」），别的引擎照常。"""
+
+    def __init__(self, engine: str, **kw):
+        super().__init__(**kw)
+        self.failing = engine
+
+    def pull(self, ref, *, platform=None):
+        super().pull(ref, platform=platform)
+        if f"gherkai-worker-{self.failing}:" in ref:
+            raise ContainerError("模拟 GHCR 拉取失败")
+
+
+def _digest_change(engine: str, previous: str, new: str) -> str:
+    """同步基础镜像时 ECR 里的 tag base 原已存在、摘要变了时标准输出上的那一行：以引擎与 variant 开头，只读标准输出也分得清是哪个引擎。"""
+    return (f"{engine}/base：tag base 原已存在，原 digest {previous[:19]} → 新 digest {new[:19]}（重推同名 variant 放行；运行中 run "
+            "手里的旧 revision 按 digest 指着旧镜像层、不受影响）\n")
+
+
+def test_deploy_syncing_both_bases_over_existing_tags_names_the_engine_in_each_result_line(aws):
+    """deploy 同步两个引擎的基础镜像，ECR 里两个仓库的 tag base 都原已存在：标准输出上的两行 digest 变化各自以引擎开头（同步的标题在
+    标准错误上，只读标准输出也分得清是哪个引擎）；之后是第 3、4 步的结果。整份出口比对。"""
+    seed_backend(aws)
+    previous = {e: _put_image_with_tag(aws, "base", engine=e) for e in ("novaact", "midscene")}
+    new = {"novaact": "sha256:" + "4" * 64, "midscene": "sha256:" + "5" * 64}
+    c = FakeContainer(digests=[new["novaact"], new["midscene"]])
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(0, (
+        _digest_change("novaact", previous["novaact"], new["novaact"])
+        + _digest_change("midscene", previous["midscene"], new["midscene"]) + _FIRST_DEPLOY_DONE),
+        _before_cdk(c) + _synced_titles())
+
+
+def test_deploy_steps_failing_after_cdk_leave_only_what_was_done_on_standard_output(aws):
+    """cdk 成功之后同步 midscene 的基础镜像时拉取失败：以退出码 1 结束；标准输出只有失败之前已经做成的结果（novaact 的 digest 变化那一行），
+    两个标题、失败的说明与收尾句都在标准错误上（ADR 0041 决策三）。整份出口比对。"""
+    seed_backend(aws)
+    previous = _put_image_with_tag(aws, "base", engine="novaact")
+    new = "sha256:" + "4" * 64
+    c = _PullFailsFor("midscene", digests=[new])
+    ref = f"ghcr.io/zhiyanliu/gherkai-worker-midscene:{VERSION}"
+    assert _deploy_steps(version=VERSION, container=c, aws=aws, clock=_at(NOW)) == Exit(
+        1, _digest_change("novaact", previous, new),
+        f"{_before_cdk(c)}{_synced_titles()}拉不到 midscene 的基础镜像 {ref}：模拟 GHCR 拉取失败\n{_steps_unfinished_said()}\n")
 
 
 # --------------------------------------------------------------------------- list-workers
@@ -4163,7 +4360,7 @@ def test_list_workers_header_says_when_the_version_stamp_cannot_be_read(aws, loc
 
     seed_backend(aws)
     digest = "sha256:" + "0" * 63 + "1"   # 替身推送的第一份摘要
-    assert _push(aws, FakeContainer()) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer()) == _push_ok("login", digest, 2)
     stamp_path = f"/{PREFIX}backend/version"
 
     class _StampDenied:
@@ -4376,25 +4573,36 @@ def test_list_workers_writes_the_push_time_in_the_local_zone_or_as_recorded(aws,
 
 
 @pytest.mark.parametrize("width", [80, 100, 111])
-def test_list_workers_keeps_every_identifier_whole_in_a_narrow_terminal(aws, monkeypatch, width):
+def test_list_workers_keeps_every_identifier_whole_in_a_narrow_terminal(aws, monkeypatch, width, local_time_is_east8):
     """终端比表窄（ADR 0047「表格里的标识列不折断、也不截断」）：表按放得下标识列的宽度输出，revision 一格整条是映射里的那一个（编号是
-    两位数，截掉末位就成了别的 revision），与带标记的默认 variant 同在一行；支持的测试目标一列在，表头与内容都不丢字。"""
+    两位数，截掉末位就成了别的 revision），与带标记的默认 variant 同在一行；支持的测试目标一列在，表头与内容都不丢字。整份出口比对：
+    标识各列整格相等（解析时不折行的列，格里多出的换行即比不上）；只有支持的测试目标一列可以在格内折行，按去掉换行之后的文字比。表之后
+    是 12 次推送依次替换下来的 11 个 revision 的待清理行（本机时区固定为东八区）。"""
     from gherkai_runtime import textui
 
     seed_backend(aws)
-    container = FakeContainer()   # 一个替身推送 12 次：每次的 digest 不同，各注册一个 revision
+    container = FakeContainer()   # 一个替身推送 12 次：每次的 digest 不同，各注册一个 revision（模板占第 1 个，12 次推送占第 2 到 13 个）
     for i in range(12):
-        assert _push(aws, container, set_default=i == 0)[0] == 0
+        pointer = "默认指针已设为 login（提交时不给 --worker-variant 即用它）\n" if i == 0 else ""
+        warned = _not_on_the_other_engine("login", "midscene") if i == 0 else ""
+        assert _push(aws, container, set_default=i == 0) == _push_ok(
+            "login", "sha256:" + f"{i + 1:064x}", i + 2, out=pointer, err=warned)
     number = _mapping(aws, "novaact", "login").value["revision_arn"].rpartition(":")[2]
-    assert int(number) >= 10, number   # 在 moto 上是 13：模板占第 1 个，12 次推送占第 2 到 13 个
+    assert number == "13", number
     monkeypatch.setattr(textui, "output_width", lambda: width)
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=aws, out=out) == 0, text()
-    table = text().partition("== novaact")[2].partition("== midscene")[0]
-    cells = [[c.strip() for c in line.strip("│").split("│")] for line in table.splitlines() if line.startswith("│")]
-    [row] = [c for c in cells if c[0] == "login *"]
-    assert row[6] == f"{PREFIX}novaact-worker:{number}", row
-    assert "".join(c[4] for c in cells) == "支持的测试目标桌面网页", cells
+    got = _list_workers(version=VERSION, aws=aws)
+
+    def unfolded(text: str):
+        return matching(f"<去掉格内折行之后是 {text!r}>", lambda cell: cell.replace("\n", "") == text)
+
+    columns = [unfolded(c) if c == "支持的测试目标" else c for c in VARIANT_COLUMNS]
+    assert typed((got.code, parse_output(got.out), got.err)) == typed((0, [
+        f"prefix {PREFIX}    后端的 worker 协议版本 {P}    后端记下的发行版本：{VERSION}    默认 variant login（表中以 * 标出）", "",
+        f"== novaact（family {PREFIX}novaact-worker，ECR repo {PREFIX}novaact-worker）==",
+        Table(columns, [["login *", f"sha256:{'0' * 12}", "2026-09-08 20:00:00", str(P), unfolded("桌面网页"), "不支持",
+                         f"{PREFIX}novaact-worker:{number}"]]),
+        *[f"  待清理 {PREFIX}novaact-worker:{n}  已退休 2026-09-08 20:00:00（variant login）" for n in range(2, 13)],
+        "", *_no_variant_lines("midscene")], ""))
 
 
 @pytest.mark.parametrize("caps", [
@@ -4437,8 +4645,8 @@ def test_list_workers_lists_every_variant_regardless_of_the_release_version(aws)
     """list-workers 列各引擎的全部 variant（ADR 0038「命令族」节 list-workers 条）：不按执行它的、或推送时的发行版本筛；
     tag 即 variant 名；读不懂的记录与别的根下的参数不列。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64]), version="1.3.0") == (0, _pushed("login", "sha256:" + "1" * 64, 2))
-    assert _push(aws, FakeContainer(digests=["sha256:" + "2" * 64]), variant="base") == (0, _pushed("base", "sha256:" + "2" * 64, 3))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64]), version="1.3.0") == _push_ok("login", "sha256:" + "1" * 64, 2)
+    assert _push(aws, FakeContainer(digests=["sha256:" + "2" * 64]), variant="base") == _push_ok("base", "sha256:" + "2" * 64, 3)
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.worker_variant_key("novaact", "broken")),
                           Value="{ 这不是 JSON", Type="String")
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, "worker-image/novaact/1.4.9-old"),
@@ -4449,7 +4657,10 @@ def test_list_workers_lists_every_variant_regardless_of_the_release_version(aws)
         for v, n, digest in (("base", 3, "sha256:" + "2" * 64), ("login", 2, "sha256:" + "1" * 64))]), "")
 
 
-def test_list_workers_marks_retired_and_orphan_revisions(aws):
+def test_list_workers_marks_retired_and_orphan_revisions(aws, local_time_is_east8):
+    """人读形态在各引擎的表之后逐行列出待清理的 revision：被重推替换下来、带退休时刻的那一个写已退休与退休时刻（换算到本机时区，这里固定
+    为东八区），没有任何对应关系记录引用的写孤儿与注册时刻（服务没有返回注册时刻时写 ?）。整份出口比对：读到的内容都在标准输出上，
+    标准错误为空。孤儿的注册时刻经钩子壳去掉（moto 本来就不返回它），真实账户上同样摆得出。"""
     templates = seed_backend(aws)
     _push(aws, FakeContainer(digests=["sha256:" + "a" * 64, "sha256:" + "b" * 64]))
     old = _mapping(aws, "novaact", "login").value["revision_arn"]
@@ -4458,27 +4669,33 @@ def test_list_workers_marks_retired_and_orphan_revisions(aws):
     orphan = workers._register_revision(aws.ecs, template_arn=templates["novaact"], engine="novaact",
                                         image_ref=f"{repo_uri}@sha256:{'c' * 64}", digest="sha256:" + "c" * 64,
                                         variant="stray", version=VERSION, target=_target(), provider=PROVIDER)
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=aws, out=out) == 0
-    body = text()
-    assert f"待清理 {workers._short_arn(old)}" in body and "已退休" in body
-    assert f"待清理 {workers._short_arn(orphan)}" in body and "孤儿" in body
+    hooked = workers.Aws(ssm=aws.ssm, ecs=HookedEcs(aws.ecs, registered_at={orphan: NO_REGISTERED_AT}), ecr=aws.ecr, ddb=aws.ddb)
+    got = _list_workers(version=VERSION, aws=hooked)
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        _list_workers_header(), "", f"== novaact（family {PREFIX}novaact-worker，ECR repo {PREFIX}novaact-worker）==",
+        Table(VARIANT_COLUMNS, [
+            ["login", "sha256:bbbbbbbbbbbb", "2026-09-08 20:00:00", str(P), "桌面网页", "不支持", f"{PREFIX}novaact-worker:3"]]),
+        f"  待清理 {PREFIX}novaact-worker:2  已退休 2026-09-08 20:00:00（variant login）",
+        f"  待清理 {PREFIX}novaact-worker:4  孤儿：没有任何对应关系记录引用（variant stray，注册于 ?）",
+        "", *_no_variant_lines("midscene")], "")
+    assert (old, orphan) == (_novaact_revision(2), _novaact_revision(4))
 
 
 def test_list_workers_compares_only_the_interface_version(aws):
     """list-workers 开头只比云端后端接口版本（ADR 0037 决策 7「各入口比什么」）：接口版本不同以退出码 2 结束、不读别的资源，部署
     前端交来的 `unknown` 在说明里写「未知」；只有协议版本不同时照常列出。"""
     seed_backend(aws, data_versions=_interface_plus_one())
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=aws, out=out) == 2
-    assert "云端后端接口版本不同" in text() and "==" not in text()
-    out, text = _out()
-    assert _list_workers(version=names.UNKNOWN_RELEASE_VERSION, aws=aws, out=out) == 2
-    assert text().startswith(f"本机 gherkai 未知与这个云端后端（前缀 {PREFIX}，")
+    i = LOCAL_DV[names.BACKEND_INTERFACE_FIELD]
+    for version, shown in ((VERSION, f"gherkai {VERSION} "), (names.UNKNOWN_RELEASE_VERSION, "gherkai 未知")):
+        assert _list_workers(version=version, aws=aws) == Exit(2, "", (
+            f"本机 {shown}与这个云端后端（前缀 {PREFIX}，区域 {REGION}）的云端后端接口版本不同：本机 {i}，后端记下的是 {i + 1}"
+            f"（后端记下的发行版本：{VERSION}）。没有读写这个后端的任何 run 记录。{DATA_VERSIONS_MUST_MATCH}\n"))
     seed_backend(aws, data_versions=_protocol_plus_one())
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=aws, out=out) == 0, text()
-    assert f"prefix {PREFIX}" in text()
+    got = _list_workers(version=VERSION, aws=aws)
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        f"prefix {PREFIX}    后端的 worker 协议版本 {P + 1}    后端记下的发行版本：{VERSION}    "
+        f"默认 variant （未初始化——运行一次 gherkai deploy --provider {PROVIDER} --prefix {PREFIX} --region {REGION} …）",
+        "", *_no_variant_lines("novaact"), "", *_no_variant_lines("midscene")], "")
 
 
 def test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(aws):
@@ -4488,24 +4705,25 @@ def test_no_cli_version_is_handled_like_the_unknown_one_the_frontend_passes(aws)
     container = FakeContainer()   # 一个替身推两次：两次推送的 digest 不同，各注册自己的 revision
 
     def push(variant, cli_version):
-        out, text = _out()
+        (out, data), (err, diag) = _out(), _out()
         assert workers.push_worker("acme:img", engine="novaact", variant=variant, cli_version=cli_version,
-                                   target=_target(), provider=PROVIDER, container=container, aws=aws, clock=_at(NOW), out=out) == 0
-        return _tags(aws, _mapping(aws, "novaact", variant).value["revision_arn"])[names.TAG_VERSION], text()
+                                   target=_target(), provider=PROVIDER, container=container, aws=aws, clock=_at(NOW), out=out,
+                                   err=err) == 0
+        return _tags(aws, _mapping(aws, "novaact", variant).value["revision_arn"])[names.TAG_VERSION], (data(), diag())
 
     def listing(cli_version):
         shown = []
         for as_json in (False, True):
-            out, text = _out()
-            assert workers.list_workers(target=_target(), provider=PROVIDER, cli_version=cli_version, aws=aws, out=out,
+            (out, data), (err, diag) = _out(), _out()
+            assert workers.list_workers(target=_target(), provider=PROVIDER, cli_version=cli_version, aws=aws, out=out, err=err,
                                         as_json=as_json) == 0
-            shown.append(text())
+            shown.append((data(), diag()))
         return shown
 
     tag, pushed = push("a", None)
     assert (tag, push("b", names.UNKNOWN_RELEASE_VERSION)[0]) == (names.UNKNOWN_RELEASE_VERSION,) * 2
     body, doc = listing(None)
-    assert "None" not in pushed and "None" not in body and "None" not in doc
+    assert not any("None" in text for text in (*pushed, *body, *doc))
     assert listing(names.UNKNOWN_RELEASE_VERSION) == [body, doc]
 
 
@@ -4523,37 +4741,78 @@ def test_data_versions_read_failure_exits_2_without_a_traceback(aws):
             raise NoCredentialsError()
 
     broken = workers.Aws(ssm=_BrokenSsm(), ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb)
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=broken, out=out) == 2
-    assert f"在区域 {REGION} 读取 /{PREFIX}backend/data-versions" in text() and "凭证" in text()
+    said = (f"在区域 {REGION} 读取 /{PREFIX}backend/data-versions（这个后端记下的数据版本）失败：{NoCredentialsError()}。"
+            "请核对前缀、凭证、权限与区域后重新执行。\n")
+    assert _list_workers(version=VERSION, aws=broken) == Exit(2, "", said)
     c = FakeContainer()
-    rc, text2 = _push(broken, c, variant="v")
-    assert rc == 2
-    assert f"/{PREFIX}backend/data-versions" in text2 and c.calls == []
+    assert _push(broken, c, variant="v") == Exit(2, "", said)
+    assert c.calls == []
 
 
-def test_list_workers_reports_unreachable_aws_without_a_traceback():
-    """建不出 client（这里用不存在的 profile 名）→ 退出码 2 + 一句可读的说明，不吐 botocore 堆栈。
+@pytest.mark.parametrize("argv", [pytest.param([], id="text"), pytest.param(["--json"], id="json")])
+def test_list_workers_reports_unreachable_aws_without_a_traceback(argv):
+    """建不出 client（这里用不存在的 profile 名）→ 退出码 2 + 一句可读的说明，不吐 botocore 堆栈。人读形态与 `--json` 都是标准输出
+    为空、这一句在标准错误上（ADR 0041 决策三：诊断走标准错误，带不带 `--json` 一样）。整份出口比对。
 
     `boto3.session.Session(profile_name=...)` 对不存在的 profile 在**构造期**就抛 `ProfileNotFound`，配不出
     region 则要等到 `session.client(...)` 解析 endpoint 才抛——两者都发生在本模块自身的 `try` 之前，故建句柄
     本身必须被包住（不接 `aws=` 的真实调用路径才走到这里，所以这条不摆后端；moto 只为让漏出去的请求到不了真实端点）。
 
     断言范围是**本层**：命令入口那一层还有更早的一口（解析 prefix/region/profile 时读 profile config 也会抛
-    同类异常），归 `cli.Provider._resolve_target_or_report`，其用例在 provider 测试里。
+    同类异常），归 `cli.Provider._resolve_target_or_report`，其用例在 provider 测试里。这里给出了 `--region`，解析目标不读 profile
+    的配置，失败出在建句柄这一层。
     """
-    out, text = _out()
+    from botocore.exceptions import ProfileNotFound
+
     with mock_aws():
-        rc = _list_workers(profile="definitely-not-a-profile", version=VERSION, out=out)
-    assert rc == 2
-    assert "连不上 AWS" in text()
+        got, _rig = _command(["deploy", "list-workers", *argv, "--prefix", PREFIX, "--region", REGION,
+                              "--profile", "definitely-not-a-profile"], aws=None)
+    # 转述的原错误：现场构造 botocore 的同一个异常取它的文字
+    assert got == Exit(2, "", (f"连不上 AWS：{ProfileNotFound(profile='definitely-not-a-profile')}\n"
+                               "需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n"))
+
+
+def test_push_worker_reports_unreachable_aws_on_standard_error():
+    """push-worker 建不出 client（不存在的 profile 名，同上条）：从命令行入口执行，以退出码 2 结束，标准输出为空，「连不上 AWS」那一句在
+    标准错误上（ADR 0041 决策三：诊断走标准错误，与 list-workers 同一句、同一条流）；容器引擎没有用到。整份出口比对。"""
+    from botocore.exceptions import ProfileNotFound
+
+    c = FakeContainer()
+    with mock_aws():
+        got, _rig = _command(["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant=login", "--prefix", PREFIX,
+                              "--region", REGION, "--profile", "definitely-not-a-profile"], aws=None, container=c)
+    assert (got, c.calls) == (Exit(2, "", (f"连不上 AWS：{ProfileNotFound(profile='definitely-not-a-profile')}\n"
+                                          "需要可用的凭证与 region（--region / AWS_REGION / --profile）。\n")), [])
+
+
+def test_push_worker_says_an_unavailable_container_engine_on_standard_error(aws):
+    """数据版本比得上之后容器引擎探活失败（机器上没有容器引擎）：从命令行入口执行 push-worker，以退出码 2 结束，标准输出为空，标准错误
+    恰是探活给出的那一句（ADR 0041 决策三：诊断走标准错误）。容器引擎只被探活了一次，没有打 tag、推送；没有注册 revision，SSM 里只有
+    布置下的参数。整份出口比对。"""
+    templates = seed_backend(aws)
+    c = FakeContainer(probe_error="找不到容器引擎 `docker`")
+    assert (_push(aws, c), c.calls) == (Exit(2, "", "找不到容器引擎 `docker`\n"), [("probe",)])
+    assert (_revisions(aws, "novaact"), _stored(aws)) == ([templates["novaact"]], _seeded(templates))
+
+
+@pytest.mark.parametrize("argv", [pytest.param([], id="text"), pytest.param(["--json"], id="json")])
+def test_list_workers_says_a_read_failure_on_standard_error_with_or_without_json(aws, monkeypatch, argv):
+    """接口版本比得上之后列 revision 被拒：从命令行入口执行，以退出码 2 结束，标准输出为空（表头与 `--json` 文档都没有写出），读不到
+    worker 镜像状态的那一句在标准错误上；人读形态与 `--json` 落在同一条流上（ADR 0041 决策三：诊断走标准错误，带不带 `--json`
+    一样）。整份出口比对。"""
+    seed_backend(aws)
+    ecs = HookedEcs(aws.ecs, list_error=_client_error("AccessDeniedException"))
+    assert _list_workers_entry(aws, monkeypatch, *argv, ecs=ecs) == Exit(2, "", (
+        "读不到 worker 镜像状态（SSM/ECS）：An error occurred (AccessDeniedException) when calling the Op operation: "
+        "AccessDeniedException\n"))
 
 
 def test_list_workers_says_when_the_default_pointer_is_missing(aws):
+    """默认指针缺失：表头写未初始化与请人执行的部署命令；两个引擎都还没有 variant。整份出口比对。"""
     seed_backend(aws)
-    out, text = _out()
-    assert _list_workers(version=VERSION, aws=aws, out=out) == 0
-    assert "未初始化" in text()
+    got = _list_workers(version=VERSION, aws=aws)
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        _list_workers_header(), "", *_no_variant_lines("novaact"), "", *_no_variant_lines("midscene")], "")
 
 
 @pytest.mark.parametrize("value", [" login ", "login\n", "   "])
@@ -4562,7 +4821,7 @@ def test_list_workers_shows_a_default_pointer_that_is_not_a_valid_name_as_read(a
     值为什么不合法、由谁写入，不标出任何行；`--json` 原样带出读到的值。本机时区固定为东八区（推送时间一格按它换算）。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "6" * 64
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
     aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, names.WORKER_DEFAULT_KEY), Value=value, Type="String",
                           Overwrite=True)
     got, _rig = _command(["deploy", "list-workers", "--prefix", PREFIX, "--region", REGION], aws=aws)
@@ -4614,7 +4873,7 @@ def test_list_workers_says_who_writes_a_default_pointer_that_is_not_a_variant_na
     ], "")
 
 
-def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
+def test_list_workers_enumerates_ssm_once_for_all_engines(aws, local_time_is_east8):
     """`list-workers` 的全量枚举（待清理对账用的映射集 + 各引擎的 variant）只执行一次、两个引擎共用。
 
     **只断输出照不出这条**——逐引擎重走一遍枚举，列出来的东西一模一样，只是多花几趟分页
@@ -4624,14 +4883,18 @@ def test_list_workers_enumerates_ssm_once_for_all_engines(aws):
     _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
     _push(aws, FakeContainer(digests=["sha256:" + "7" * 64]), engine="midscene")
     spy = Spy(aws.ssm)
-    out, text = _out()
-    assert _list_workers(version=VERSION,
-                                aws=workers.Aws(ssm=spy, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb),
-                                out=out) == 0
+    got = _list_workers(version=VERSION, aws=workers.Aws(ssm=spy, ecs=aws.ecs, ecr=aws.ecr, ddb=aws.ddb))
     n = spy.calls.count("get_parameters_by_path")
     assert n == 1, f"全量枚举应只执行一次（两个引擎共用），实际 {n} 次"
-    body = text()
-    assert body.count("login *") == 2, f"枚举一次不等于少列东西：两个引擎的 variant 都该在\n{body}"
+    # 枚举一次不等于少列东西：两个引擎的 variant 都在（本机时区固定为东八区，推送时间一格按它换算）
+    def section(engine: str, digest: str) -> list:
+        return [f"== {engine}（family {PREFIX}{engine}-worker，ECR repo {PREFIX}{engine}-worker）==",
+                Table(VARIANT_COLUMNS, [["login *", f"sha256:{digest * 12}", "2026-09-08 20:00:00", str(P), "桌面网页", "不支持",
+                                         f"{PREFIX}{engine}-worker:2"]])]
+
+    assert (got.code, parse_output(got.out), got.err) == (0, [
+        f"prefix {PREFIX}    后端的 worker 协议版本 {P}    后端记下的发行版本：{VERSION}    默认 variant login（表中以 * 标出）",
+        "", *section("novaact", "6"), "", *section("midscene", "7")], "")
 
 
 def _json_shape_backend(aws) -> tuple:
@@ -4734,7 +4997,7 @@ def test_list_workers_lists_only_revisions_outside_every_mapping(aws, local_time
     不列，即使它带着 `gherkai:retired-at`（下一趟清理会摘掉那个 tag）；带这个 tag 的为 `retired`、`retired_at` 即 tag 值，
     还没有的为 `orphan`、`retired_at` 为 null。各条键集相同，不带 `still_mapped`。本机时区固定为东八区（人读形态的时刻按它换算）。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "4" * 64])) == (0, _pushed("login", "sha256:" + "4" * 64, 2))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "4" * 64])) == _push_ok("login", "sha256:" + "4" * 64, 2)
     mapped = _mapping(aws, "novaact", "login").value["revision_arn"]
     _retire_now(aws, mapped, NOW - timedelta(hours=3))                   # 摆出「仍在映射里却带着 tag」，还没有清理摘掉它
     retired = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(minutes=10), variant="base",
@@ -4881,7 +5144,7 @@ def test_a_parameter_that_references_no_revision_breaks_neither_listing_nor_clea
     照常列出别的 variant，清理不整趟放弃：已退休满静默期、没有被引用的 revision 照常回收。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "0" * 63 + "1"   # 替身推送的第一份摘要
-    assert _push(aws, FakeContainer()) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer()) == _push_ok("login", digest, 2)
     retired = _unmapped_retired(aws, templates, retired_at=NOW - timedelta(hours=3), variant="old")
     for key in ("novaact/weird", "misfiled"):
         aws.ssm.put_parameter(Name=names.ssm_path(PREFIX, f"{names.WORKER_VARIANT_ROOT_KEY}/{key}"), Type="String",
@@ -4896,14 +5159,19 @@ def test_a_parameter_that_references_no_revision_breaks_neither_listing_nor_clea
                   **_record("novaact", revision=_novaact_revision(2), template=templates["novaact"], digest=digest)}],
         pending=[{"revision_arn": retired, "reason": "retired", "variant": "old", "retired_at": "2026-09-08T09:00:00+00:00",
                   "registered_at": None}]), "")
-    out, rederived = _out()
+    (out, rederived), (err, warned) = _out(), _out()
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=aws,
-                                     clock=_at(NOW), out=out) == []
+                                     clock=_at(NOW), out=out, err=err) == []
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert rederived() == "各 variant 的 worker 运行配置已是最新，无需更新"
     outcome, said = _cleanup(aws, NOW)
-    assert "读不全" not in said and outcome.deleted == (retired,), (outcome, said)
-    assert _push(aws, FakeContainer(), variant="weird")[0] == 0
-    assert isinstance(_mapping(aws, "novaact", "weird").value["revision_arn"], str)
+    assert (outcome.deleted, said) == ((retired,), (f"清理：回收 1 个 revision（{PREFIX}novaact-worker:3）", "")), outcome
+    got = _push(aws, FakeContainer(), variant="weird")
+    # 新注册的 revision 号不写死：moto 会重用刚被回收的编号，真实 ECS 不会（推送的整份出口用写进记录的那一个 revision 拼出）
+    arn = _mapping(aws, "novaact", "weird").value["revision_arn"]
+    assert isinstance(arn, str)
+    assert got == Exit(0, f"\n✓ novaact / variant weird\n  tag       weird\n  digest    {digest}\n  revision  {arn}\n",
+                       _submit_with("weird"))
 
 
 @pytest.mark.parametrize("digest", NOT_NON_EMPTY_STRINGS, ids=_value_id)
@@ -4918,14 +5186,15 @@ def test_a_record_whose_digest_is_not_a_non_empty_string_is_unreadable(aws, dige
     assert workers.read_mapping(aws.ssm, prefix=PREFIX, engine="novaact", variant="weird") is None
     got, _rig = _command(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION], aws=aws)
     assert (got.code, json_doc(got.out), got.err) == (0, _listing_doc(), "")
-    out, rederived = _out()
+    (out, rederived), (err, warned) = _out(), _out()
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=aws,
-                                     clock=_at(NOW), out=out) == []
+                                     clock=_at(NOW), out=out, err=err) == []
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert rederived() == "各 variant 的 worker 运行配置已是最新，无需更新"
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
     # 按映射缺失处理：新注册的第 3 个 revision 写进整条换新的记录（第 2 个是摆下的那一个，仍在）
     pushed = "sha256:" + "0" * 63 + "1"   # 替身推送的第一份摘要
-    assert _push(aws, FakeContainer(), variant="weird") == (0, _pushed("weird", pushed, 3))
+    assert _push(aws, FakeContainer(), variant="weird") == _push_ok("weird", pushed, 3)
     assert (_mapping(aws, "novaact", "weird"), _revisions(aws, "novaact")) == (
         _record("novaact", revision=_novaact_revision(3), template=templates["novaact"], digest=pushed),
         [_novaact_revision(1), _novaact_revision(2), _novaact_revision(3)])
@@ -4937,7 +5206,7 @@ def test_a_record_whose_template_arn_is_not_a_string_is_listed_and_rederived(aws
     是否为空）。这条记录照常列出，它与当前模板不相等，重派生按当前模板与记录的 digest 重新注册，记录改写成当前模板。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "0" * 63 + "1"   # 替身推送的第一份摘要
-    assert _push(aws, FakeContainer()) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer()) == _push_ok("login", digest, 2)
     record = _mapping(aws, "novaact", "login").value
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
     aws.ssm.put_parameter(Name=path, Value=json.dumps({**record, "template_arn": template}), Type="String",
@@ -4945,11 +5214,12 @@ def test_a_record_whose_template_arn_is_not_a_string_is_listed_and_rederived(aws
     got, _rig = _command(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION], aws=aws)
     assert (got.code, json_doc(got.out), got.err) == (0, _listing_doc(novaact=[
         {"variant": "login", "tag": "login", **_record("novaact", revision=_novaact_revision(2), template=template, digest=digest)}]), "")
-    out, text = _out()
+    (out, text), (err, warned) = _out(), _out()
     # 推送注册的是 :2（:1 是模板），重派生注册 :3、记录改写成当前模板
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=aws,
-                                     clock=_at(NOW), out=out) == [
+                                     clock=_at(NOW), out=out, err=err) == [
         workers.PushOutcome(engine="novaact", variant="login", digest=record["digest"], revision_arn=_novaact_revision(3))]
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert (text(), _mapping(aws, "novaact", "login")) == (
         f"novaact/login 的 worker 运行配置已按本次部署更新为 {PREFIX}novaact-worker:3（旧配置 {PREFIX}novaact-worker:2 已标记待清理）",
         {**record, "template_arn": templates["novaact"], "revision_arn": _novaact_revision(3)})
@@ -4964,7 +5234,7 @@ def test_a_record_whose_template_arn_is_empty_or_absent_is_skipped_by_listing_an
     """`template_arn` 缺席或是空数组、空对象、false、0、空串、null 的记录读不懂：列出不含它，重派生跳过它、不按当前模板重新注册，
     记录原样不变。"""
     seed_backend(aws)
-    assert _push(aws, FakeContainer()) == (0, _pushed("login", "sha256:" + "0" * 63 + "1", 2))
+    assert _push(aws, FakeContainer()) == _push_ok("login", "sha256:" + "0" * 63 + "1", 2)
     record = _mapping(aws, "novaact", "login").value
     del record["template_arn"]
     if template is not _ABSENT:
@@ -4974,9 +5244,10 @@ def test_a_record_whose_template_arn_is_empty_or_absent_is_skipped_by_listing_an
     aws.ssm.put_parameter(Name=path, Value=raw, Type="String", Overwrite=True)
     got, _rig = _command(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION], aws=aws)
     assert (got.code, json_doc(got.out), got.err) == (0, _listing_doc(), "")
-    out, rederived = _out()
+    (out, rederived), (err, warned) = _out(), _out()
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=aws,
-                                     clock=_at(NOW), out=out) == []
+                                     clock=_at(NOW), out=out, err=err) == []
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert rederived() == "各 variant 的 worker 运行配置已是最新，无需更新"
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
 
@@ -5048,13 +5319,14 @@ def test_an_unreadable_record_is_not_listed_not_rederived_and_replaced_whole_by_
     got, _rig = _command(["deploy", "list-workers", "--json", "--prefix", PREFIX, "--region", REGION], aws=hooked)
     orphan = {"revision_arn": old, "reason": "orphan", "variant": "login", "retired_at": None, "registered_at": None}
     assert (got.code, json_doc(got.out), got.err) == (0, _listing_doc(pending=[orphan] if kind.startswith("revision_") else []), "")
-    out, rederived = _out()
+    (out, rederived), (err, warned) = _out(), _out()
     assert workers.rederive_variants(target=_target(), provider=PROVIDER, engines=("novaact",), version=VERSION, aws=aws,
-                                     clock=_at(NOW), out=out) == []
+                                     clock=_at(NOW), out=out, err=err) == []
+    assert warned() == ""   # 诊断出口上没有任何一句
     assert rederived() == "各 variant 的 worker 运行配置已是最新，无需更新"
     assert aws.ssm.get_parameter(Name=path)["Parameter"]["Value"] == raw
     # 推送按映射缺失处理、不跳过注册：新注册的第 3 个 revision 写进整条换新的六个键，第 2 个仍在
-    assert _push(aws, FakeContainer(digests=["sha256:" + "8" * 64])) == (0, _pushed("login", "sha256:" + "8" * 64, 3))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "8" * 64])) == _push_ok("login", "sha256:" + "8" * 64, 3)
     assert (_mapping(aws, "novaact", "login"), _revisions(aws, "novaact")) == (
         {"template_arn": templates["novaact"], "revision_arn": _novaact_revision(3), "digest": "sha256:" + "8" * 64,
          "pushed_at": "2026-09-08T12:00:00+00:00", "worker_protocol_version": P, "capabilities": capabilities_for("novaact")},
@@ -5072,7 +5344,7 @@ def test_a_push_of_the_same_image_does_not_keep_an_unreadable_record_of_it(aws, 
     这个镜像也换不掉它。"""
     templates = seed_backend(aws)
     digest = "sha256:" + "8" * 64
-    assert _push(aws, FakeContainer(digests=[digest])) == (0, _pushed("login", digest, 2))
+    assert _push(aws, FakeContainer(digests=[digest])) == _push_ok("login", digest, 2)
     first = _mapping(aws, "novaact", "login").value
     if kind == "revision_short_form_of_the_same":
         raw = json.dumps({**first, "revision_arn": first["revision_arn"].rpartition("/")[2], "kept_only_by_a_rewrite": "x"})
@@ -5081,7 +5353,7 @@ def test_a_push_of_the_same_image_does_not_keep_an_unreadable_record_of_it(aws, 
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
     aws.ssm.put_parameter(Name=path, Value=raw, Type="String", Overwrite=True)
     # 不跳过注册：新注册的第 3 个 revision 写进整条换新的记录，第 2 个仍在
-    assert _push(aws, FakeContainer(digests=[digest]), now=NOW + timedelta(minutes=5)) == (0, _pushed("login", digest, 3))
+    assert _push(aws, FakeContainer(digests=[digest]), now=NOW + timedelta(minutes=5)) == _push_ok("login", digest, 3)
     assert (_mapping(aws, "novaact", "login"), _revisions(aws, "novaact")) == (
         {"template_arn": templates["novaact"], "revision_arn": _novaact_revision(3), "digest": digest,
          "pushed_at": "2026-09-08T12:05:00+00:00", "worker_protocol_version": P, "capabilities": capabilities_for("novaact")},
@@ -5091,13 +5363,13 @@ def test_a_push_of_the_same_image_does_not_keep_an_unreadable_record_of_it(aws, 
 def test_a_push_of_a_new_image_replaces_a_readable_record_whole(aws):
     """推送换了镜像是整条换新（ADR 0038「push-worker 流程」步 7）：原记录里读方不认识的键不带进新记录，协议版本与能力取自这次的标注。"""
     templates = seed_backend(aws)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64])) == (0, _pushed("login", "sha256:" + "1" * 64, 2))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "1" * 64])) == _push_ok("login", "sha256:" + "1" * 64, 2)
     path = names.ssm_path(PREFIX, names.worker_variant_key("novaact", "login"))
     aws.ssm.put_parameter(Name=path, Value=json.dumps({**_mapping(aws, "novaact", "login").value, "extra": 1}), Type="String",
                           Overwrite=True)
     caps = capabilities_for("novaact", session_warmup=True)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "2" * 64], labels=image_labels("novaact", capabilities=caps))) == (
-        0, _pushed("login", "sha256:" + "2" * 64, 3))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "2" * 64], labels=image_labels("novaact", capabilities=caps))) == _push_ok(
+        "login", "sha256:" + "2" * 64, 3)
     # 六个键，新注册的第 3 个 revision；原记录里的 extra 不在其中
     assert _mapping(aws, "novaact", "login") == _record("novaact", revision=_novaact_revision(3), template=templates["novaact"],
                                                         digest="sha256:" + "2" * 64, capabilities=caps)
@@ -5138,7 +5410,7 @@ def test_list_workers_json_keys_match_contract_doc(aws):
     收集到它就停止下钻（契约页头部登记的不向下递归的节点之一）。样例的能力对象带着契约页没写的键，停止下钻失效时本用例变红。"""
     templates = seed_backend(aws)
     _push(aws, FakeContainer(digests=["sha256:" + "6" * 64]), set_default=True)
-    assert _push(aws, FakeContainer(digests=["sha256:" + "7" * 64])) == (0, _pushed("login", "sha256:" + "7" * 64, 3))
+    assert _push(aws, FakeContainer(digests=["sha256:" + "7" * 64])) == _push_ok("login", "sha256:" + "7" * 64, 3)
     # 第一次推送注册的第 2 个 revision 已退休、待清理；它的注册时刻经钩子壳去掉（moto 本来就不返回它），真实账户上同样摆得出
     hooked = workers.Aws(ssm=aws.ssm, ecs=HookedEcs(aws.ecs, registered_at={_novaact_revision(2): NO_REGISTERED_AT}), ecr=aws.ecr,
                          ddb=aws.ddb)

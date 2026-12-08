@@ -36,7 +36,7 @@ uv tool install 'gherkai[deploy-aws]'      # 部署包随 CLI 的 extra 一起�
 
 stack 之外，`gherkai deploy` 还会在部署 stack 之前找到已有的或新建一个 Device Farm 项目 `<prefix>devices`，供带设备目标的云端 run 在其中建立远程访问会话。项目固定在 us-west-2（Device Farm 只在这个区域提供），不属于 stack，destroy 时保留，见[拆除与清理](#拆除与清理)。
 
-前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀至多 47 个字符，更长的前缀在生成部署模板时即被拒绝，原因见下文「deploy 与 destroy 的选项」。团队成员的命令同样只按前缀找这些资源，没有单独给运行状态表或产物桶起名字的选项、配置键或环境变量。
+前缀原样接在每个资源名前面，分隔符要写进前缀里：`--prefix prod-` 得到 `prod-runs`，`--prefix prod` 得到 `prodruns`。前缀只许小写字母、数字与连字符，至多 47 个字符（长度上限的原因见下文「deploy 与 destroy 的选项」）。前缀不合这条规则时，部署命令与团队成员的云端命令都在开始时以退出码 2 结束，不发出任何 AWS 请求。团队成员的命令同样只按前缀找这些资源，没有单独给运行状态表或产物桶起名字的选项、配置键或环境变量。
 
 团队成员查结果时同样按前缀找到这套后端：`status`、`list-runs`、`explain` 与 `settle-runs` 读的是 `--backend cloud`、`--prefix` 与 region 所指、所用凭证所在账号里的那套后端，要查到一个 run，带上提交它的 `submit` 所用的 `--prefix`、region 与 profile；`--report-dir` 不影响能否查到 run，另要与 `submit` 所用的一致，`status` 给出的报告位置与 `status --wait`、`settle-runs`、`explain` 读的判定明细才对。那里有后端而读不到这个 run 时，`status`、`explain` 与给了 run_id 的 `settle-runs` 以退出码 2 结束并说未找到 run；那里没有部署后端时（常见原因是前缀或 region 与部署或提交时不同、所用的 profile 取到的是另一个账号的凭证），这几条命令与 `list-runs` 在读 run 之前即以退出码 2 结束，说读不到这个后端记下的数据版本。`submit` 与这几条命令在提示里给出的整条命令已带上解析出来的 `--region` 与 `--profile`（profile 取自命令行、环境变量 `AWS_PROFILE` 还是 `gherkai.toml` 都带上，三处都没有给时不带），其中的 `status` 另带这条命令的 `--report-dir`。命令里没有 `--profile` 时，在环境变量与原来那条命令相同的终端里、同一个项目目录下照抄执行（原来那条命令给过 `--config` 的照样带上）。云端后端的 `list-runs` 不读报告，不看 `--report-dir`。查询命令的用法见 [`running-and-results.md`](./running-and-results.md)。
 
@@ -76,7 +76,7 @@ gherkai deploy --vpc default --prefix gherkai-                         # 真部�
 
 | 选项 | 作用 |
 |---|---|
-| `--prefix P` | 资源名前缀（默认 `gherkai-`，也可用 `AWS_RESOURCE_PREFIX`），至多 47 个字符：后端要建的 IAM 角色 `<prefix>timeout-scheduler` 由前缀加固定后缀组成，AWS 规定 IAM 角色名不能超过 64 个字符，更长的前缀在生成部署模板时即报错，stack 不会被改动，但 Device Farm 项目可能已经建立（部署命令在生成模板之前找回或新建 `<prefix>devices` 项目），destroy 时保留，见[拆除与清理](#拆除与清理)。**须与 `run` / `submit` 的 `--prefix` 一致**，包括 `gherkai.toml` 里 `[cloud]` 节的 `prefix`：建出来的资源名就是提交侧推导的默认名，不一致时提交前检查会报错并点名前缀。部署命令不读 `gherkai.toml`，项目在配置文件里指定了前缀时，部署时要用 `--prefix` 或 `AWS_RESOURCE_PREFIX` 给出同一值 |
+| `--prefix P` | 资源名前缀（默认 `gherkai-`，也可用 `AWS_RESOURCE_PREFIX`），只许小写字母、数字与连字符，至多 47 个字符：后端要建的 IAM 角色 `<prefix>timeout-scheduler` 由前缀加固定后缀组成，AWS 规定 IAM 角色名不能超过 64 个字符。不合这条规则时，`deploy`（含 `--diff` 与 `--synth-only`）、`destroy`、`deploy push-worker`、`deploy list-workers` 与 `deploy delete-worker` 在开始时以退出码 2 结束，不发出任何 AWS 请求，说明点名这个前缀取自 `--prefix`、环境变量 `AWS_RESOURCE_PREFIX` 还是缺省值；`--bootstrap` 不用前缀。**须与 `submit` 等云端命令的 `--prefix` 一致**，包括 `gherkai.toml` 里 `[cloud]` 节的 `prefix`：建出来的资源名就是提交侧推导的默认名，不一致时提交前检查会报错并点名前缀。部署命令不读 `gherkai.toml`，项目在配置文件里指定了前缀时，部署时要用 `--prefix` 或 `AWS_RESOURCE_PREFIX` 给出同一值 |
 | `--vpc` 取值 | 见上「VPC 的三种取值」，必给 |
 | `--allow-vpc-change` | 放行一次 VPC 取值变更或首次登记（仅 `deploy`） |
 | `--require-approval {never,any-change,broadening}` | 透传 CDK 的 IAM 变更审批级别（仅 `deploy`；不给则用 CDK 自己的默认值） |
@@ -119,7 +119,7 @@ gherkai deploy list-workers                    # 各引擎有哪些 variant 及�
 gherkai submit features/login.feature --backend cloud --worker-variant login   # 提交时选 variant，缺省用默认指针
 ```
 
-- **重推同名 variant 直接放行**，只打印原 digest 到新 digest 的变化。正在运行的 run 手里的 revision 按 digest 指着旧镜像层，不受影响。
+- **重推同名 variant 直接放行**，只打印一行原 digest 到新 digest 的变化，这一行以 `<引擎>/<variant>：` 开头。正在运行的 run 手里的 revision 按 digest 指着旧镜像层，不受影响。
 - **variant 不随发行版本隔离**：variant 名与 tag 都不带版本，升级之后已有的 variant 照常参与解析；能不能用于提交只看它的镜像的 worker 协议版本是否与后端相同（`list-workers` 的「worker 协议版本」一列，与后端不同时注明「（与后端不同）」），见下「版本与升级」。升级不重置默认指针。
 - **退休的旧 revision 顺带回收**：`push-worker` 与 `deploy` 末尾各回收一次，退休满 1 小时且没有未结束的 run 引用才真删，否则留到下一次。滞留不影响使用，`list-workers` 看得到。`delete-worker` 尚未提供（执行会以退出码 2 结束并说明），不再需要的 variant 的 ECR 镜像与重推留下的旧镜像层目前请按需自行清理。
 
@@ -131,6 +131,8 @@ CDK 成功完成资源部署之后，命令继续执行 worker 镜像的三步�
 2. ``已保留默认 worker 镜像 variant `common`（部署不改动已有的默认设置）`` —— 默认指针已存在，部署不动它，它记录的是团队的选择。首次部署这里是 ``默认 worker 镜像 variant 初始化为 `base`（官方基础镜像，未定制）``。
 3. `<engine>/<variant> 的 worker 运行配置已按本次部署更新为 <family>:<n>（旧配置 <family>:<m> 已标记待清理）` —— 本次部署改了任务定义模板（如 `--stop-timeout`），已有 variant 按记录的镜像重新派生一份 revision；未能确认旧配置仍可用（例如它已注销或已删除）时不带括号里这一句。模板没变、且各 variant 的 revision 仍可用时，这里是 `各 variant 的 worker 运行配置已是最新，无需更新`；模板没变而未能确认某个 variant 的 revision 仍可用时，这一行说明它已按记录的镜像重新注册。
 4. `清理：回收 N 个 revision（…）` —— 顺带回收了已退休且无人引用的旧 revision，没有可回收的就不打印。
+
+部署命令的标准输出只放做成的结果，过程与诊断写到标准错误：各步的标题（如上面第 1 项）、容器引擎拉取与推送镜像的进度、警告、失败的说明与给你的下一步提示都在标准错误，上面第 2 到 4 项与推送、登记的结果在标准输出。`push-worker` 同样：推送与登记的结果、默认指针的改写、清理回收与末尾以 `✓` 开头的那一块在标准输出，`提交时用 --worker-variant <variant>` 那一句、警告与失败的说明在标准错误。`list-workers` 失败时的说明不论带不带 `--json` 都在标准错误。CDK 自己的输出不在这条规则之内，照 CDK 自己的规则原样输出。
 
 ## 版本与升级
 
@@ -250,7 +252,7 @@ Device Farm 只在 us-west-2 提供，这两条命令的区域与后端所在区
 ## 退出码与常见错误
 
 - `0`：成功。
-- `2`：前置或校验失败，都可由你修正。缺 Node、找不到 cdk、容器引擎名无法识别、数据版本检查没有放行（见上「部署时的数据版本检查」）、读不到后端里的 Device Farm 项目记录（凭证或 region 不可用、缺 `ssm:GetParameter`、网络、限流）、记录不是合法的项目 ARN（被手工改过），都在改动账户之前拦下；`--diff` 核对后端记录的项目时遇到限流、网络或服务端故障，同样以 `2` 结束、不输出变更集，稍后重试即可。例外：`push-worker` 推送途中的 AWS 调用失败也以 `2` 结束，但这时镜像与 revision 可能已写入账户。
+- `2`：前置或校验失败，都可由你修正。缺 Node、找不到 cdk、容器引擎名无法识别、前缀不合取值规则（见上「deploy 与 destroy 的选项」的 `--prefix` 一行）、数据版本检查没有放行（见上「部署时的数据版本检查」）、读不到后端里的 Device Farm 项目记录（凭证或 region 不可用、缺 `ssm:GetParameter`、网络、限流）、记录不是合法的项目 ARN（被手工改过），都在改动账户之前拦下；`--diff` 核对后端记录的项目时遇到限流、网络或服务端故障，同样以 `2` 结束、不输出变更集，稍后重试即可。例外：`push-worker` 推送途中的 AWS 调用失败也以 `2` 结束，但这时镜像与 revision 可能已写入账户。
 - `1`：账户可能已被改动，来源有三种：
   - CDK 自身失败：CDK 的退出码原样透传（多为 `1`），原因看上方 cdk 输出；
   - CDK 已成功、随后的 worker 镜像步骤失败：带同一组选项重新运行 `gherkai deploy` 幂等收敛；cdk 之后读到的数据版本与本次的不同时例外，见上「部署时的数据版本检查」末条；

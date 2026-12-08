@@ -17,7 +17,7 @@ WebUI 将来是另一个前端，**直接调 core、复用产品本体 `gherkai_
 cli/gherkai_cli/
 ├── __main__.py   ← argparse 前端：run/submit/status/explain/list-runs/settle-runs/plan/list-engines/doctor/list-deterministic/deploy/destroy/skill（嵌套 `skill install`），外加两个内部隐藏子命令（靠不传 `help` + 收窄 subparsers 的 `metavar` 隐去，**不应改用 `argparse.SUPPRESS`**——它会以「==SUPPRESS==」出现在 `--help` 里，理由见 `__main__.py` 该处注释；由 submit 以新会话、`python -P -m gherkai_cli` 启动，经标准输入交出输入、经 `--report-fd` 给的回报管道收结果，交接协议在 `gherkai_runtime.handoff`，不供用户直接调用）：`_reconcile`（本机后台推进进程的入口，步骤 `_advance_submitted` 是建 run 的调用序：起隧道、生成运行定义、建 run（含报告目录的边界检查与取生命期锁，ADR 0054 决策三、四）、装配、回报、推进，ADR 0035 决策 3「本机 `submit`」）/ `_tunnel_watch`（云端 submit 的隧道守护进程的入口，主体是 `gherkai_runtime.tunnel_host.hold_tunnel_for_cloud_run`，ADR 0035 决策 3「云端 `submit`」）——解析 → 调 gherkai_runtime.compose/gherkai_core → 注入 RunPersistence 实时落库 → 调 render；定义退出码
 ├── config.py     ← 项目配置文件 gherkai.toml 的定位、读取与形态校验（ADR 0053）；不知道命令与 argparse
-├── settings.py   ← 配置文件合成进命令行选项（选项 > 环境变量 > 配置文件 > 内建默认，ADR 0053 决策 2、3、6）；argparse 的私有访问集中于此；「这条命令按云端后端处理」的判据也只在这里（`uses_cloud_backend`：[cloud] 节是否生效、report-dir 是否绝对化、保留前缀检查与 doctor 查哪一边共用）；doctor 命令行上 `--backend local` 与 `--prefix` 相抵在合成之前判（`__main__._doctor_sides_gate`，这时 `args.backend` 只是命令行上的值，argparse 缺省为 None）
+├── settings.py   ← 配置文件合成进命令行选项（选项 > 环境变量 > 配置文件 > 内建默认，ADR 0053 决策 2、3、6）；argparse 的私有访问集中于此；「这条命令按云端后端处理」的判据也只在这里（`uses_cloud_backend`：[cloud] 节是否生效、report-dir 是否绝对化、部署前缀取值规则的入口检查、保留前缀检查与 doctor 查哪一边共用）；doctor 命令行上 `--backend local` 与 `--prefix` 相抵在合成之前判（`__main__._doctor_sides_gate`，这时 `args.backend` 只是命令行上的值，argparse 缺省为 None）
 ├── submission.py ← 提交准备（`Prepared`）与 definition 填完的两个入口（本机 / 云端），次序在此成契约：本机为账号比对 → 设备请求 → 安装包上传 → 写前校验，云端为读 SSM 取项目并填设备请求 → 安装包进产物桶 → 写前校验（ADR 0048 决策 3、0051 决策 9、0053）
 ├── console.py    ← 进度与诊断输出到 stderr（`__main__` 与编排模块共用）；两个输出流遇到写不出的字符时写成 JSON 的 `\uXXXX` 转义（规则在 `gherkai_runtime.unwritable`，表格与树在排版之前经 `gherkai_runtime.textui` 按同一条规则转义；`escape_unencodable_output`，`main` 进门调用一次，部署命令与 submit 启动的两种后台进程都经这个入口，ADR 0041 决策三「写不出的字符」条）；带 `--json` 的命令在标准输出的编码不是 UTF-8 时只写 ASCII，非 ASCII 字符一律写成转义（`write_json_output_as_ascii_unless_utf8`，`main` 解析完参数、看到这条命令带 `--json` 时调用一次，同一条）
 ├── device_selection.py ← 设备选择与设备请求的解析，以及本机后端项目 ARN 与应用桶的取值（选项 > 环境变量 > 配置文件，三处来源的顺序只写在这里；ARN 只核服务与资源类型段；ADR 0053 决策 2、3、4、0048 决策 3），纯函数、不连 AWS
@@ -78,7 +78,7 @@ moto 用例在自己的夹具里盖上假凭证，带 `integration` 标记的用
 云端后端只经 `submit` 执行，`run` 给出 `--backend cloud` 即以退出码 `2` 结束（ADR 0016 决策 A）。
 `--backend cloud` 的表 / 桶 / cluster / task-def / 三个 Lambda 与 worker 镜像 variant 指针**全由 `gherkai deploy` 供给**，
 手工建一张表和一个桶不足以支撑运行：`submit --backend cloud` 建 run 之前依次通过数据版本比对、资源 preflight（runs 表 + events 表 + cluster +
-本 run 每个引擎的 task-def + 三个 Lambda，另比对推进器的报告前缀；不探测产物桶，桶的问题由建 run 时写 jobs 对象那一步报出、点名桶）、variant 解析、填完 definition（读 SSM 的 Device Farm 项目填设备请求、安装包放进产物桶、写前校验，见 `submission.complete_cloud_definition`），任一项失败即以退出码 `2` 结束。云端的 `--report-dir` 在这些之前、合并完各层取值之后先过保留前缀检查（`main` 里的 `_reserved_report_prefix_gate`，不读 AWS）。资源名一律由 `--prefix` 拼接，
+本 run 每个引擎的 task-def + 三个 Lambda，另比对推进器的报告前缀；不探测产物桶，桶的问题由建 run 时写 jobs 对象那一步报出、点名桶）、variant 解析、填完 definition（读 SSM 的 Device Farm 项目填设备请求、安装包放进产物桶、写前校验，见 `submission.complete_cloud_definition`），任一项失败即以退出码 `2` 结束。在这些之前、合并完各层取值之后先过两道不读 AWS 的入参检查（都在 `main` 里）：部署前缀的取值规则（`_deployment_prefix_gate`，前缀经 `compose.resolve_prefix` 取得、经 `names.validate_prefix` 判定），再是云端的 `--report-dir` 的保留前缀检查（`_reserved_report_prefix_gate`）。资源名一律由 `--prefix` 拼接，
 因此 `--prefix` 须与部署时一致；没有给单个资源另起名字的选项、环境变量或配置键（ADR 0033「命名：资源名由一个前缀推出」一节）。
 推进器取部署时注入它的环境变量，提交前检查恒按 prefix 推导。各资源名怎样拼出见
 [`docs/user-guide/configuration.md`](../docs/user-guide/configuration.md) 的「云端资源名由前缀推出」一节。
@@ -161,7 +161,7 @@ fail-fast 或使用方中断之后不再启动的 scope 留在 pending；`finali
 
 `run` 要求 CLI 全程在线（网断或关机即中止）；`submit` 提交完就走：local 由 submit 以新会话启动的本机后台推进进程建 run 并推进到结束，
 cloud 由云端 Lambda 事件驱动链推进（submit 机器无 ECS 写/执行权限，对 ECS 仅做 preflight 的只读探活，可立即关机；带 `--expose-local` 时例外，隧道由本机的守护进程持有，本机须保持开机联网到 run 终态，ADR 0035 决策 3）。
-本机的 run 只由持有生命期锁的那一个进程推进（前台是执行 `run` 的进程，后台是本机后台推进进程，ADR 0034「推进器与触发源」）；它退出之后 run 不续，只能由处置方记为已结束：`settle-runs` 与等待中的 `status --wait` 都调 runtime 的 `settle.settle_run`（判定与动作只在那里，ADR 0054 决策八），CLI 只有调用序、中断的检查点、输出与退出码；`settle-runs` 不给 run 标识时，取 `settle.unfinished_run_ids` 之后逐个处置、再逐个清理暂存目录的两段循环在 `_settle_runs_body` 里，每一项之前看一次中断的标志，已处理的部分与列举出的 run 记在命令自己的 `_SettleBatch` 上（ADR 0016「run 处置」一句与紧邻的被拒方案）。中断：前台 `run`（起好隧道之后）、`settle-runs` 与等待中的 `status --wait` 整个命令期间只用一个只记标志的处理器（`_InterruptState`），各步之间看标志，解释器里没有中断引起的异常；`_sigint_deferred` 只剩云端 `submit` 交出 run 标识的那一步在用（ADR 0054 决策三「建 run 不被中断打断」、决策八「中断」与「被拒方案」）。两个处置入口在两个后端走同一条路径：`_settle_target` 按后端装配处置目标（云端先比云端后端接口版本），按后端选的说明、查看命令、落点与轮询间隔都在 `_Backend` 上，判断只看处置的结果；等待函数 `_wait_and_settle` 两个后端共用，不调用 kicker（唤醒云端推进的只有流与定时触发）。云端第一次处置只判定，得出要处置或继续等待时经 `compose.check_advancer_report_prefix` 比对一次报告前缀；读写记录失败是 `settle.RecordAccessFailed`，说明按它的类别经 `_Backend.record_failure_remedy` 选句。
+本机的 run 只由持有生命期锁的那一个进程推进（前台是执行 `run` 的进程，后台是本机后台推进进程，ADR 0034「推进器与触发源」）；它退出之后 run 不续，只能由处置方记为已结束：`settle-runs` 与等待中的 `status --wait` 都调 runtime 的 `settle.settle_run`（判定与动作只在那里，ADR 0054 决策八），CLI 只有调用序、中断的检查点、输出与退出码；`settle-runs` 不给 run 标识时，取 `settle.unfinished_run_ids` 之后逐个处置、再逐个清理暂存目录的两段循环在 `_settle_runs_body` 里，每一项之前看一次中断的标志，已处理的部分与列举出的 run 记在命令自己的 `_SettleBatch` 上（ADR 0016「run 处置」一句与紧邻的被拒方案）。中断：前台 `run`（起好隧道之后）、`settle-runs` 与等待中的 `status --wait` 整个命令期间只用一个只记标志的处理器（`_InterruptState`），各步之间看标志，解释器里没有中断引起的异常；`_sigint_deferred` 只在两种 `submit` 给出隧道仍在用的几句时用：云端把交出 run 标识与交成时的几句放在一块里，本机把公网地址那一行与记下它已经给出放在一块里（ADR 0035 决策 3，ADR 0054 决策三「建 run 不被中断打断」、决策八「中断」与「被拒方案」）。两个处置入口在两个后端走同一条路径：`_settle_target` 按后端装配处置目标（云端先比云端后端接口版本），按后端选的说明、查看命令、落点与轮询间隔都在 `_Backend` 上，判断只看处置的结果；等待函数 `_wait_and_settle` 两个后端共用，不调用 kicker（唤醒云端推进的只有流与定时触发）。云端第一次处置只判定，得出要处置或继续等待时经 `compose.check_advancer_report_prefix` 比对一次报告前缀；读写记录失败是 `settle.RecordAccessFailed`，说明按它的类别经 `_Backend.record_failure_remedy` 选句。
 
 `submit` 不收 `--events-table`/`--cluster`/`--subnet`/`--security-group`，CLI 的其它子命令也都不收：cloud submit 不起 task、也不读网络参数：它写 runs 表与产物桶 `definitions/` 前缀下这个 run 的 jobs 对象（提交记录，ADR 0030 决定六），
 对 SSM 只读数据版本参数（比不上时另读版本戳）与 variant 映射（带设备 scope 时另读 Device Farm 项目参数），对 ECS 与 ECR 只做只读调用（preflight 探活与 variant 解析），带应用 scope 时另把安装包写进产物桶的 `apps/` 前缀（完整权限面登记在 ADR 0033「编排进程角色」段与「设备目标增量」段）；events 表、cluster 与 Fargate 网络由 IaC 注入 reconciler/kicker Lambda 的 env，与提交记录无关。
@@ -185,7 +185,7 @@ local 无此上限（worker 运行在发起 run 的本机、以本机凭证计�
 云端的 `submit`、`status`（含 `--wait`）、`explain`、`list-runs` 与 `settle-runs` 开头都经 `_cloud_data_versions_gate`：读一次后端的
 数据版本参数 `/{prefix}backend/data-versions`，与本 CLI 的三个值逐对比较（`data_versions.compare_with_backend`），看云端后端接口版本。
 `status --wait` 与 `settle-runs` 先装中断处理器再比，其余入口解析完云端目标（不连 AWS）就比；都先于资源 preflight 与任何别的云端读。
-不读 AWS 的入参校验在它之前（`main` 里报告前缀与保留前缀的检查）。
+不读 AWS 的入参校验在它之前（`main` 里部署前缀取值规则的检查 `_deployment_prefix_gate`，与报告前缀和保留前缀的检查 `_reserved_report_prefix_gate`，前者在先）。
 
 | 读到的 | 结果 |
 |---|---|

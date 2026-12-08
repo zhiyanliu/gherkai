@@ -17,7 +17,6 @@ import atexit
 import errno
 import json
 import os
-import re
 import signal
 import sqlite3
 import stat
@@ -47,7 +46,7 @@ from _exits import (
 )
 from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
 from test_backend_cloud import (
-    _PROFILE_CASES, _SUBMIT_PLAN_LINES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix, _definition,
+    _PROFILE_CASES, _SUBMIT_PLAN_LINES, _TERMINAL_REMINDER, _arrange_profile_case, _backend_with_report_prefix,
     _isolate_project_config, _patch_cloud_handles,
 )
 
@@ -163,14 +162,6 @@ def interrupt_submit(monkeypatch):
     return make
 
 
-def _main(argv: list[str]) -> int:
-    """m.main，但 KeyboardInterrupt 漏出来即判失败（否则它会中止整个测试会话）。"""
-    try:
-        return m.main(argv)
-    except KeyboardInterrupt:
-        pytest.fail("Ctrl-C 没有被 submit 接住")
-
-
 def _local_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
     return ["submit", str(_write_feature(tmp_path)), "--report-dir", str(tmp_path / "reports"),
             "--region", "us-east-1", *extra]
@@ -178,17 +169,6 @@ def _local_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
 
 def _cloud_submit_argv(tmp_path: Path, *extra: str) -> list[str]:
     return ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1", *extra]
-
-
-def _daemon_logs_with_times_elided() -> dict[str, str]:
-    """`daemon_logs()` 的整份内容，其中的本机时刻（到点时刻，每次执行不同）写成 `<时刻>`，其余逐字保留。"""
-    return {name: re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "<时刻>", text) for name, text in daemon_logs().items()}
-
-
-def _watched_to_the_end(run_id: str) -> dict[str, str]:
-    """守护进程收到 run 的标识、第一次轮询即读到它已是 passed 时的整份日志（到点时刻写成 `<时刻>`）。"""
-    return {f"gherkai-tunnel-watch-{run_id}.log": f"tunnel-watch: 隧道已建立，等待 run {run_id} 结束（最晚到 <时刻> 关闭）\n"
-                                                   f"tunnel-watch: run {run_id} 已结束（passed），隧道已关闭\n"}
 
 
 def _fake_schedule(box: dict):
@@ -1177,33 +1157,67 @@ def test_ctrl_c_while_waiting_lets_the_advancer_see_submit_gone_before_building_
     assert _run_dirs(reports) == [] and advanced == [] and tunnel_service.closed
 
 
-def test_ctrl_c_after_the_built_report_says_the_run_was_submitted(tmp_path, monkeypatch, inline_children, tunnel_service,
-                                                                 advanced):
-    """中断落在提交进程读到并解码了「建成」的回报之后、输出结果之前：run 已经提交，说明与云端 submit 建 run 之后被中断同型（run 的
-    标识与查进度的命令），130，标准输出不输出；后台推进进程照常推进。"""
+def _interrupted_local_submit_after_the_built_report(tmp_path, monkeypatch, inline_children, advanced, interrupt) -> Exit:
+    """带隧道的本机 submit 收到「建成」的回报之后，在 `interrupt(要写出的那一行, 写出它的函数)` 安排的那一刻被 Ctrl-C 打断：执行到
+    结束，返回整份出口。核对后台推进进程照常建成并推进了这个 run（收到的运行定义整份比，推进器是装配出的对象，不在比较之内）。"""
     from _exits import installed_as
 
     real_progress = m._progress
-
-    def progress(*a, **k):
-        if a and str(a[0]).startswith("隧道已建立"):   # 解码回报之后的第一句输出
-            raise KeyboardInterrupt
-        real_progress(*a, **k)
-
-    monkeypatch.setattr(m, "_progress", progress)
+    monkeypatch.setattr(m, "_progress", lambda *a, **k: interrupt(" ".join(str(x) for x in a), lambda: real_progress(*a, **k)))
     _fix_first_run_id(monkeypatch)
     monkeypatch.setattr(compose, "now", lambda: T0)
     installed_as(monkeypatch, "1.5.0")
     reports = tmp_path / "reports"
     got = cli_exit(_local_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    assert got == Exit(130, "", "plan: 1 job(s)  (default_engine=novaact)\n"
-                       f"run {FIXED_RUN_ID} 已经提交，提交命令随后被中断。查进度：gherkai status {FIXED_RUN_ID} --backend local "
-                       f"--report-dir {reports}\n")
     assert _run_dirs(reports) == [reports / FIXED_RUN_ID]
-    # 照常推进了一次，收到的运行定义整份比（推进器是装配出的对象，不在比较之内）
     assert typed([meta for _advancer, meta in advanced]) == typed([_built_run_meta(tmp_path / "t.feature", through_tunnel=True)])
-    assert inline_children.only().returncode == 0 and tunnel_service.closed
+    assert inline_children.only().returncode == 0
+    return got
+
+
+def _local_submitted_then_interrupted(reports: Path) -> str:
+    """带隧道的本机 submit 收到「建成」的回报之后被 Ctrl-C 打断时的整个标准错误：公网地址那一行恰好一次，在中断那一句之前。"""
+    return (f"plan: 1 job(s)  (default_engine=novaact)\n{ESTABLISHED}\n"
+            f"run {FIXED_RUN_ID} 已经提交，提交命令随后被中断。查进度：gherkai status {FIXED_RUN_ID} --backend local "
+            f"--report-dir {reports}\n")
+
+
+def test_ctrl_c_after_the_built_report_says_the_run_was_submitted(tmp_path, monkeypatch, inline_children, tunnel_service,
+                                                                 advanced):
+    """中断落在提交进程读到并解码了「建成」的回报之后、公网地址那一行写出之前：run 已经提交，后台推进进程手里有它、持有隧道，所以先给
+    公网地址那一行，再给与云端 submit 建 run 之后被中断同型的那一句（run 的标识与查进度的命令），130，标准输出不输出；后台推进进程照常
+    推进。"""
+    fired: list = []
+
+    def interrupt(text, write):
+        if text.startswith("隧道已建立") and not fired:   # 解码回报之后的第一句输出，还没有写出
+            fired.append(text)
+            raise KeyboardInterrupt
+        write()
+
+    got = _interrupted_local_submit_after_the_built_report(tmp_path, monkeypatch, inline_children, advanced, interrupt)
+    assert got == Exit(130, "", _local_submitted_then_interrupted(tmp_path / "reports"))
+    assert fired == [ESTABLISHED] and tunnel_service.closed
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 中断在推迟的那一段里抛出，换上的处置照样恢复
+
+
+def test_ctrl_c_right_after_the_tunnel_line_of_a_local_submit_does_not_repeat_it(tmp_path, monkeypatch, inline_children,
+                                                                                 tunnel_service, advanced):
+    """真实的 SIGINT 恰在本机 submit 写出公网地址那一行之后到达：推迟到记下这一行已经给出之后才按中断处理，被打断的出口不再给它，
+    这一行恰好一次，其后是 run 已经提交的那一句，130、标准输出不输出。"""
+    fired: list = []
+
+    def interrupt(text, write):
+        write()
+        if text.startswith("隧道已建立") and not fired:
+            fired.append(text)
+            signal.raise_signal(signal.SIGINT)
+
+    got = _interrupted_local_submit_after_the_built_report(tmp_path, monkeypatch, inline_children, advanced, interrupt)
+    assert got == Exit(130, "", _local_submitted_then_interrupted(tmp_path / "reports"))
+    assert fired == [ESTABLISHED] and tunnel_service.closed
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 推迟期间换上的处置已恢复
 
 
 def test_submit_gone_after_the_check_leaves_the_run_advancing_with_a_log_line(tmp_path, monkeypatch, inline_children,
@@ -2585,15 +2599,27 @@ def test_ctrl_c_after_create_run_before_handing_over_says_the_tunnel_is_unusable
     assert typed(_written_cloud_submission(made, fake_s3)) == _cloud_submission(tmp_path / "t.feature", tunneled=True)
     child = inline_children.only()
     assert child.returncode == 0 and daemon_logs() == {} and tunnel_service.closed
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 中断在推迟的那一段里抛出，换上的处置照样恢复
 
 
-def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_unusable(tmp_path, monkeypatch, capsys,
+def _cloud_handed_over_then_interrupted(tmp_path: Path) -> str:
+    """带隧道的云端 submit 交出 run 标识之后被 Ctrl-C 打断时的整个标准错误：输入经 `_fix_cloud_submission` 固定，前缀取缺省、区域
+    us-east-1、不带 profile。守护进程收到了标识、照常持有隧道，所以隧道仍在用的几句（公网地址那一行、持有说明与保持开机联网）各恰好
+    一次，在中断那一句之前；中断那一句不说隧道已不再可用。"""
+    return (_SUBMIT_PLAN_LINES + f"{ESTABLISHED}\n"
+            f"隧道由本机的后台进程持有（日志 {tmp_path / f'gherkai-tunnel-watch-{FIXED_RUN_ID}.log'}），它在 run 结束时关闭隧道。"
+            "注意：本机需保持开机联网直到 run 终态——关机或断网会断开隧道，之后要访问被测应用的 job 将以导航失败告终。\n"
+            f"run {FIXED_RUN_ID} 已经提交，提交命令随后被中断。查进度：gherkai status {FIXED_RUN_ID} --backend cloud --prefix gherkai- "
+            "--region us-east-1 --report-dir reports\n")
+
+
+def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_unusable(tmp_path, monkeypatch,
                                                                                           inline_children,
                                                                                           tunnel_service):
-    """SIGINT 恰在 run 标识写进守护进程之后、submit 记下「交成了」之前到达：推迟到记下之后才按中断处理，所以说明里没有「隧道已不再
-    可用」——守护进程确实收到了标识，照常持有隧道到 run 结束。"""
-    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)  # 前缀取默认值，照抄的命令逐字可比
-    _fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
+    """真实的 SIGINT 恰在 run 标识写进守护进程之后、submit 记下「交成了」之前到达：推迟到记下之后、隧道仍在用的几句给出之后才按中断
+    处理，所以这几句都在、说明里没有「隧道已不再可用」，130、标准输出不输出——守护进程确实收到了标识，照常持有隧道到 run 结束。"""
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
+    _fix_cloud_submission(monkeypatch)
     real_hand_over = handoff.WatchChannel.hand_over
 
     def hand_over_then_sigint(self, run_id):
@@ -2602,17 +2628,38 @@ def test_ctrl_c_between_handing_over_and_noting_it_does_not_claim_the_tunnel_is_
         return delivered
 
     monkeypatch.setattr(handoff.WatchChannel, "hand_over", hand_over_then_sigint)
-    rc = _main(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
-    cap = capsys.readouterr()
-    run_id = _definition(made["ddb_tables"][0])["run_id"]
-    assert rc == 130 and cap.out == ""
-    assert (f"run {run_id} 已经提交，提交命令随后被中断。查进度：gherkai status {run_id} --backend cloud --prefix gherkai- "
-            "--region us-east-1 --report-dir reports\n") in cap.err
-    assert "隧道已不再可用" not in cap.err
-    child = inline_children.only()
-    assert _daemon_logs_with_times_elided() == _watched_to_the_end(run_id)
-    assert child.returncode == 0 and tunnel_service.closed
+    assert got == Exit(130, "", _cloud_handed_over_then_interrupted(tmp_path))
+    assert typed(_written_cloud_submission(made, fake_s3)) == _cloud_submission(tmp_path / "t.feature", tunneled=True)
+    assert daemon_logs() == _daemon_log_watched_to_the_end()
+    assert inline_children.only().returncode == 0 and tunnel_service.closed
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 推迟期间换上的处置已恢复
+
+
+def test_ctrl_c_between_the_tunnel_line_and_the_holding_note_gives_each_once(tmp_path, monkeypatch, inline_children,
+                                                                             tunnel_service):
+    """真实的 SIGINT 恰在云端 submit 写出公网地址那一行之后、持有说明之前到达：推迟到这几句都给出之后才按中断处理，持有说明恰好一次、
+    公网地址那一行不重复，其后是 run 已经提交的那一句，130、标准输出不输出；守护进程照常持有隧道到 run 结束。"""
+    fake_s3, made, _ = _patch_cloud_handles(monkeypatch, [])
+    _fix_cloud_submission(monkeypatch)
+    real_progress = m._progress
+    fired: list = []
+
+    def progress(*a, **k):
+        real_progress(*a, **k)
+        if a and str(a[0]).startswith("隧道已建立") and not fired:
+            fired.append(a[0])
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(m, "_progress", progress)
+    got = cli_exit(_cloud_submit_argv(tmp_path, "--expose-local", ORIGIN))
+    inline_children.settle()
+    assert got == Exit(130, "", _cloud_handed_over_then_interrupted(tmp_path))
+    assert fired == [ESTABLISHED]
+    assert typed(_written_cloud_submission(made, fake_s3)) == _cloud_submission(tmp_path / "t.feature", tunneled=True)
+    assert daemon_logs() == _daemon_log_watched_to_the_end()
+    assert inline_children.only().returncode == 0 and tunnel_service.closed
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # 推迟期间换上的处置已恢复
 
 

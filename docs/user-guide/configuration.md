@@ -121,7 +121,7 @@ gherkai doctor --backend local
 | `AWS_REGION` | 用哪个 AWS region，`--region` 没给时用它 | 无 | 本机 CLI 进程、部署机 |
 | `AWS_DEFAULT_REGION` | 备用的 region 变量，`AWS_REGION` 没设时用它 | 无 | 同上 |
 | `AWS_PROFILE` | 用哪个 AWS profile，`--profile` 没给时用它 | 无（走 AWS 默认凭证链） | 同上 |
-| `AWS_RESOURCE_PREFIX` | 云端资源名前缀，`--prefix` 没给时用它 | `gherkai-` | 同上 |
+| `AWS_RESOURCE_PREFIX` | 云端资源名前缀，`--prefix` 没给时用它；只许小写字母、数字与连字符，至多 47 个字符，见下「云端资源名由前缀推出」 | `gherkai-` | 同上 |
 
 region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件 `[common]` 的 `region`、profile 配置里的 region，排在前面的优先。五处都没有时 gherkai 不补一个默认 region，缺 region 的后果与处置见 [`getting-started.md`](./getting-started.md)。云端 worker 的 region 由起任务的那一方以 `AWS_REGION` 注入，不用写进 variant 镜像。
 
@@ -189,7 +189,7 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 | 选项 | 出现在 | 跨命令差异 |
 |---|---|---|
 | `--backend {local,cloud}` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | 默认 `local`。`run` 只在本机后端执行：给出 `cloud`（命令行上或配置文件里）时以退出码 2 结束，云端后端用 `submit --backend cloud`。查一个 run 的 `status` / `explain`、列 run 的 `list-runs`、处理 run 的 `settle-runs` 要给与产生 run 的 `run` 或 `submit` 相同的值。`doctor` 按它定查哪一边：`local` 只查本机，`cloud` 只查云端；不给时给了 `--prefix` 也查云端，否则按配置文件定、没有时查本机；命令行上 `--backend local` 与 `--prefix` 不能同时给 |
-| `--prefix P` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 在 `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` 上只对云端后端起作用，部署命令用它给资源命名；两侧的值须一致。部署侧的前缀至多 47 个字符，见 [`cloud-backend.md`](./cloud-backend.md)「deploy 与 destroy 的选项」。多环境切换（`prod-` / `stage-`）用它 |
+| `--prefix P` | `submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor`、`deploy`、`destroy`、`deploy push-worker`、`deploy list-workers`、`deploy delete-worker` | 在 `submit` / `status` / `list-runs` / `settle-runs` / `explain` / `doctor` 上只对云端后端起作用，部署命令用它给资源命名；两侧的值须一致。前缀只许小写字母、数字与连字符，至多 47 个字符，不合规则时两侧的命令都在开始时以退出码 2 结束，见下「云端资源名由前缀推出」。多环境切换（`prod-` / `stage-`）用它 |
 | `--report-dir DIR` | `run`、`submit`、`status`、`list-runs`、`settle-runs`、`explain`、`doctor` | 本机后端下 `status` / `explain` / `settle-runs` 与 `list-runs` 据它定位 run，要给与产生 run 的 `run` 或 `submit` 相同的值才找得到这个 run。云端后端下它是报告前缀，不影响能否查到 run：`status` 据它给出报告的位置，等待中的 `status --wait`、`settle-runs` 与 `explain` 据它读判定明细，同样要给与 `submit` 相同的值；云端后端的 `list-runs` 不用它，给了也忽略。本机后端下解析之后的路径不超过 470 字节、每一层名字在所在文件系统允许的长度之内，否则这些命令以退出码 2 结束（见 [`running-and-results.md`](./running-and-results.md)「本机后端的报告目录」）；输出里的报告目录与提示里给出的整条命令带的 `--report-dir` 都是解析之后的绝对路径，换了工作目录照抄仍指向同一处；云端后端下提示里给出的 `status` 命令同样带着这条命令的 `--report-dir`。`submit --backend cloud` 下这个值还须与后端所用的报告前缀一致，不一致在提交前即被拒；云端的 `status --wait` 与 `settle-runs` 在把未结束的 run 记为已结束或开始等待之前同样比对，不一致即以退出码 2 结束。云端后端下它是产物桶内的键前缀，不能等于 `definitions` 或 `apps`、也不能落在它们之下（这两个前缀存放提交记录与安装包）：`submit`、`status`、`explain`、`settle-runs`、`doctor` 在开始时、读任何云端资源之前即以退出码 2 结束，云端的 `list-runs` 不用它 |
 | `--steps-dir DIR` | `run`、`plan`、`submit`、`doctor`、`list-engines`、`list-deterministic` | 六个命令上同义；云端后端不生效（云端 worker 的 step 构建在镜像里），查云端的 `doctor` 不解析它，给了不存在的目录也不报错 |
 | `--default-engine {midscene,novaact}` | `run`、`plan`、`submit` | 三个命令上同义 |
@@ -213,5 +213,7 @@ region 依次取 `--region`、`AWS_REGION`、`AWS_DEFAULT_REGION`、配置文件
 ## 云端资源名由前缀推出
 
 云端后端的每一个资源名都由 `--prefix`（不给时 `gherkai-`）加上固定的后缀拼出：运行状态表 `<prefix>runs`、events 表 `<prefix>events`、产物桶 `<prefix>artifacts`、集群 `<prefix>cluster` 等。没有给单个资源另起名字的选项、环境变量或配置键：后端由 `gherkai deploy` 按一个前缀建出全套资源，一个前缀、一个 region 与凭证所属的账户就确定了一个后端，命令读写与检查的资源都属于它。要切换到另一套后端（如 `prod-` 与 `stage-`），换 `--prefix`。
+
+前缀只许小写字母、数字与连字符，至多 47 个字符（上限的由来见 [`cloud-backend.md`](./cloud-backend.md)「deploy 与 destroy 的选项」）。云端后端下的 `submit`、`status`、`explain`、`settle-runs`、`list-runs` 与查云端的 `doctor` 在开始时核这条规则：前缀不论取自 `--prefix`、环境变量 `AWS_RESOURCE_PREFIX` 还是配置文件 `[cloud]` 的 `prefix`，不合规则即以退出码 2 结束，不发出任何 AWS 请求，说明点名这个前缀取自哪一处、请你改用部署这套后端时所用的前缀。部署命令只接受合规则的前缀，也在开始时核同一条规则，不合规则的前缀下不会有后端。本机后端的命令不核它。
 
 云端后端的 run 由后端拉起 worker，集群、events 表与网络用的是部署时写进后端的值。选云端 worker 镜像 variant 的 `--worker-variant` 见 [`cloud-backend.md`](./cloud-backend.md)。

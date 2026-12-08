@@ -54,7 +54,7 @@ worker 镜像四步」第 2 步）、
 
 ## 退出码
 
-`0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、VPC 取值不符或无记录、prefix/region/profile 解析不出
+`0` 成功；`2` **前置/校验失败**（Node 缺失或 cdk CLI 定位不到、prefix 不合取值规则（见 `_prefix_gate`）、VPC 取值不符或无记录、prefix/region/profile 解析不出
 （`--profile` 名不存在等，见 `_resolve_target_or_report`）、读后端失败（含读不到 stack、读不到 SSM 里的 Device Farm 项目记录、记录不是合法的项目 ARN、diff 核对记录里的项目时
 遇到权限以外的错误）、同名 Device Farm 项目不止一个、容器引擎名不认、deploy 与 --diff 读数据版本参数或数未结束的 run 失败、deploy 的
 数据版本要变而读到未结束的 run 或数不出且没带 `--allow-data-version-change`、deploy 的 worker 协议版本要变而 cdk 之前核基础镜像
@@ -227,6 +227,17 @@ _CREDENTIAL_ERROR_CODES = frozenset({
 def _is_credential_error(exc: BaseException) -> bool:
     """凭证、region 或配置不可用一类的错误：异常类 MRO 上任一类名在 `_CREDENTIAL_ERROR_NAMES`，或错误码在 `_CREDENTIAL_ERROR_CODES`。"""
     return bool({c.__name__ for c in type(exc).__mro__} & _CREDENTIAL_ERROR_NAMES) or _error_code(exc) in _CREDENTIAL_ERROR_CODES
+
+
+# 连不上服务一类的 botocore 异常的两族基类名（同上按 MRO 类名匹配、不 import botocore）：`ConnectionError` 一族含连不上端点、连接超时、
+# SSL 与代理连不上（`EndpointConnectionError`、`ConnectTimeoutError`、`SSLError`、`ProxyConnectionError`），`HTTPClientError` 一族含
+# 读超时与连接被关闭（`ReadTimeoutError`、`ConnectionClosedError`）。标准库的 ConnectionError（OSError 的子类）同名，同样是网络一类。
+_NETWORK_ERROR_NAMES = frozenset({"ConnectionError", "HTTPClientError"})
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    """连不上服务一类的错误：异常类 MRO 上任一类名在 `_NETWORK_ERROR_NAMES`。"""
+    return bool({c.__name__ for c in type(exc).__mro__} & _NETWORK_ERROR_NAMES)
 
 
 def _ssm_read_failure_hint(exc: BaseException) -> str:
@@ -409,8 +420,8 @@ class Provider:
         """
         parser.add_argument(
             "--prefix", default=None, metavar="P",
-            help=f"资源名前缀（默认 gherkai-，或 AWS_RESOURCE_PREFIX；至多 {names.prefix_max_len()} 个字符）；"
-                 "须与 submit 等云端命令的 --prefix 一致",
+            help=f"资源名前缀（默认 gherkai-，或 AWS_RESOURCE_PREFIX；只许小写字母、数字与连字符，至多 {names.prefix_max_len()} "
+                 "个字符）；须与 submit 等云端命令的 --prefix 一致",
         )
         parser.add_argument(
             "--vpc", default=None, type=_vpc_flag, metavar="取值",
@@ -579,6 +590,9 @@ class Provider:
         engine = self._container_engine(args)
         if engine is None:
             return EXIT_PRECONDITION
+        blocked = self._prefix_gate(args)  # 先于 `_require_vpc`：它缺值时的提示要读后端
+        if blocked is not None:
+            return blocked
         missing = self._require_vpc(args)
         if missing is not None:
             return missing
@@ -614,8 +628,7 @@ class Provider:
         if compose.is_pure_release(version):
             if compared is not None and compared.mismatch(names.WORKER_PROTOCOL_FIELD) is not None:
                 problem = workers.base_image_precondition(
-                    engines=names.ENGINES, version=version, compared=compared, container=engine,
-                    out=lambda text: print(text, file=sys.stderr))
+                    engines=names.ENGINES, version=version, compared=compared, container=engine)
                 if problem is not None:
                     print(f"{problem}\n{_base_image_precondition_unmet(compared)}", file=sys.stderr)
                     return EXIT_PRECONDITION
@@ -650,6 +663,9 @@ class Provider:
         blocked = self._toolchain_gate()  # 先于 `_require_vpc`：它缺值时的提示要读后端，理由见 `_toolchain_gate`
         if blocked is not None:
             return blocked
+        blocked = self._prefix_gate(args)  # 同上，先于 `_require_vpc`
+        if blocked is not None:
+            return blocked
         missing = self._require_vpc(args)
         if missing is not None:
             return missing
@@ -670,6 +686,9 @@ class Provider:
         计数与输出，不带默认不继续的结尾、不拦；读 stack、读数据版本参数与数未结束的 run 失败以退出码 2 结束、不调 cdk。排在项目核对
         之前，与 deploy 的先后相同。其余情形退出码按 cdk diff。"""
         blocked = self._toolchain_gate()  # 先于 `_require_vpc`，同 destroy
+        if blocked is not None:
+            return blocked
+        blocked = self._prefix_gate(args)
         if blocked is not None:
             return blocked
         missing = self._require_vpc(args)
@@ -701,6 +720,9 @@ class Provider:
         if not out:
             raise ValueError("synth_only 需要 args.synth_only（--synth-only DIR）")
         blocked = self._toolchain_gate()  # 先于 `_require_vpc`，同 destroy
+        if blocked is not None:
+            return blocked
+        blocked = self._prefix_gate(args)
         if blocked is not None:
             return blocked
         missing = self._require_vpc(args)
@@ -756,7 +778,8 @@ class Provider:
 
         变体名先核：它是不读 AWS 的入参校验，排在选容器引擎、解析前缀 / region / profile（读 profile 的配置）、建任何 AWS 句柄与读后端
         之前（ADR 0037 决策 7「次序」，ADR 0038「push-worker 流程」步 1 的解析目标；云端 `submit` 的 `--worker-variant` 同一个先后）：
-        名字本身不合法时，不先把部署方引去修凭证、升级后端或装容器引擎。说明是变体名校验的原句（`names.validate_variant`）。"""
+        名字本身不合法时，不先把部署方引去修凭证、升级后端或装容器引擎。说明是变体名校验的原句（`names.validate_variant`）。前缀的
+        取值规则同属不读 AWS 的入参校验，排在变体名与容器引擎名字之后、解析目标之前（`_prefix_gate`）。"""
         from gherkai_deploy_aws import workers
 
         try:
@@ -767,6 +790,9 @@ class Provider:
         engine = self._container_engine(args)
         if engine is None:
             return EXIT_PRECONDITION
+        blocked = self._prefix_gate(args)
+        if blocked is not None:
+            return blocked
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
@@ -779,9 +805,12 @@ class Provider:
         )
 
     def list_workers(self, args) -> int:
-        """`gherkai deploy list-workers`——只读（SSM + ECS describe），不碰容器引擎。"""
+        """`gherkai deploy list-workers`——只读（SSM + ECS describe），不碰容器引擎。前缀的取值规则在解析目标之前核（`_prefix_gate`）。"""
         from gherkai_deploy_aws import workers
 
+        blocked = self._prefix_gate(args)
+        if blocked is not None:
+            return blocked
         target = self._resolve_target_or_report(args)
         if target is None:
             return EXIT_PRECONDITION
@@ -820,12 +849,15 @@ class Provider:
         为何占位而不干脆不给这个子命令：不给的话部署方敲了只会得到 argparse 的「invalid choice」，读不出
         「这件事是被想过、押后了」——而它押后的是**回收策略**（ECR untagged 层、不再使用的 variant），不是忘了
         （属 ADR 0038 重议闸门）。
-        出路里给的 list-workers 带这条命令解析出的定位的一段，所以先输出「尚未提供」两句、再解析目标：本机 AWS 配置有错
-        （如 profile 不存在）时，「尚未提供」照样先说清，出路换成解析目标失败的那一句。
+        出路里给的 list-workers 带这条命令解析出的定位的一段，所以先输出「尚未提供」两句、再核前缀与解析目标：前缀不合取值规则
+        （`_prefix_gate`）或本机 AWS 配置有错（如 profile 不存在）时，「尚未提供」照样先说清，出路换成前缀不合规则或解析目标失败的那一句，
+        不拿不合规则的前缀拼 list-workers 命令。
         """
         from gherkai_deploy_aws import workers
 
         print(DELETE_WORKER_PLACEHOLDER, file=sys.stderr)
+        if self._prefix_gate(args) is not None:
+            return EXIT_PRECONDITION
         target = self._resolve_target_or_report(args)
         if target is not None:
             print(DELETE_WORKER_OUTLET.format(list_workers=workers.deploy_command(target, "list-workers", provider=args.provider)),
@@ -1051,14 +1083,23 @@ class Provider:
     @staticmethod
     def _read_stack_exists(target) -> bool | None:
         """读一次 stack 在不在（`DescribeStacks`）：deploy 把结果交给 VPC 取值三态与数据版本检查，--diff 交给数据版本检查，各只读这
-        一次（ADR 0037 决策 7「`deploy` 入口的检查」「位置」条）。读不到（凭证/权限/网络）打一句、返回 None，调用点以退出码 2 结束，
-        不抛 traceback：对部署方是「先修凭证」，与 Node 缺失同一类。"""
+        一次（ADR 0037 决策 7「`deploy` 入口的检查」「位置」条）。「不存在」以外的失败打一句、返回 None，调用点以退出码 2 结束，不抛
+        traceback、不改动账户。
+
+        那一句点名读的是哪个 stack、照录原话（ADR 0037 决策 6「VPC 取值持久化比对」条）：认得出是凭证、权限或网络一类的错误时另给一句
+        处置（要 `cloudformation:DescribeStacks` 权限与可用的凭证、region），三类同一句；权限一类按 Device Farm 侧同一份错误码集合认
+        （`devicefarm.is_access_denied`），凭证一类见 `_is_credential_error`，网络一类见 `_is_network_error`。其余错误（不含 does not
+        exist 的 ValidationError、限流、服务端故障等）只照录原话，不猜原因、不给建议：参数校验一类的错误也给这句提示，部署方就会去改
+        策略、配凭证，问题却不在那里。"""
+        from gherkai_runtime import devicefarm
+
         stack = names.stack_name(target.prefix)
         try:
             return _stack_exists(_make_cfn_client(region=target.region, profile=target.profile), stack)
         except Exception as exc:
-            print(f"读不到后端 stack {stack}：{exc}\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。",
-                  file=sys.stderr)
+            recognised = devicefarm.is_access_denied(exc) or _is_credential_error(exc) or _is_network_error(exc)
+            remedy = "\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。" if recognised else ""
+            print(f"读不到后端 stack {stack}：{exc}{remedy}", file=sys.stderr)
             return None
 
     @staticmethod
@@ -1331,6 +1372,29 @@ class Provider:
         return None
 
     # ---- 内部：prefix/region/profile 与版本 ----
+    @staticmethod
+    def _prefix_gate(args) -> int | None:
+        """前缀的取值规则在入口核（ADR 0033「命名」节「prefix 的取值规则」条）：不合规则即往标准错误写一句、返回退出码 2；合规则返回 None。
+
+        用到前缀的部署命令（deploy 连同 --diff、--synth-only，destroy、push-worker、list-workers、delete-worker）在发出任何 AWS 请求
+        之前调它：排在 `_require_vpc`（缺值时的提示要读后端）、解析目标、读 stack、找回或建立 Device Farm 项目与 cdk 之前，被拒的前缀
+        不会先在账户里留下 `{prefix}devices` 项目。`--bootstrap` 不用前缀，不调它。判定与说明都是命名真源那一处（`names.validate_prefix`），
+        这里只在前面写出这个值取自哪一层。前缀经 `compose.resolve_prefix` 取得，与解析目标（`_resolve_target`）用的是同一处取值顺序：
+        `--prefix`、环境变量 AWS_RESOURCE_PREFIX、缺省，空值落到下一层；部署命令不读项目配置文件（ADR 0053 决策 1），不给那一层。
+        惰性 import：`--help` 不该为此拉起 core。
+        """
+        from gherkai_runtime import compose
+
+        prefix, source = compose.resolve_prefix(getattr(args, "prefix", None))
+        try:
+            names.validate_prefix(prefix)
+        except ValueError as exc:
+            origin = {compose.PrefixSource.OPTION: "--prefix",
+                      compose.PrefixSource.ENVIRONMENT: "环境变量 AWS_RESOURCE_PREFIX"}.get(source, f"缺省值 {names.DEFAULT_PREFIX}")
+            print(f"{origin} 给出的{exc}", file=sys.stderr)
+            return EXIT_PRECONDITION
+        return None
+
     @staticmethod
     def _resolve_target(args):
         """prefix / region / profile 在选项、环境变量、默认值三层走与产品本体**同一条解析链**

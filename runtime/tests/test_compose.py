@@ -1848,6 +1848,38 @@ def test_resolve_cloud_target_default_prefix_when_nothing_given(monkeypatch):
         exit_observer_lambda="gherkai-exit-observer")
 
 
+@pytest.mark.parametrize("flag, env, config, expected", [
+    ("prod-", "stage-", "team-", ("prod-", "OPTION")),
+    (None, "stage-", "team-", ("stage-", "ENVIRONMENT")),
+    (None, None, "team-", ("team-", "CONFIG_FILE")),
+    (None, None, None, ("gherkai-", "DEFAULT")),
+    # 空字符串与没有给同样处理，落到下一层（空值怎样处理不在 ADR 0033 的取值规则之内）
+    ("", "", "team-", ("team-", "CONFIG_FILE")),
+    ("", None, "", ("gherkai-", "DEFAULT")),
+], ids=["flag", "env", "config", "default", "empty-flag-and-env", "all-empty"])
+def test_resolve_prefix_takes_the_first_layer_that_gives_a_value_and_names_it(monkeypatch, flag, env, config, expected):
+    """部署前缀的取值顺序只在 `resolve_prefix` 一处：flag > AWS_RESOURCE_PREFIX > 配置文件 > 缺省，连同取自哪一层（ADR 0053 决策 2）。
+    只解析、不核取值规则：不合规则的值原样交回，由入口检查。"""
+    if env is None:
+        monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
+    else:
+        monkeypatch.setenv("AWS_RESOURCE_PREFIX", env)
+    value, source = expected
+    assert typed(compose.resolve_prefix(flag, config_prefix=config)) == typed((value, compose.PrefixSource[source]))
+
+
+def test_resolve_prefix_hands_back_a_value_against_the_rule_unchanged(monkeypatch):
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
+    assert typed(compose.resolve_prefix("Prod_", config_prefix=None)) == typed(("Prod_", compose.PrefixSource.OPTION))
+
+
+def test_resolve_cloud_target_takes_its_prefix_from_resolve_prefix(monkeypatch):
+    # resolve_cloud_target 与入口检查判的是同一个解析值：前缀取自 resolve_prefix 给出的那一层（这里是配置文件层）
+    monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
+    monkeypatch.setenv("AWS_REGION", "eu-west-1")
+    assert compose.resolve_cloud_target(prefix="", config_prefix="team-") == _cloud_target("team-", "eu-west-1", None)
+
+
 def test_is_botocore_error_classifies():
     from botocore.exceptions import ClientError
 

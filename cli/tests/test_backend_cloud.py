@@ -180,18 +180,6 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err
     return fake_s3, made, preflight_calls
 
 
-def _definition(table, s3=None) -> dict:
-    """从假句柄的写入里取回提交记录（ADR 0030 决定六「云端提交记录」条）：头（META item）的 meta_json，给了假 S3 client 时再按头里
-    的 jobs_ref 取回那次 put_object 写下的 jobs 对象、放回 `jobs` 键，即整份运行定义。只看头部字段的用例不必给 s3。"""
-    metas = [it for it in table.puts if it.get("item_type") == "META"]
-    assert metas, "没有写 META item（definition 未落库）"
-    d = json.loads(metas[-1]["meta_json"])
-    if s3 is not None:
-        [body] = [kw["Body"] for kw in s3.puts if metas[-1]["jobs_ref"] == f"s3://{kw['Bucket']}/{kw['Key']}"]
-        d["jobs"] = json.loads(body)
-    return d
-
-
 def _clear_resource_env(monkeypatch) -> None:
     monkeypatch.delenv("AWS_RESOURCE_PREFIX", raising=False)
 
@@ -2656,6 +2644,144 @@ def test_local_report_dir_named_like_a_reserved_prefix_is_a_path_and_not_checked
     monkeypatch.chdir(tmp_path)
     got = cli_exit(["status", "r1", "--report-dir", "definitions"])
     assert got == Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")
+
+
+# ---- 部署前缀的取值规则（ADR 0033「命名」节「prefix 的取值规则」条）：运行侧的云端命令在入口核，先于任何 AWS 请求 ----
+
+# 用到部署前缀的云端命令；各带 --region，入口检查缺席时命令会走到读数据版本、真的发出 AWS 请求
+_DEPLOYMENT_PREFIX_ARGV = {
+    "submit": lambda tmp_path: ["submit", str(_write_feature(tmp_path)), "--backend", "cloud", "--region", "us-east-1"],
+    "status": lambda tmp_path: ["status", "r1", "--backend", "cloud", "--region", "us-east-1"],
+    "status --wait": lambda tmp_path: ["status", "r1", "--backend", "cloud", "--region", "us-east-1", "--wait"],
+    "explain": lambda tmp_path: ["explain", "r1", "--backend", "cloud", "--region", "us-east-1"],
+    "settle-runs": lambda tmp_path: ["settle-runs", "--backend", "cloud", "--region", "us-east-1"],
+    "settle-runs run_id": lambda tmp_path: ["settle-runs", "r1", "--backend", "cloud", "--region", "us-east-1"],
+    "list-runs": lambda tmp_path: ["list-runs", "--backend", "cloud", "--region", "us-east-1"],
+    "doctor": lambda tmp_path: ["doctor", "--backend", "cloud", "--region", "us-east-1", "--json"],
+}
+
+
+def _give_prefixes(given, tmp_path: Path, monkeypatch) -> tuple[list[str], str]:
+    """把前缀放进取值顺序的各层（`given` 是 (层, 值) 的序列；层是命令行选项、环境变量 AWS_RESOURCE_PREFIX、当前目录 gherkai.toml 的
+    [cloud] prefix 三者之一）：返回要追加到命令行的参数，与说明里点名第一层的写法。"""
+    extra: list[str] = []
+    origins: list[str] = []
+    for layer, value in given:
+        if layer == "flag":
+            extra += ["--prefix", value]
+            origins.append("--prefix")
+        elif layer == "env":
+            monkeypatch.setenv("AWS_RESOURCE_PREFIX", value)
+            origins.append("环境变量 AWS_RESOURCE_PREFIX")
+        else:
+            monkeypatch.chdir(tmp_path)
+            (tmp_path / "gherkai.toml").write_text(f"[cloud]\nprefix = '{value}'\n", encoding="utf-8")
+            origins.append(f"配置文件 {(tmp_path / 'gherkai.toml').resolve()} 的 [cloud] prefix")
+    return extra, origins[0]
+
+
+# 判定对下面几个不合规则的前缀给出的整句（判定与它的措辞只在 `names.validate_prefix` 一处，各种输入的整句由
+# runtime/tests/test_names_prefix.py 守）：命令在它前面点名这个前缀取自哪一层、后面接怎么办
+_PREFIX_RULE = "前缀只许小写字母、数字与连字符，至多 47 个字符。"
+_PREFIX_RULE_SAYS = {
+    "Prod-": f"前缀 'Prod-' 含不允许的字符 'P'。{_PREFIX_RULE}",
+    "my_env-": f"前缀 'my_env-' 含不允许的字符 '_'。{_PREFIX_RULE}",
+    "x" * 48: (f"前缀 '{'x' * 48}' 有 48 个字符，超过上限 47：部署要建的 IAM 角色 '{'x' * 48}timeout-scheduler' 由前缀加固定后缀组成，"
+               f"长度为 65 个字符，AWS 规定 IAM 角色名不能超过 64 个字符。{_PREFIX_RULE}"),
+}
+
+
+# 取值顺序里的三层，从高到低（ADR 0053 决策 2）
+_PREFIX_LAYERS = ("flag", "env", "config")
+# 各层给出的不合规则的前缀：大写、下划线，与只含允许的字符而超过 47 个字符
+_BAD_PREFIX_OF_LAYER = {"flag": "Prod-", "env": "my_env-", "config": "x" * 48}
+# 各层给出的合规则的前缀，含恰好 47 个字符的
+_GOOD_PREFIX_OF_LAYER = {"flag": "vfy-", "env": "stage-2-", "config": "x" * 47}
+# 两层同时给值的各对，高的一层在前：入口核的是解析出的那一个值，被高的一层盖住的值不核。每一对两个方向各有一格（高的一层不合规则而
+# 低的合，与反过来），任一种别的取值顺序、或把各层的值都核一遍，都至少在其中一格得出不同的出口
+_LAYER_PAIRS = [(hi, lo) for i, hi in enumerate(_PREFIX_LAYERS) for lo in _PREFIX_LAYERS[i + 1:]]
+# 前缀不合规则的各格：只在一层给出不合规则的值，与高的一层不合规则、被它盖住的低的一层合规则
+_REJECTED_GIVENS = ([((layer, _BAD_PREFIX_OF_LAYER[layer]),) for layer in _PREFIX_LAYERS]
+                    + [((hi, _BAD_PREFIX_OF_LAYER[hi]), (lo, _GOOD_PREFIX_OF_LAYER[lo])) for hi, lo in _LAYER_PAIRS])
+# 前缀合规则的各格：只在一层给出合规则的值，与高的一层合规则、被它盖住的低的一层不合规则
+_ACCEPTED_GIVENS = ([((layer, _GOOD_PREFIX_OF_LAYER[layer]),) for layer in _PREFIX_LAYERS]
+                    + [((hi, _GOOD_PREFIX_OF_LAYER[hi]), (lo, _BAD_PREFIX_OF_LAYER[lo])) for hi, lo in _LAYER_PAIRS])
+
+
+def _givens_id(given) -> str:
+    return "-over-".join(layer for layer, _value in given)
+
+
+@pytest.mark.parametrize("given", _REJECTED_GIVENS, ids=_givens_id)
+@pytest.mark.parametrize("command", list(_DEPLOYMENT_PREFIX_ARGV))
+def test_cloud_command_with_a_prefix_against_the_rule_exits_2_before_any_aws_request(tmp_path, monkeypatch, command, given):
+    """解析出的前缀不论取自命令行选项、环境变量还是配置文件，不合取值规则时，用到部署前缀的云端命令都在入口以退出码 2 结束：标准输出
+    为空（doctor 的 --json 同样为空、不出检查项），标准错误只有一句，点名这个前缀取自哪一层，接判定给出的说明，再说改用部署时所用的
+    前缀；不发任何 AWS 请求（含云端后端接口版本的比对），status --wait 与 settle-runs 在装中断处理器之前就结束。低的一层另给了合规则
+    的值时照样拒绝：解析出的是高的一层的值。"""
+    def forbidden(*a, **k):
+        raise AssertionError("前缀不合规则时不该装中断处理器")
+
+    monkeypatch.setattr(m._InterruptState, "install", forbidden)
+    value = given[0][1]
+    extra, origin = _give_prefixes(given, tmp_path, monkeypatch)
+    requests = aws_requests(monkeypatch)
+    got = cli_exit([*_DEPLOYMENT_PREFIX_ARGV[command](tmp_path), *extra])
+    assert (got, requests) == (
+        Exit(2, "", f"{origin} 给出的部署前缀不能用：{_PREFIX_RULE_SAYS[value]}请改用部署这套云端后端时所用的前缀后重新执行。\n"), [])
+
+
+def test_doctor_that_checks_the_cloud_because_of_a_prefix_against_the_rule_exits_2_without_rows(monkeypatch):
+    # 只给 --prefix 的 doctor 按查云端处理（ADR 0041 决策四），同一条入口检查：不出检查项、不发 AWS 请求
+    requests = aws_requests(monkeypatch)
+    got = cli_exit(["doctor", "--prefix", "Prod-", "--region", "us-east-1", "--json"])
+    assert (got, requests) == (
+        Exit(2, "", f"--prefix 给出的部署前缀不能用：{_PREFIX_RULE_SAYS['Prod-']}请改用部署这套云端后端时所用的前缀后重新执行。\n"), [])
+
+
+@pytest.mark.parametrize("given", _ACCEPTED_GIVENS, ids=_givens_id)
+@pytest.mark.parametrize("command", [c for c in _DEPLOYMENT_PREFIX_ARGV if c != "doctor"])
+def test_cloud_command_with_a_prefix_that_follows_the_rule_goes_on_with_the_same_prefix(tmp_path, monkeypatch, command, given):
+    # 解析出的前缀合规则（含恰好 47 个字符的）时走过入口检查、到开头的数据版本比对，比对拿到的云端目标用的是入口核过的同一个解析值；
+    # 被它盖住的低的一层不合规则也不拦它。替身记下前缀、以退出码 2 结束且不写字，所以标准输出为空，标准错误只有 submit 在这之前给出的
+    # plan 一行
+    reached: list = []
+    monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda target: (reached.append(target.prefix), 2)[1])
+    extra, _origin = _give_prefixes(given, tmp_path, monkeypatch)
+    got = cli_exit([*_DEPLOYMENT_PREFIX_ARGV[command](tmp_path), *extra])
+    before = "plan: 1 job(s)  (default_engine=novaact)\n" if command == "submit" else ""
+    assert (got, reached) == (Exit(2, "", before), [given[0][1]])
+
+
+# 本机后端下用到部署前缀的各条命令（不给 --backend，缺省即本机）与它照常给出的出口：报告目录是空的；submit 给出一个不存在的 steps 目录，
+# 在 plan 之后、起后台推进进程之前结束
+_LOCAL_ARGV_AND_EXIT = {
+    "status": (lambda tmp_path: ["status", "r1", "--report-dir", "reports"],
+               lambda tmp_path: Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")),
+    "explain": (lambda tmp_path: ["explain", "r1", "--report-dir", "reports"],
+                lambda tmp_path: Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")),
+    "settle-runs run_id": (lambda tmp_path: ["settle-runs", "r1", "--report-dir", "reports"],
+                           lambda tmp_path: Exit(2, "", "未找到 run：r1（--report-dir 是否与产生这个 run 的 run 或 submit 一致？）\n")),
+    "list-runs": (lambda tmp_path: ["list-runs", "--report-dir", "reports"],
+                  lambda tmp_path: Exit(0, f"本机后端的报告目录 {(tmp_path / 'reports').resolve()} 不存在，这里还没有 run。"
+                                           "请核对 --report-dir 是否与执行 run 或 submit 时所用的一致。\n", "")),
+    "submit": (lambda tmp_path: ["submit", str(_write_feature(tmp_path)), "--report-dir", "reports", "--steps-dir", "nope"],
+               lambda tmp_path: Exit(2, "", "plan: 1 job(s)  (default_engine=novaact)\n--steps-dir='nope' 不是目录：其中的确定性 step "
+                                            "一条都加载不了。静默跳过等于把这些 step 悄悄换成 AI 判定（可能假绿），故拒绝运行\n")),
+}
+
+
+@pytest.mark.parametrize("layer", _PREFIX_LAYERS)
+@pytest.mark.parametrize("command", list(_LOCAL_ARGV_AND_EXIT))
+def test_local_backend_commands_do_not_check_the_deployment_prefix(tmp_path, monkeypatch, command, layer):
+    # 本机后端的命令不用部署前缀：命令行的 --prefix、环境变量与配置文件 [cloud] 节里不合规则的前缀都不拦它（[cloud] 节在本机后端下不
+    # 生效），命令照常查本机的报告目录，不发 AWS 请求。查本机的 doctor 见 test_doctor_sides.py（给了 --prefix 的 doctor 查云端）
+    monkeypatch.chdir(tmp_path)
+    argv, expected = _LOCAL_ARGV_AND_EXIT[command]
+    extra, _origin = _give_prefixes(((layer, _BAD_PREFIX_OF_LAYER[layer]),), tmp_path, monkeypatch)
+    requests = aws_requests(monkeypatch)
+    got = cli_exit([*argv(tmp_path), *extra])
+    assert (got, requests) == (expected(tmp_path), [])
 
 
 # ---- 不带 --wait 的云端 status 的期限提示（ADR 0041 决策七「人读形态」）：与本机同一句、同一个判断 ----

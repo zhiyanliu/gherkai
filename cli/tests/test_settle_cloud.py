@@ -1573,10 +1573,10 @@ def test_cloud_explain_reads_the_jobs_object_and_lists_the_jobs_a_settle_ended(c
                      "shortcircuited": False, "duration_ms": None, "report_refs": [], "record_missing": True, "record_source": None,
                      "evidence": None, "evidence_missing": "no_ref"}]}]}
 
-    # 认领过的 a 要补取；这个后端没有 events 表，原因写进 aborted_hint。没有认领时刻的 b 不补取
-    recovery = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：云端事件流记录读取失败（events 表 gherkai-events 不可达或缺读权限）："
-                "An error occurred (ResourceNotFoundException) when calling the Query operation: Requested resource not found。"
-                "排除网络、凭证与权限问题之后重新执行 explain")
+    # 认领过的 a 要补取；这个后端没有 events 表，服务回答找不到它：原因只说没有找到这张表与它由前缀拼出的名字，不叫人查网络、凭证与
+    # 权限，也不带重新执行（a 是桌面 job，不接设备控制台那一句）。没有认领时刻的 b 不补取
+    recovery = ("无法从事件流补取本 job 已执行 step 的记录、证据与会话记录：云端没有找到用 --prefix='gherkai-' 拼出的 events 表 "
+                "gherkai-events")
     a_message = "这个 run 已超过允许运行的时间，job 没有结果（已记为已结束）"
     b_message = "这个 run 已超过允许运行的时间，job 没有启动（已记为已结束）"
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": R5, "status": "aborted", "scopes": [

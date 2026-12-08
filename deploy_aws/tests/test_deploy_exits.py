@@ -120,10 +120,11 @@ def _seed_novaact() -> str:
     return _seed()["novaact"]
 
 
-def _pushed(revision: str) -> str:
-    """push-worker 推送成功时的整份标准输出（没有设默认指针、也没有可清理的 revision）。"""
-    return (f"\n✓ novaact / variant login\n  tag       login\n  digest    {DIGEST}\n  revision  {revision}\n"
-            "提交时用 --worker-variant login\n")
+def _pushed(revision: str) -> Exit:
+    """push-worker 推送成功时的整份出口（没有设默认指针、也没有可清理的 revision）：标准输出是点名引擎、variant、tag、digest 与 revision
+    的那一块，标准错误是给读者的下一步那一句。"""
+    return Exit(0, f"\n✓ novaact / variant login\n  tag       login\n  digest    {DIGEST}\n  revision  {revision}\n",
+                "提交时用 --worker-variant login\n")
 
 
 PUSH = ["deploy", "push-worker", "acme:img", "--engine", "novaact", "--variant", "login", *WHERE]
@@ -195,15 +196,15 @@ _DEV_SKIP = (f"警告：CLI 版本 {_DEV} 不是纯发行版（含 .dev/.post/�
              "`--worker-variant base`，或推那个同名 variant）。\n")
 
 
-@pytest.mark.parametrize("writes, code, out, params", [
-    (True, 0, f"{_DEV_SKIP}已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n各 variant 的 worker 运行配置已是最新，无需更新\n",
-     {"/dx-backend/data-versions": json.dumps(dv.local_data_versions(), separators=(",", ":")), "/dx-backend/version": _DEV}),
-    (False, 1, None, {}),
+@pytest.mark.parametrize("writes, code, out, said, params", [
+    (True, 0, "已保留默认 worker 镜像 variant `base`（部署不改动已有的默认设置）\n各 variant 的 worker 运行配置已是最新，无需更新\n",
+     _DEV_SKIP, {"/dx-backend/data-versions": json.dumps(dv.local_data_versions(), separators=(",", ":")), "/dx-backend/version": _DEV}),
+    (False, 1, "", None, {}),
 ], ids=["writes_params", "no_writes"])
-def test_writes_params_puts_the_stamp_and_the_data_versions_after_a_successful_deploy(writes, code, out, params):
+def test_writes_params_puts_the_stamp_and_the_data_versions_after_a_successful_deploy(writes, code, out, said, params):
     """`writes_params` 为真时，以 0 结束的 `deploy` 像 stack 那样写下版本戳与数据版本参数（数据版本按 stack 的写法：本机三个值、键按
-    约定的次序、不带空白），cdk 之后的各步重读数据版本比得上、照常做完（开发版本跳过基础镜像同步）；为假时什么都不写，各步开头的重读
-    读不到数据版本、以 1 结束。前缀下的参数读回整份。"""
+    约定的次序、不带空白），cdk 之后的各步重读数据版本比得上、照常做完（开发版本跳过基础镜像同步，那一句警告在标准错误上）；为假时
+    什么都不写，各步开头的重读读不到数据版本、以 1 结束，说明在标准错误上、标准输出为空。前缀下的参数读回整份。"""
     rig = DeployRig(release=_DEV, cdk=Cdk(0, writes_params=writes))
     with mock_aws():
         templates = _seed(engines=("novaact", "midscene"), data_versions=False)
@@ -211,15 +212,15 @@ def test_writes_params_puts_the_stamp_and_the_data_versions_after_a_successful_d
         ssm.put_parameter(Name="/dx-backend/worker-default", Value="base", Type="String")
         got = rig.run(["deploy", "--vpc", "new", *WHERE])
         stored = ssm.get_parameters_by_path(Path="/dx-backend/", Recursive=True)["Parameters"]
-    if out is None:
+    if said is None:
         local = dv.local_data_versions()
-        out = ("本次部署的 stack 已生效，在区域 us-east-1 的 /dx-backend/data-versions 读不到后端现在记下的数据版本："
+        said = ("本次部署的 stack 已生效，在区域 us-east-1 的 /dx-backend/data-versions 读不到后端现在记下的数据版本："
                f"run 记录格式版本 后端未记下 · 本次 {local['run_record_format']}；"
                f"worker 协议版本 后端未记下 · 本次 {local['worker_protocol']}；"
                f"云端后端接口版本 后端未记下 · 本次 {local['backend_interface']}"
                f"（后端没有记下发行版本，本次是 gherkai {_DEV}）。本次没有同步基础镜像、没有初始化默认指针、没有重派生既有变体。"
                "数据版本相同的两方才能一起使用。\n")
-    assert got == Exit(code, out, f"沿用 Device Farm 里已有的同名项目 dx-devices：{DEVICE_FARM_PROJECT}\n")
+    assert got == Exit(code, out, f"沿用 Device Farm 里已有的同名项目 dx-devices：{DEVICE_FARM_PROJECT}\n{said}")
     assert {p["Name"]: p["Value"] for p in stored} == {
         "/dx-backend/worker-default": "base", "/dx-backend/worker-template/novaact": templates["novaact"],
         "/dx-backend/worker-template/midscene": templates["midscene"], **params}
@@ -267,7 +268,7 @@ def test_the_container_engine_object_is_the_given_one_and_the_name_it_was_built_
         template = _seed_novaact()
         got = rig.run(PUSH)
     revision = template.rpartition(":")[0] + ":2"
-    assert got == Exit(0, _pushed(revision), "")
+    assert got == _pushed(revision)
     assert engine.calls == [("probe",), ("tag", "acme:img", TARGET), ("inspect", TARGET),
                             ("login", f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com", "AWS"), ("push", TARGET)]
     assert rig.engines_built == ["docker"]
@@ -320,7 +321,7 @@ def test_the_clock_is_the_given_one_or_stops_at_the_fixed_instant(clock, pushed_
         got = rig.run(PUSH)
         record = boto3.client("ssm", region_name=REGION).get_parameter(Name="/dx-backend/worker-variant/novaact/login")
     family = template.rpartition(":")[0]
-    assert got == Exit(0, _pushed(f"{family}:2"), "")
+    assert got == _pushed(f"{family}:2")
     assert json_doc(record["Parameter"]["Value"], end="") == {
         "template_arn": f"{family}:1", "revision_arn": f"{family}:2", "digest": DIGEST, "pushed_at": pushed_at,
         "worker_protocol_version": WORKER_PROTOCOL_VERSION,
@@ -463,7 +464,7 @@ def test_describe_stacks_is_signed_before_it_is_answered(monkeypatch, tmp_path):
         got = rig.run(["deploy", "--vpc", "new", *WHERE])
         seen = list(requests)
     assert got == Exit(2, "", (
-        "读不到后端 stack BackendStack-dx：Unable to locate credentials\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证/region。\n"))
+        "读不到后端 stack BackendStack-dx：Unable to locate credentials\n需要 cloudformation:DescribeStacks 权限，以及可用的凭证与 region。\n"))
     assert (seen, rig.device_farm.calls) == ([AwsRequest("cloudformation", "DescribeStacks", {"StackName": "BackendStack-dx"})], [])
 
 
@@ -484,7 +485,7 @@ def test_any_other_cloudformation_operation_fails_the_test():
 
 def test_shells_take_the_place_of_the_clients_make_aws_builds_and_the_asked_target_is_recorded():
     """`shells` 里的壳换进 `workers.make_aws` 建出的那一组，裸的 client 用生产建的；`aws_built` 记下被要的 (region, profile)。这里的壳
-    让读数据版本参数失败：list-workers 以 2 结束、说明是读取失败的那一句。"""
+    让读数据版本参数失败：list-workers 以 2 结束、说明是读取失败的那一句，在标准错误上。"""
     from botocore.exceptions import ClientError
 
     from gherkai_deploy_aws import workers
@@ -507,9 +508,9 @@ def test_shells_take_the_place_of_the_clients_make_aws_builds_and_the_asked_targ
             "ssm": shell, "ecr": None, "ddb": None}
         rig = DeployRig(release="1.4.0", shells={"ssm": shell})
         got = rig.run(["deploy", "list-workers", *WHERE])
-    assert got == Exit(2, (
+    assert got == Exit(2, "", (
         f"在区域 {REGION} 读取 /dx-backend/data-versions（这个后端记下的数据版本）失败：An error occurred (AccessDeniedException) when "
-        "calling the GetParameter operation: no。请核对前缀、凭证、权限与区域后重新执行。\n"), "")
+        "calling the GetParameter operation: no。请核对前缀、凭证、权限与区域后重新执行。\n"))
     assert rig.aws_built == [(REGION, None)]
 
 
