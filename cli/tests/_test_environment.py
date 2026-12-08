@@ -3,25 +3,26 @@
 下面几个夹具让用例的结论不随执行测试的那台机器而变，也不随测试进程是怎样被启动的而变：AWS 的凭证、配置文件、端点、实例元数据与
 region（全部 `AWS_` 开头的环境变量）；命令行工具、core、runtime、部署 provider 与 Nova Act worker 读的别的环境变量（项目配置文件、
 隧道令牌、steps 目录、引擎的拉起命令、容器引擎的选择、设备与 Device Farm 的设置、worker 的事件通道与产物落点……，清单是
-`PRODUCTION_SETTINGS`）；标准库在执行时读、改变输出的环境变量（终端尺寸、解释器输出的颜色、asyncio 的调试，`LIBRARY_SETTINGS`）与
-解释器启动时读、改变子进程写出的内容或结束方式的环境变量（`INTERPRETER_SETTINGS`）；人读渲染的颜色与宽度；SIGINT 的处置。没有摆
-moto 的请求发不到真实的端点；用例留下的日志状态、生产代码模块级的缓存与状态（含 Nova Act worker 的停止状态）与 boto3 的缺省会话也不
-带到下一条用例。同一个命令行入口（`_exits.cli_exit`、`deploy_aws/tests/_deploy_exits.py` 的 `DeployRig.run`）在各包的测试目录下拿到
-的环境因此相同。
+`PRODUCTION_SETTINGS`）与部署的 CDK 环境查询缓存的位置（`CACHE_FIXED`，每条用例各有自己的一处）；标准库在执行时读、改变输出的环境
+变量（终端尺寸、解释器输出的颜色、asyncio 的调试，`LIBRARY_SETTINGS`），解释器启动时读、改变子进程写出的内容或结束方式的环境变量
+（`INTERPRETER_SETTINGS`），与选定 locale 的环境变量（`LOCALE_SETTINGS`，继承测试进程环境的子进程因此在缺省 locale 下执行）；人读
+渲染的颜色与宽度；SIGINT 的处置。没有摆 moto 的请求发不到真实的端点；用例留下的日志状态、生产代码模块级的缓存与状态（含 Nova Act
+worker 的停止状态）与 boto3 的缺省会话也不带到下一条用例。同一个命令行入口（`_exits.cli_exit`、`deploy_aws/tests/_deploy_exits.py` 的
+`DeployRig.run`）在各包的测试目录下拿到的环境因此相同。
 
 `PRODUCTION_SETTINGS` 与这五个包读的环境变量逐项对得上：`test_exits.py` 按语法树扫它们（部署 provider 的 Lambda 除外：它的环境由部署
-给出）读环境变量的位置，扫出的每个名字都要么在这里去掉或固定（`PRODUCTION_SETTINGS`、`AWS_FIXED`、`LIBRARY_SETTINGS`、
-`INTERPRETER_SETTINGS`；名字里带 `*` 的一项是模式，与它相配的名字都算，`AWS_FIXED` 里的 `AWS_*` 即全部 `AWS_` 开头的变量）、要么在
-`ENVIRONMENT_KEPT` 里写明不去掉的理由，`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项也都是它们读的。扫描按名字认 `os.environ`
-与 `os.getenv` 上的读取；把 `os.environ` 当参数交给别的函数、在那里按名字读的，名字扫不出，靠 `test_exits.py` 的
-`_ENV_READ_INDIRECTLY` 在交出的那一处写下：那个函数新读一个变量时护栏照不出，登记要跟着改。
+给出）读环境变量的位置，扫出的每个名字都要么在这里去掉或固定（`PRODUCTION_SETTINGS`、`AWS_FIXED`、`CACHE_FIXED`、`LIBRARY_SETTINGS`、
+`INTERPRETER_SETTINGS`、`LOCALE_SETTINGS`；名字里带 `*` 的一项是模式，与它相配的名字都算，`AWS_FIXED` 里的 `AWS_*` 即全部 `AWS_`
+开头的变量）、要么在 `ENVIRONMENT_KEPT` 里写明不去掉的理由，`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项也都是它们读的。扫描
+按名字认 `os.environ` 与 `os.getenv` 上的读取；把 `os.environ` 当参数交给别的函数、在那里按名字读的，名字扫不出，靠 `test_exits.py`
+的 `_ENV_READ_INDIRECTLY` 在交出的那一处写下：那个函数新读一个变量时护栏照不出，登记要跟着改。
 
 不在保证之内的：
-- 解释器启动时读的设置（`INTERPRETER_SETTINGS`，如 PYTHONWARNINGS、PYTHONDEVMODE、PYTHONIOENCODING）在测试进程启动时就已生效：每条
-  用例开始之前去掉环境变量，改变不了测试进程自己的警告过滤、开发模式与标准流的编码和缓冲，执行测试的 shell 里设了它们时，在测试进程
-  里执行的用例结论可能随之而变（`_exits` 的各执行入口在执行期间把警告过滤复原成真实进程的缺省，这一项不受影响）。去掉之后，测试进程
-  起的、继承它的环境的子进程（生产代码起的 worker 与后台进程，用例把 `os.environ` 交给的子进程）不再带上它们；经 `_exits.worker_env`
-  起的子进程本来就只带那里列出的几项。
+- 解释器启动时读的设置（`INTERPRETER_SETTINGS`，如 PYTHONWARNINGS、PYTHONDEVMODE、PYTHONIOENCODING）与 locale（`LOCALE_SETTINGS`）
+  在测试进程启动时就已生效：每条用例开始之前去掉环境变量，改变不了测试进程自己的警告过滤、开发模式、标准流的编码和缓冲与 locale，
+  执行测试的 shell 里设了它们时，在测试进程里执行的用例结论可能随之而变（`_exits` 的各执行入口在执行期间把警告过滤复原成真实进程的
+  缺省，这一项不受影响）。去掉之后，测试进程起的、继承它的环境的子进程（生产代码起的 worker 与后台进程，用例把 `os.environ` 交给的
+  子进程）不再带上它们，在缺省 locale 下执行；经 `_exits.worker_env` 起的子进程本来就只带那里列出的几项，其中没有 locale 的变量。
 - Nova Act worker 在模块导入时读的环境变量（region、模型、单个 act 的上限、grace 余量、会话 Stop 的预算）在导入时就定成模块常量。
   engines/novaact 的 `conftest.py` 在去掉宿主设置的环境里导入 worker 模块（`host_settings_removed`），收集到的常量因此是缺省值；只
   执行别的测试目录、在那里第一次导入 worker 模块时不经这一步。
@@ -47,8 +48,9 @@ moto 的请求发不到真实的端点；用例留下的日志状态、生产代
 - `_no_requests_to_real_endpoints`：请求到达 botocore 真实的 HTTP 会话时不发出，用例失败，说明点名服务与操作（见
   `real_endpoints_refused`）。摆了假凭证（core 的自动夹具给每条用例都摆上，别的包里摆假凭证的夹具同样）而漏摆 moto 的请求取得到
   凭证，靠这一项拦在发出之前。带 `integration` 标记的用例不装。
-- `_no_settings_from_the_environment`：去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS` 与 `INTERPRETER_SETTINGS` 里的环境变量（名字里
-  带 `*` 的一项去掉与它相配的每一个）。用例自己要的照旧自己设。
+- `_no_settings_from_the_environment`：去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS` 与 `LOCALE_SETTINGS`
+  里的环境变量（名字里带 `*` 的一项去掉与它相配的每一个），XDG_CACHE_HOME（`CACHE_FIXED`）设成这条用例自己的、开始时不存在的目录。
+  用例自己要的照旧自己设。
 - `_presentation_is_environment_independent`：人读渲染固定关色、表格不按终端取宽（这个包的测试环境里没有命令行的渲染层时什么也不做）。
 - `_logging_state_is_restored`：用例结束之后各 logger（含根）的处理器、级别、`propagate` 与 `disabled` 恢复成用例开始之前的样子，
   用例期间新建的 logger 恢复成缺省；名字与用例期间新导入的模块相同的新建 logger 保留用例结束时的样子，库在导入时给它布置的状态因此
@@ -73,6 +75,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import fnmatch
+import itertools
 import logging
 import os
 import pprint
@@ -87,12 +90,12 @@ import pytest
 # 哪些是测试框架的处理器、有哪些 logger，与各执行入口按同一份认；比较对象的几种类型与折行的格的折法，失败说明按它们的比法走
 from _exits import FoldedCell, _is_test_log_handler, _JsonLines, _JsonValue, _loggers, _Matching, _refold, _Typed, _unwrapped
 
-__all__ = ["AWS_FIXED", "ENVIRONMENT_KEPT", "FIXTURES", "HOOKS", "INTERPRETER_SETTINGS", "LIBRARY_SETTINGS", "PRODUCTION_SETTINGS",
-           "ClosingLockHolder", "RealEndpointRequest", "_empty_aws_file", "_interrupt_is_the_interpreter_default",
-           "_logging_state_is_restored", "_module_caches_are_cleared", "_no_real_aws_credentials", "_no_requests_to_real_endpoints",
-           "_no_settings_from_the_environment", "_presentation_is_environment_independent", "first_difference_explained",
-           "host_settings_removed", "logging_state_restored", "module_caches_cleared", "pytest_assertrepr_compare",
-           "real_endpoints_refused"]
+__all__ = ["AWS_FIXED", "CACHE_FIXED", "ENVIRONMENT_KEPT", "FIXTURES", "HOOKS", "INTERPRETER_SETTINGS", "LIBRARY_SETTINGS",
+           "LOCALE_SETTINGS", "PRODUCTION_SETTINGS", "ClosingLockHolder", "RealEndpointRequest", "_empty_aws_file",
+           "_interrupt_is_the_interpreter_default", "_logging_state_is_restored", "_module_caches_are_cleared", "_no_real_aws_credentials",
+           "_no_requests_to_real_endpoints", "_no_settings_from_the_environment", "_presentation_is_environment_independent",
+           "first_difference_explained", "host_settings_removed", "logging_state_restored", "module_caches_cleared",
+           "pytest_assertrepr_compare", "real_endpoints_refused"]
 
 # 各包 conftest 导入、harness 复制的夹具名
 FIXTURES = ("_empty_aws_file", "_interrupt_is_the_interpreter_default", "_logging_state_is_restored", "_module_caches_are_cleared",
@@ -104,8 +107,8 @@ HOOKS = ("pytest_assertrepr_compare",)
 # `_no_real_aws_credentials` 去掉或设下的环境变量：它去掉的全部 `AWS_` 开头的变量（模式），与它设下的几项
 AWS_FIXED = ("AWS_*", "AWS_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "BOTO_CONFIG", "AWS_EC2_METADATA_DISABLED")
 
-# 生产代码读的、`_no_settings_from_the_environment` 在每条用例开始之前去掉的环境变量（AWS 的凭证与 region 归 `_no_real_aws_credentials`）。
-# 带 `*` 的一项是名字的模式，去掉与它相配的每一个
+# 生产代码读的、`_no_settings_from_the_environment` 在每条用例开始之前去掉的环境变量（AWS 的凭证与 region 归 `_no_real_aws_credentials`，
+# CDK 环境查询缓存的位置见 `CACHE_FIXED`）。带 `*` 的一项是名字的模式，去掉与它相配的每一个
 PRODUCTION_SETTINGS = (
     "GHERKAI_CONFIG",                     # 项目配置文件
     "NGROK_AUTHTOKEN",                    # 隧道令牌
@@ -117,7 +120,6 @@ PRODUCTION_SETTINGS = (
     "GHERKAI_CONTAINER_ENGINE",           # 部署用的容器引擎
     "GHERKAI_LAMBDA_ASSET_DIR",           # 合成 stack 时 Lambda 代码包的目录
     "CDK_DEFAULT_ACCOUNT", "CDK_DEFAULT_REGION",      # cdk 交给 stack 应用的账号与 region
-    "XDG_CACHE_HOME",                     # 部署的 CDK 环境查询缓存的位置
     "NO_COLOR", "FORCE_COLOR", "TERM",    # 颜色的判定：worker 日志转发直接按它们判定，不经人读渲染的替身
     # Nova Act worker 读的（组合根注入或使用方设的）
     "RUN_ID", "SCOPE_ID",                 # 本次运行与 scope 的标识
@@ -149,8 +151,21 @@ INTERPRETER_SETTINGS = (
     "PYTHONINTMAXSTRDIGITS",                                          # 整数与字符串互转的位数上限
 )
 
+# 选定 locale（字符编码、消息的语言、排序、数字与时刻的格式）的环境变量，`_no_settings_from_the_environment` 同样在每条用例开始之前
+# 去掉：继承测试进程环境的子进程因此在缺省 locale（C）下执行，Python 子进程的标准输入与标准输出是 UTF-8、错误处置是 surrogateescape，
+# 不随宿主设的 locale 而变（宿主设 en_US.UTF-8 时是 strict，设 C.UTF-8 时是 surrogateescape）。测试进程自己的 locale 在启动时就已定下，
+# 不随之改变（见模块头「不在保证之内的」）
+LOCALE_SETTINGS = ("LANG", "LANGUAGE", "LC_*")
+
+# 生产代码读的、`_no_settings_from_the_environment` 在每条用例开始之前设成这条用例自己的位置的环境变量：部署的 CDK 环境查询缓存的根目录
+# 指向 pytest 临时目录之下、每条用例各一个、开始时不存在的目录（不预先建出，生产代码写缓存时自己建），用例因此不读也不写使用者家目录
+# 或宿主另指的目录里的缓存，前后两条用例也互不相见
+CACHE_FIXED = ("XDG_CACHE_HOME",)
+
 # 生产代码读、却有理由不去掉的环境变量：{名字: 理由}。现在没有：扫出的每一个都在上面几张清单里
 ENVIRONMENT_KEPT: dict[str, str] = {}
+
+_CASE_NUMBERS = itertools.count(1)   # 每条用例的缓存目录名：这次会话里第几条用例
 
 
 def _set_names(patterns, environ=None) -> list[str]:
@@ -160,15 +175,17 @@ def _set_names(patterns, environ=None) -> list[str]:
 
 
 def _take_away_settings(monkeypatch) -> None:
-    """经 monkeypatch 去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS` 与 `INTERPRETER_SETTINGS` 里设了的每一个变量。"""
-    for name in _set_names((*PRODUCTION_SETTINGS, *LIBRARY_SETTINGS, *INTERPRETER_SETTINGS)):
+    """经 monkeypatch 去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS`、`LOCALE_SETTINGS` 与 `CACHE_FIXED` 里设了的
+    每一个变量。"""
+    for name in _set_names((*PRODUCTION_SETTINGS, *LIBRARY_SETTINGS, *INTERPRETER_SETTINGS, *LOCALE_SETTINGS, *CACHE_FIXED)):
         monkeypatch.delenv(name)
 
 
 @contextlib.contextmanager
 def host_settings_removed():
     """with 块里，执行测试的机器为测试进程设的、每条用例开始之前会去掉的环境变量都不在：全部 `AWS_` 开头的变量与
-    `_no_settings_from_the_environment` 去掉的各项（AWS_REGION 不像用例里那样另设成 us-east-1）；块结束时原样复原。engines/novaact 的
+    `_no_settings_from_the_environment` 去掉的各项（AWS_REGION 不像用例里那样另设成 us-east-1，XDG_CACHE_HOME 不像用例里那样另设成
+    用例自己的位置）；块结束时原样复原。engines/novaact 的
     `conftest.py` 在块里导入 Nova Act worker 的模块：它们在导入时读 region、模型、单个 act 的上限、grace 余量与会话 Stop 的预算，定成
     模块常量，早于每条用例的布置，这样收集到的常量是缺省值、不随宿主而变。复原是因为同一次会话里别的包带 `integration` 标记的用例要用
     宿主的 AWS 设置（五个测试目录的 conftest 在会话开始时一起载入）。
@@ -332,13 +349,16 @@ def _no_requests_to_real_endpoints(request):
 
 
 @pytest.fixture(autouse=True)
-def _no_settings_from_the_environment(monkeypatch):
-    """用例不读执行测试的机器上经环境变量给出的设置：去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS` 与 `INTERPRETER_SETTINGS` 里的
-    每一项（带 `*` 的去掉与它相配的每一个）。设了它们的机器上，逐字断言输出的用例结果会随之变化（项目配置文件另给报告目录与前缀，拉起
-    命令指向别的 worker，令牌、颜色、设备的设置改变说明与分支，worker 的事件通道与产物落点改变事件写到哪里，终端的尺寸改变命令行帮助与
-    --version 的折行，解释器的警告、编码与缓冲设置改变继承这份环境的子进程写出的内容）。要它们的用例自己设；当前目录里的 gherkai.toml
-    由用例按需切到临时目录来避开。"""
+def _no_settings_from_the_environment(monkeypatch, tmp_path_factory):
+    """用例不读执行测试的机器上经环境变量给出的设置：去掉 `PRODUCTION_SETTINGS`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS` 与
+    `LOCALE_SETTINGS` 里的每一项（带 `*` 的去掉与它相配的每一个），再把 `CACHE_FIXED` 的 XDG_CACHE_HOME 设成这条用例自己的位置：
+    pytest 临时目录之下的 `xdg-cache/<这次会话里第几条用例>`，开始时不存在。设了它们的机器上，逐字断言输出的用例结果会随之变化（项目
+    配置文件另给报告目录与前缀，拉起命令指向别的 worker，令牌、颜色、设备的设置改变说明与分支，worker 的事件通道与产物落点改变事件写到
+    哪里，终端的尺寸改变命令行帮助与 --version 的折行，解释器的警告、编码与缓冲设置与 locale 改变继承这份环境的子进程写出的内容）；
+    缓存的位置不固定时，部署命令读到使用者家目录里留下的 CDK 环境查询缓存、执行之后又写回那里。要它们的用例自己设；当前目录里的
+    gherkai.toml 由用例按需切到临时目录来避开。"""
     _take_away_settings(monkeypatch)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.getbasetemp() / "xdg-cache" / str(next(_CASE_NUMBERS))))
 
 
 @pytest.fixture(autouse=True)

@@ -750,7 +750,8 @@ def _host_with_credentials(tmp_path: Path) -> dict[str, str]:
 
 def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]):
     """在仓库的测试装置的副本里（各包的 conftest.py、共用的 _test_environment.py 与它导入的 _exits.py、cli 的 conftest 导入的
-    _fake_worker.py），于 package_tests 这个测试目录下执行一次探针，返回它记下的整份记录（`json_doc` 读出的值）。
+    _fake_worker.py），于 package_tests 这个测试目录下执行一次探针（临时目录的根是 tmp_path/basetemp），返回它记下的整份记录（`json_doc`
+    读出的值）。
 
     探针所在的 pytest 子进程不收输出、以退出码 0 为前提：它的报告带临时目录的路径、耗时与随所装的第三方库而变的弃用警告，不是这里
     要比的出口；出口是探针写下的记录。它以别的退出码结束时 `check=True` 让用例失败。它继承外层的两条流：在 pytest 缺省的捕获方式下，
@@ -765,8 +766,8 @@ def _probed(tmp_path: Path, package_tests: str, env: dict[str, str]):
     probe = mirror / package_tests / "test_probe.py"
     probe.write_text(_PROBE, encoding="utf-8")
     out = tmp_path / f"probe-{package_tests.replace('/', '-')}.json"
-    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(probe)], cwd=mirror,
-                   env={**env, "PROBE_OUT": str(out)}, stdin=subprocess.DEVNULL, check=True, timeout=120)
+    subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--basetemp={tmp_path / 'basetemp'}", str(probe)],
+                   cwd=mirror, env={**env, "PROBE_OUT": str(out)}, stdin=subprocess.DEVNULL, check=True, timeout=120)
     return json_doc(out.read_bytes().decode("utf-8"), end="")
 
 
@@ -777,7 +778,7 @@ def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_re
     Nova Act worker 读的别的设置、终端尺寸、解释器输出的颜色、asyncio 的调试与警告设置：各包的测试目录下，用例开始时看到的都是同一份
     环境：凭证类与端点、SDK 设置的变量都不在，AWS 的配置文件、凭证文件与 BOTO_CONFIG 指向空文件，实例元数据关掉，AWS_REGION 是
     us-east-1、AWS_DEFAULT_REGION 不在（SDK 只读后者，不给 region 时取不到），项目配置文件、隧道令牌、别的设置与标准库、解释器的那几项
-    都不在，凭证链取不到宿主的任何凭证；有命令行渲染层的包关色、表格不按终端取宽；前一条用例留下的 logger 状态复原成缺省（没有处理器、级别不设、向上传播），能力自述的缓存是空的。core 的
+    都不在，CDK 环境查询缓存的位置是这条用例自己的（探针会话临时目录之下的 xdg-cache/2，第二条用例），凭证链取不到宿主的任何凭证；有命令行渲染层的包关色、表格不按终端取宽；前一条用例留下的 logger 状态复原成缺省（没有处理器、级别不设、向上传播），能力自述的缓存是空的。core 的
     测试另由它自己的夹具盖上 moto 用的假凭证（testing）与 AWS_DEFAULT_REGION（us-east-1），这是用例自己摆的输入，不是宿主的设置。"""
     host = _host_with_credentials(tmp_path)
     assert [key for key in _HOST_SETTINGS if key not in host] == []   # 布置的前提：宿主设了列出的每一项
@@ -795,7 +796,8 @@ def test_every_package_gives_its_cases_the_same_environment_on_a_machine_with_re
                 "GHERKAI_WORKER_NOVAACT_CMD": None, "GHERKAI_WORKER_MIDSCENE_CWD": None, "NOVA_ACT_TIMEOUT_S": None,
                 "GHERKAI_ANDROID_DEVICE_ARN": None, "GHERKAI_IOS_DEVICE_ARN": None, "GHERKAI_DEVICE_FARM_PROJECT_ARN": None,
                 "GHERKAI_APP_BUCKET": None, "AWS_RESOURCE_PREFIX": None, "GHERKAI_CONTAINER_ENGINE": None, "GHERKAI_LAMBDA_ASSET_DIR": None,
-                "CDK_DEFAULT_ACCOUNT": None, "CDK_DEFAULT_REGION": None, "XDG_CACHE_HOME": None, "NO_COLOR": None, "FORCE_COLOR": None,
+                "CDK_DEFAULT_ACCOUNT": None, "CDK_DEFAULT_REGION": None,
+                "XDG_CACHE_HOME": str(tmp_path / "basetemp" / "xdg-cache" / "2"), "NO_COLOR": None, "FORCE_COLOR": None,
                 "TERM": None, "EVENTS_FD": None, "EVENTS_DDB_TABLE": None, "GHERKAI_NO_ARTIFACTS": None, "RUN_ID": None, "COLUMNS": None,
                 "LINES": None, "PYTHON_COLORS": None, "PYTHONASYNCIODEBUG": None, "PYTHONWARNINGS": None},
         "files": {"AWS_CONFIG_FILE": "", "AWS_SHARED_CREDENTIALS_FILE": "", "BOTO_CONFIG": ""},

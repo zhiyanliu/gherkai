@@ -65,10 +65,11 @@ export interface WorkerOptions extends ProcessOptions {
   nodeArgs?: string[];
 }
 
-// 起 worker 子进程时从测试进程继承的环境变量：程序的位置、语言与临时目录、node 的选项。其余（AWS 凭证、区域、RUN_ID……）由用例
-// 显式给出，结果不随执行测试的机器上设了什么而变。继承来的 HOME 下若有 ~/.aws，AWS SDK 会从那里读区域、FIPS 设置与凭证，所以
-// workerEnv 另把共享的配置文件与凭证文件指向空设备（NO_SHARED_AWS_FILES）
-const INHERITED_ENV = ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "NODE_OPTIONS"];
+// 起 worker 子进程时从测试进程继承的环境变量：程序的位置、临时目录、node 的选项。其余（AWS 凭证、区域、RUN_ID……）由用例显式给出，
+// 结果不随执行测试的机器上设了什么而变。locale 的变量（LANG、LC_ALL 一类）不继承，子进程在缺省 locale 下执行，与 Python 一侧的
+// worker_env 是同一条规则。继承来的 HOME 下若有 ~/.aws，AWS SDK 会从那里读区域、FIPS 设置与凭证，所以 workerEnv 另把共享的配置文件
+// 与凭证文件指向空设备（NO_SHARED_AWS_FILES）
+const INHERITED_ENV = ["PATH", "HOME", "TMPDIR", "NODE_OPTIONS"];
 
 // AWS SDK 读共享配置文件与凭证文件的位置都指向空设备：测试进程（isolateHostAws）与它起的子进程（workerEnv）都这样设
 const NO_SHARED_AWS_FILES = { AWS_CONFIG_FILE: os.devNull, AWS_SHARED_CREDENTIALS_FILE: os.devNull };

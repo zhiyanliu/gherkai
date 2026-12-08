@@ -1705,26 +1705,26 @@ def test_process_exit_raises_when_the_process_runs_past_the_timeout():
 
 # 执行测试的机器上设着的环境变量：继承名单里的每一项与名单之外的几项
 _HOST_FOR_WORKER_ENV = {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/home/u", "TMPDIR": "/tmp/t",
-                        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv",
+                        "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                         "AWS_REGION": "eu-west-1", "AWS_PROFILE": "host", "AWS_CONFIG_FILE": "/home/u/.aws/config",
                         "BOTO_CONFIG": "/home/u/.boto", "RUN_ID": "from-the-test-process"}
 
 
 @pytest.mark.parametrize("extra, expected", [
-    ({"RUN_ID": "run-1", "LANG": None},
-     {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/home/u", "TMPDIR": "/tmp/t", "LC_ALL": "C.UTF-8",
+    ({"RUN_ID": "run-1", "TMPDIR": None},
+     {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/home/u",
       "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "RUN_ID": "run-1", "AWS_EC2_METADATA_DISABLED": "true",
       "AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull, "BOTO_CONFIG": os.devnull}),
     ({"HOME": "/case/home", "AWS_CONFIG_FILE": "/case/config", "AWS_SHARED_CREDENTIALS_FILE": None},
      {"PATH": "/usr/bin", "PYTHONPATH": "/opt/py", "PYTHONHOME": "/opt/home", "HOME": "/case/home", "TMPDIR": "/tmp/t",
-      "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "AWS_EC2_METADATA_DISABLED": "true",
+      "SYSTEMROOT": "C:\\Windows", "VIRTUAL_ENV": "/opt/venv", "AWS_EC2_METADATA_DISABLED": "true",
       "AWS_CONFIG_FILE": "/case/config", "BOTO_CONFIG": os.devnull}),
 ], ids=["listed-variables-and-the-extras", "the-case-gives-the-aws-files"])
 def test_worker_env_keeps_only_the_listed_variables_points_the_aws_files_to_the_null_device_and_takes_the_extras(monkeypatch, extra,
                                                                                                                   expected):
-    """只继承名单里的变量（测试进程设着的 AWS_REGION、AWS_PROFILE、AWS_CONFIG_FILE、BOTO_CONFIG、RUN_ID 都不传下去），关掉实例元数据，
-    AWS 的配置文件、凭证文件与 boto 配置指向空设备，再加上用例给的：用例给的键以它为准，值为 None 的去掉。这条用例不起子进程，宿主一侧
-    设的 PYTHONHOME 一类不影响别的用例。"""
+    """只继承名单里的变量（测试进程设着的 LANG、LC_ALL、AWS_REGION、AWS_PROFILE、AWS_CONFIG_FILE、BOTO_CONFIG、RUN_ID 都不传下去），
+    关掉实例元数据，AWS 的配置文件、凭证文件与 boto 配置指向空设备，再加上用例给的：用例给的键以它为准，值为 None 的去掉。这条用例不起
+    子进程，宿主一侧设的 PYTHONHOME 一类不影响别的用例。"""
     monkeypatch.delenv("AWS_SHARED_CREDENTIALS_FILE", raising=False)
     for key, value in _HOST_FOR_WORKER_ENV.items():
         monkeypatch.setenv(key, value)
@@ -2843,9 +2843,9 @@ def _covered(name: str, listed) -> bool:
 def environment_guard(root: Path, paths) -> _EnvGuard:
     """环境变量护栏的判定：扫 root 之下的 paths（仓库相对路径）读环境变量的位置（`environment_reads`，另一个模块的常量也从 root 之下
     取），连同 `_ENV_READ_INDIRECTLY` 登记的间接读取，对照测试环境的各张清单。读到的名字由测试环境去掉或固定即算去掉：在
-    `PRODUCTION_SETTINGS`、`AWS_FIXED`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS` 或 `ENVIRONMENT_KEPT` 里，或与其中带 `*` 的一项相配
-    （`AWS_FIXED` 里的 `AWS_*` 即全部 `AWS_` 开头的变量）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的每一项要有读到的名字与它相同
-    或相配。"""
+    `PRODUCTION_SETTINGS`、`AWS_FIXED`、`CACHE_FIXED`、`LIBRARY_SETTINGS`、`INTERPRETER_SETTINGS`、`LOCALE_SETTINGS` 或 `ENVIRONMENT_KEPT`
+    里，或与其中带 `*` 的一项相配（`AWS_FIXED` 里的 `AWS_*` 即全部 `AWS_` 开头的变量）；`PRODUCTION_SETTINGS` 与 `ENVIRONMENT_KEPT` 的
+    每一项要有读到的名字与它相同或相配。"""
     read: dict[str, list[str]] = {}
     unregistered, used = [], set()
     source = _module_sources(root)
@@ -2861,9 +2861,10 @@ def environment_guard(root: Path, paths) -> _EnvGuard:
     for site, (names, _reason) in _ENV_READ_INDIRECTLY.items():
         for name in names:
             read.setdefault(name, []).append(f"{site[0]}（{site[1]}）")
-    from _test_environment import INTERPRETER_SETTINGS, LIBRARY_SETTINGS
+    from _test_environment import CACHE_FIXED, INTERPRETER_SETTINGS, LIBRARY_SETTINGS, LOCALE_SETTINGS
 
-    removed = (*PRODUCTION_SETTINGS, *AWS_FIXED, *LIBRARY_SETTINGS, *INTERPRETER_SETTINGS, *ENVIRONMENT_KEPT)
+    removed = (*PRODUCTION_SETTINGS, *AWS_FIXED, *CACHE_FIXED, *LIBRARY_SETTINGS, *INTERPRETER_SETTINGS, *LOCALE_SETTINGS,
+               *ENVIRONMENT_KEPT)
     return _EnvGuard({name: where for name, where in sorted(read.items()) if not _covered(name, removed)},
                      sorted(entry for entry in (*PRODUCTION_SETTINGS, *ENVIRONMENT_KEPT)
                             if not any(_covered(name, (entry,)) for name in read)),
@@ -2924,12 +2925,12 @@ def test_the_guard_gives_all_four_items_for_a_changed_scan_surface(tmp_path):
 
 def test_names_the_test_environment_handles_by_another_list_are_not_reported(tmp_path, monkeypatch):
     """扫描面的副本里，生产代码新读终端宽度 COLUMNS（在 `LIBRARY_SETTINGS` 里）、警告设置 PYTHONWARNINGS（在 `INTERPRETER_SETTINGS`
-    里）与一个登记在 `ENVIRONMENT_KEPT` 里的名字，`ENVIRONMENT_KEPT` 另登记了一个没有人读的名字：前三个都算已由测试环境处置、不报，
-    护栏只报出登记了、没有人读的那一个。"""
+    里）、locale 的 LC_CTYPE（与 `LOCALE_SETTINGS` 的 `LC_*` 相配）与一个登记在 `ENVIRONMENT_KEPT` 里的名字，`ENVIRONMENT_KEPT` 另登记了
+    一个没有人读的名字：前四个都算已由测试环境处置、不报，护栏只报出登记了、没有人读的那一个。"""
     monkeypatch.setitem(ENVIRONMENT_KEPT, "GHERKAI_KEPT_AND_READ", "这条用例登记的理由")
     monkeypatch.setitem(ENVIRONMENT_KEPT, "GHERKAI_KEPT_BUT_NOT_READ", "这条用例登记的理由")
     paths = _scan_surface_copy(tmp_path, added={"core/gherkai_core/new_reads.py": (
-        "import os\n\n\ndef settings():\n    return (os.environ.get('COLUMNS'), os.environ.get('PYTHONWARNINGS'),\n"
+        "import os\n\n\ndef settings():\n    return (os.environ.get('COLUMNS'), os.environ.get('PYTHONWARNINGS'), os.environ.get('LC_CTYPE'),\n"
         "            os.environ.get('GHERKAI_KEPT_AND_READ'))\n")})
     assert typed(environment_guard(tmp_path, paths)) == _EnvGuard({}, ["GHERKAI_KEPT_BUT_NOT_READ"], [], [])
 

@@ -3265,14 +3265,30 @@ def test_unknown_engine_tag_rejected_at_plan(tmp_path, capsys):
     assert "midsence" in err and "可用" in err
 
 
+def _invalid_choice(said: str, *choices: str):
+    """argparse 以 invalid choice 拒绝命令行时标准错误的期望：said 是这一句的合法值清单之前的全文（连同用法），choices 是合法值。句末
+    括号里的清单由标准库生成，写法随解释器的补丁版本而变（3.13.7 不带引号，3.13.14 带引号），按要素比：这两种写法都认，别的写法不认；
+    其余部分逐字比。"""
+    listed = re.escape(", ".join(f"'{choice}'" for choice in choices)) + "|" + re.escape(", ".join(choices))
+    return matching_text(re.escape(said) + r"\(choose from (?:" + listed + r")\)" + "\n")
+
+
+def test_invalid_choice_accepts_the_listed_choices_with_or_without_quotes():
+    """`_invalid_choice` 的期望认合法值清单的两种写法（带引号、不带引号），不认别的写法（双引号）。"""
+    said = "gherkai plan: error: argument --default-engine: invalid choice: 'midsence' "
+    assert [typed(f"{said}{listed}\n") == _invalid_choice(said, "midscene", "novaact") for listed in (
+        "(choose from 'midscene', 'novaact')", "(choose from midscene, novaact)", '(choose from "midscene", "novaact")')] == [
+        True, True, False]
+
+
 def test_default_engine_flag_has_choices(monkeypatch):
     # --default-engine 拼错被 argparse 拦（退出码 2，最早拦截点 + 报错自带合法值清单）。终端宽度固定，用法占一行
     monkeypatch.setenv("COLUMNS", "500")
-    assert cli_exit(["plan", "x.feature", "--default-engine", "midsence"]) == Exit(2, "", (
+    assert typed(cli_exit(["plan", "x.feature", "--default-engine", "midsence"])) == Exit(2, "", _invalid_choice(
         "usage: gherkai plan [-h] [--config FILE] [--default-job-timeout S] [--default-engine {midscene,novaact}] "
         "[--assertion-votes N] [--scope ID] [--tags TAG[,TAG...]] [--scenario SEL] [--json] [--steps-dir DIR] "
         "[--android-device-arn ARN] [--ios-device-arn ARN] [--expose-local ORIGIN] features [features ...]\n"
-        "gherkai plan: error: argument --default-engine: invalid choice: 'midsence' (choose from 'midscene', 'novaact')\n"))
+        "gherkai plan: error: argument --default-engine: invalid choice: 'midsence' ", "midscene", "novaact"))
 
 
 # ---- max_concurrency 随 definition 走（ADR 0034 机制四）----
@@ -11807,18 +11823,19 @@ _LIST_RUNS_USAGE_AT_200_COLUMNS = (
     "[--prefix P] [--region R] [--profile P]\n")
 
 
-@pytest.mark.parametrize("argv, said", [
-    (["--limit", "0"], "argument --limit: 须为正整数（收到 '0'）"),
-    (["--limit", "-3"], "argument --limit: 须为正整数（收到 '-3'）"),
-    (["--limit", "x"], "argument --limit: 须为正整数（收到 'x'）"),
-    # 这一句是解释器自带的 argparse 的原句，写法随 Python 的版本而变：这里照的是仓库所定的 3.13（3.15 起 invalid choice 之后
-    # 多一句「maybe you meant …?」的建议），升级解释器时按新的原句改
-    (["--status", "paused"],
-     "argument --status: invalid choice: 'paused' (choose from 'passed', 'failed', 'error', 'skipped', 'aborted', 'pending', 'running')"),
+@pytest.mark.parametrize("argv, err", [
+    (["--limit", "0"], f"{_LIST_RUNS_USAGE_AT_200_COLUMNS}gherkai list-runs: error: argument --limit: 须为正整数（收到 '0'）\n"),
+    (["--limit", "-3"], f"{_LIST_RUNS_USAGE_AT_200_COLUMNS}gherkai list-runs: error: argument --limit: 须为正整数（收到 '-3'）\n"),
+    (["--limit", "x"], f"{_LIST_RUNS_USAGE_AT_200_COLUMNS}gherkai list-runs: error: argument --limit: 须为正整数（收到 'x'）\n"),
+    # 这一句是解释器自带的 argparse 的原句。句末括号里的合法值清单随解释器的补丁版本而变，所以按要素比（`_invalid_choice`），
+    # 其余部分逐字比；3.15 起 invalid choice 之后多一句「maybe you meant …?」的建议，升级解释器时按新的原句改
+    (["--status", "paused"], _invalid_choice(
+        f"{_LIST_RUNS_USAGE_AT_200_COLUMNS}gherkai list-runs: error: argument --status: invalid choice: 'paused' ",
+        "passed", "failed", "error", "skipped", "aborted", "pending", "running")),
 ])
-def test_list_runs_rejects_bad_limit_and_status_with_exit_2(argv, said, monkeypatch):
+def test_list_runs_rejects_bad_limit_and_status_with_exit_2(argv, err, monkeypatch):
     monkeypatch.setenv("COLUMNS", "200")
-    assert cli_exit(["list-runs", *argv]) == Exit(2, "", f"{_LIST_RUNS_USAGE_AT_200_COLUMNS}gherkai list-runs: error: {said}\n")
+    assert typed(cli_exit(["list-runs", *argv])) == Exit(2, "", err)
 
 
 def test_list_runs_reads_report_dir_from_the_project_config_file(tmp_path, monkeypatch):

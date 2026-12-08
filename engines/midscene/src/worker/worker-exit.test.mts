@@ -370,19 +370,22 @@ function withHostEnv<T>(set: Record<string, string>, fn: () => T): T {
   }
 }
 
-const INHERITED = { PATH: "/p", HOME: "/h", TMPDIR: "/t", LANG: "C.UTF-8", LC_ALL: "C", NODE_OPTIONS: "--no-warnings" };
+const INHERITED = { PATH: "/p", HOME: "/h", TMPDIR: "/t", NODE_OPTIONS: "--no-warnings" };
+// 测试进程里设着、workerEnv 不继承的 locale 变量
+const LOCALE = { LANG: "C.UTF-8", LC_ALL: "C" };
 
 test("workerEnv 只继承列出的变量，关掉实例元数据的凭证查询，共享的 AWS 配置文件与凭证文件指向空设备，再加上给出的；值为 undefined 的去掉", () => {
-  const got = withHostEnv({ ...INHERITED, AWS_REGION: "eu-west-1", MIDSCENE_MODEL_ID: "m" },
+  const got = withHostEnv({ ...INHERITED, ...LOCALE, AWS_REGION: "eu-west-1", MIDSCENE_MODEL_ID: "m" },
     () => workerEnv({ RUN_ID: "run-1", PATH: undefined }));
   assert.deepStrictEqual(got, {
-    HOME: "/h", TMPDIR: "/t", LANG: "C.UTF-8", LC_ALL: "C", NODE_OPTIONS: "--no-warnings", AWS_EC2_METADATA_DISABLED: "true",
+    HOME: "/h", TMPDIR: "/t", NODE_OPTIONS: "--no-warnings", AWS_EC2_METADATA_DISABLED: "true",
     AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null", RUN_ID: "run-1",
   });
 });
 
-test("workerEnv 不继承测试进程里设着的 AWS 凭证、共享文件的位置与 RUN_ID", () => {
-  const got = withHostEnv({ ...INHERITED, AWS_ACCESS_KEY_ID: "AKIAHOSTEXAMPLE", AWS_CONFIG_FILE: "/host/config", RUN_ID: "host" }, () => workerEnv());
+test("workerEnv 不继承测试进程里设着的 locale 变量、AWS 凭证、共享文件的位置与 RUN_ID", () => {
+  const got = withHostEnv({ ...INHERITED, ...LOCALE, AWS_ACCESS_KEY_ID: "AKIAHOSTEXAMPLE", AWS_CONFIG_FILE: "/host/config", RUN_ID: "host" },
+    () => workerEnv());
   assert.deepStrictEqual(got, {
     ...INHERITED, AWS_EC2_METADATA_DISABLED: "true", AWS_CONFIG_FILE: "/dev/null", AWS_SHARED_CREDENTIALS_FILE: "/dev/null",
   });

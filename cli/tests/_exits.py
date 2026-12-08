@@ -1008,9 +1008,10 @@ class WorkerExit(NamedTuple):
     err: str | bytes
 
 
-# 起 worker 子进程时从测试进程继承的环境变量：解释器与模块的位置、语言与临时目录。其余（AWS 凭证、区域、RUN_ID……）由用例显式给出，
-# 结果不随执行测试的机器上设了什么而变
-_INHERITED_ENV = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "VIRTUAL_ENV")
+# 起 worker 子进程时从测试进程继承的环境变量：解释器与模块的位置、临时目录。其余（AWS 凭证、区域、RUN_ID……）由用例显式给出，
+# 结果不随执行测试的机器上设了什么而变。locale 的变量不继承：子进程在缺省 locale 下执行，与继承测试进程环境起的子进程相同（测试环境
+# 在每条用例开始之前去掉它们，见 `_test_environment.py` 的 `LOCALE_SETTINGS`）
+_INHERITED_ENV = ("PATH", "PYTHONPATH", "PYTHONHOME", "HOME", "TMPDIR", "SYSTEMROOT", "VIRTUAL_ENV")
 # AWS SDK 缺省读的配置文件与凭证文件：`~/.aws/config`、`~/.aws/credentials`，与 botocore 另读的 boto 配置（`~/.boto`、`/etc/boto.cfg`）。
 # HOME 是继承的，子进程里的 SDK 因此读得到执行测试的机器上的区域与凭证，所以都指向空设备（测试进程里同一组指向空文件，见
 # `_test_environment.py` 的 `_no_real_aws_credentials`）

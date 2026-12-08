@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from _doc_rules import REPO
-from _exits import WorkerExit, json_doc, process_exit
+from _exits import WorkerExit, json_doc, matching_text, process_exit, typed
 
 TOOL = REPO / "tools" / "codex_review.py"
 METHOD_DOC = REPO / "docs" / "ai-eng" / "peer-review.md"
@@ -130,12 +130,23 @@ def _sent(out: Path, *, code: int = 0, session: bool = True) -> WorkerExit:
     return WorkerExit(code, ("session id: 0199-abc\n" if session else "") + f"{out}\n", "")
 
 
+_USAGE = ("usage: codex_review.py [-h] --round {first,followup} --brief BRIEF --out OUT\n"
+          "                       [--resume 会话 id] [--log LOG] [--model MODEL]\n"
+          "                       [--effort EFFORT]\n")
+
+
 def _usage_error(message: str) -> WorkerExit:
     """argparse 拒绝命令行时的整份出口：退出码 2，标准错误是用法与那一句报错。"""
-    return WorkerExit(2, "", ("usage: codex_review.py [-h] --round {first,followup} --brief BRIEF --out OUT\n"
-                              "                       [--resume 会话 id] [--log LOG] [--model MODEL]\n"
-                              "                       [--effort EFFORT]\n"
-                              f"codex_review.py: error: {message}\n"))
+    return WorkerExit(2, "", f"{_USAGE}codex_review.py: error: {message}\n")
+
+
+def _invalid_round(value: str) -> WorkerExit:
+    """--round 取了 first、followup 之外的 value 时 argparse 拒绝命令行的整份出口：退出码 2，标准错误是用法与 invalid choice 那一句。
+    句末括号里的合法值清单由标准库生成，写法随解释器的补丁版本而变（3.13.7 不带引号，3.13.14 带引号），按要素比：这两种写法都认，
+    别的写法不认；这一句的其余部分与用法逐字比。"""
+    return WorkerExit(2, "", matching_text(
+        re.escape(f"{_USAGE}codex_review.py: error: argument --round: invalid choice: '{value}' ")
+        + r"\(choose from (?:" + re.escape("'first', 'followup'") + "|" + re.escape("first, followup") + r")\)" + "\n"))
 
 
 def _call(out: Path, mode: str, sent: bytes, *options: str) -> dict:
@@ -293,17 +304,24 @@ def test_resume_with_first_round_is_a_usage_error(tmp_path, env):
         "--resume 只能与 --round followup 同用：续接的是同一受审对象上一轮的会话，新对象的首轮用全新会话"), None, None)
 
 
-@pytest.mark.parametrize(("round_args", "error"), [
-    ((), "the following arguments are required: --round"),
-    (("--round", "second"), "argument --round: invalid choice: 'second' (choose from 'first', 'followup')"),
-    (("--round", "resume"), "argument --round: invalid choice: 'resume' (choose from 'first', 'followup')"),
-    (("--round",), "argument --round: expected one argument"),
+@pytest.mark.parametrize(("round_args", "rejected"), [
+    ((), _usage_error("the following arguments are required: --round")),
+    (("--round", "second"), _invalid_round("second")),
+    (("--round", "resume"), _invalid_round("resume")),
+    (("--round",), _usage_error("argument --round: expected one argument")),
 ])
-def test_round_must_be_first_or_followup(tmp_path, env, round_args, error):
+def test_round_must_be_first_or_followup(tmp_path, env, round_args, rejected):
     brief = _brief(tmp_path, GOOD_FOLLOWUP)
     out = tmp_path / "out.md"
     got = _run(env, *round_args, "--brief", str(brief), "--out", str(out))
-    assert (got, _record(tmp_path), _text(Path(f"{out}.log"))) == (_usage_error(error), None, None)
+    assert typed((got, _record(tmp_path), _text(Path(f"{out}.log")))) == (rejected, None, None)
+
+
+def test_the_listed_choices_of_an_invalid_round_are_accepted_with_or_without_quotes():
+    """`_invalid_round` 的期望认合法值清单的两种写法（带引号、不带引号），不认别的写法（双引号）。"""
+    said = f"{_USAGE}codex_review.py: error: argument --round: invalid choice: 'second' "
+    assert [typed(WorkerExit(2, "", f"{said}{listed}\n")) == _invalid_round("second") for listed in (
+        "(choose from 'first', 'followup')", "(choose from first, followup)", '(choose from "first", "followup")')] == [True, True, False]
 
 
 @pytest.mark.parametrize(("text", "mode", "missing"), [

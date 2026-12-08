@@ -555,8 +555,9 @@ _HOST_INTERPRETER_SETTINGS = {
 
 def test_the_interpreter_settings_of_the_host_reach_no_child_but_stay_in_the_test_process(tmp_path):
     """宿主为解释器设了警告、开发模式、编码、缓冲、导入记录、内存统计、优化、回溯的位置与整数位数上限：用例开始时这些变量都不在，用例
-    起的、继承它的环境的 Python 子进程按缺省设置执行（标准输出是 UTF-8、写不出的字符即报错、没有警告选项、不在开发模式、不去掉 assert、
-    整数位数上限是缺省的 4300、标准错误为空）；测试进程自己启动时已按它们生效的开发模式、警告选项与优化级别不变，这是测试环境保证不了的那一部分。"""
+    起的、继承它的环境的 Python 子进程按缺省设置执行（缺省 locale 下标准输出是 UTF-8、错误处置是 surrogateescape，没有警告选项、不在
+    开发模式、不去掉 assert、整数位数上限是缺省的 4300、标准错误为空）；测试进程自己启动时已按它们生效的开发模式、警告选项与优化级别
+    不变，这是测试环境保证不了的那一部分。"""
     cases = f'''def test_probe():
     import subprocess, sys
     child = subprocess.run([sys.executable, "-c", "import sys; print(sys.stdout.encoding, sys.stdout.errors, sys.warnoptions, "
@@ -570,7 +571,32 @@ def test_the_interpreter_settings_of_the_host_reach_no_child_but_stay_in_the_tes
                 "PYTHONMALLOCSTATS": None, "PYTHONNODEBUGRANGES": None, "PYTHONOPTIMIZE": None, "PYTHONPROFILEIMPORTTIME": None,
                 "PYTHONUNBUFFERED": None, "PYTHONUTF8": None, "PYTHONVERBOSE": None, "PYTHONWARNDEFAULTENCODING": None,
                 "PYTHONWARNINGS": None},
-        "child": [0, "utf-8 strict [] False 0 4300\n", ""], "this process": [True, ["default"], 1]}])
+        "child": [0, "utf-8 surrogateescape [] False 0 4300\n", ""], "this process": [True, ["default"], 1]}])
+
+
+# 宿主选定 locale 的各项：取的 locale 名执行测试的机器上不一定装着
+_HOST_LOCALE_SETTINGS = {"LANG": "zh_CN.UTF-8", "LC_ALL": "en_US.UTF-8", "LC_CTYPE": "en_US.UTF-8", "LANGUAGE": "zh_CN:en"}
+
+
+def test_the_locale_of_the_host_reaches_no_child_whether_it_inherits_the_environment_or_is_given_worker_env(tmp_path):
+    """宿主设了 LANG、LC_ALL、LC_CTYPE 与 LANGUAGE：用例开始时这些变量都不在；继承用例环境的 Python 子进程与经 `worker_env` 起的 Python
+    子进程都在缺省 locale 下执行，标准流的设置相同（标准输入与标准输出是 UTF-8、错误处置是 surrogateescape，标准错误是 UTF-8、错误处置
+    是 backslashreplace）。"""
+    cases = f'''def test_probe():
+    import subprocess, sys
+    from _exits import worker_env
+    shown = [sys.executable, "-c", "import sys; print(sys.stdin.encoding, sys.stdin.errors, sys.stdout.encoding, sys.stdout.errors, "
+             "sys.stderr.encoding, sys.stderr.errors)"]
+    inherited = subprocess.run(shown, stdin=subprocess.DEVNULL, capture_output=True)
+    given = subprocess.run(shown, stdin=subprocess.DEVNULL, capture_output=True, env=worker_env())
+    note({{"env": {{k: os.environ.get(k) for k in {sorted(_HOST_LOCALE_SETTINGS)!r}}},
+          "inherited": [inherited.returncode, inherited.stdout.decode("utf-8"), inherited.stderr.decode("utf-8")],
+          "worker_env": [given.returncode, given.stdout.decode("utf-8"), given.stderr.decode("utf-8")]}})
+'''
+    default_locale = [0, "utf-8 surrogateescape utf-8 surrogateescape utf-8 backslashreplace\n", ""]
+    assert _probed(tmp_path, cases, _host(**_HOST_LOCALE_SETTINGS)) == (0, [{
+        "env": {"LANG": None, "LANGUAGE": None, "LC_ALL": None, "LC_CTYPE": None}, "inherited": default_locale,
+        "worker_env": default_locale}])
 
 
 def test_the_settings_that_locate_code_stay_and_reach_the_children(tmp_path):
@@ -596,6 +622,35 @@ def test_the_settings_that_locate_code_stay_and_reach_the_children(tmp_path):
         "env": {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONPATH": path, "PYTHONPYCACHEPREFIX": pycache,
                 "PYTHONSAFEPATH": "1", "PYTHONUSERBASE": userbase},
         "child": [0, f"marked True 1 True {pycache} {userbase}\n", ""]}])
+
+
+# ── CDK 环境查询缓存的位置 ────────────────────────────────────────────────────
+
+def test_the_cdk_context_cache_of_a_case_is_neither_under_the_home_nor_where_the_host_points(tmp_path):
+    """宿主的家目录里有一份 `~/.cache/gherkai/cdk-context/gherkai-cdk.context.json`，宿主另设的 XDG_CACHE_HOME 指向的目录里也有一份：
+    前后两条用例里，部署取的缓存位置（`context_cache_path("gherkai-")`）都在 pytest 临时目录之下、各是各的，不在那两处，那里没有文件。"""
+    home, host_cache = tmp_path / "host-home", tmp_path / "host-cache"
+    for cached in (home / ".cache" / "gherkai" / "cdk-context" / "gherkai-cdk.context.json",
+                   host_cache / "gherkai" / "cdk-context" / "gherkai-cdk.context.json"):
+        cached.parent.mkdir(parents=True)
+        cached.write_text("{}\n", encoding="utf-8")
+    cases = '''def _cache():
+    from gherkai_deploy_aws.cli import context_cache_path
+    path = context_cache_path("gherkai-")
+    return [str(path), path.exists()]
+
+
+def test_a():
+    note({"a": _cache()})
+
+
+def test_b():
+    note({"b": _cache()})
+'''
+    case_cache = tmp_path / "basetemp" / "xdg-cache"
+    assert _probed(tmp_path, cases, _host(HOME=str(home), XDG_CACHE_HOME=str(host_cache))) == (0, [
+        {"a": [str(case_cache / "1" / "gherkai" / "cdk-context" / "gherkai-cdk.context.json"), False]},
+        {"b": [str(case_cache / "2" / "gherkai" / "cdk-context" / "gherkai-cdk.context.json"), False]}])
 
 
 # ── Nova Act worker 在导入时读的常量与它的停止状态 ────────────────────────────
