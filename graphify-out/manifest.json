@@ -3582,9 +3582,9 @@
     "semantic_hash": ""
   },
   "cli/tests/test_test_environment.py": {
-    "mtime": 1796710776.098232,
-    "seen": 1796710783.5649338,
-    "ast_hash": "d4c0a7d5358959e04aa91ad5ed5136b2",
+    "mtime": 1796717670.9572623,
+    "seen": 1796717756.570525,
+    "ast_hash": "abca946ad9a72ed7a1f784ef8ff229f2",
     "semantic_hash": ""
   },
   "engines/fixtures/json-lines-cases.json": {

@@ -253,11 +253,12 @@ def _below_the_http_session(monkeypatch):
 
 
 def _host(**settings: str) -> dict[str, str]:
-    """宿主的环境：这个测试进程里的环境去掉 `AWS_` 开头的、BOTO_CONFIG、HOME、`GHERKAI_` 开头的与 pytest 的设置，再加上 settings。
-    HOME 由 `_probed` 另给（settings 里给出的优先）：执行测试那台机器 HOME 下的 AWS 配置文件不读进探针，带 `integration` 标记、不替换
-    配置文件的探针的结论因此不随机器而变。"""
+    """宿主的环境：这个测试进程里的环境去掉 `AWS_` 开头的、BOTO_CONFIG、HOME、`GHERKAI_` 开头的、pytest 的设置与持续集成环境的标记
+    （CI、BUILD_NUMBER），再加上 settings。HOME 由 `_probed` 另给（settings 里给出的优先）：执行测试那台机器 HOME 下的 AWS 配置文件
+    不读进探针，带 `integration` 标记、不替换配置文件的探针的结论因此不随机器而变。持续集成环境的标记不带进探针的会话：pytest 读到
+    它们时给出不截断的断言差异，探针里比对 pytest 自己那段说明的一格就随「是不是在持续集成环境里执行」而变。"""
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("AWS_", "GHERKAI_", "PYTEST_")) and k not in ("BOTO_CONFIG", "HOME")}
+           if not k.startswith(("AWS_", "GHERKAI_", "PYTEST_")) and k not in ("BOTO_CONFIG", "HOME", "CI", "BUILD_NUMBER")}
     return {**env, **settings}
 
 
