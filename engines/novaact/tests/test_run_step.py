@@ -391,7 +391,7 @@ def test_act_non_network_is_engine_error(captured):
 def test_error_message_folds_the_class_name_into_one_line(captured, name, base, raised, error_type, message):
     nova = _FakeNova(act_raises=type(name, (base,), {})(raised))
     r = rs._run_step(nova, "sc:0", _step("When", '"做事"'), 1, captured)
-    assert (r, nova.calls, list(captured)) == ("error", [("act", "做事")], [
+    assert typed((r, nova.calls, list(captured))) == ("error", [("act", "做事")], [
         {"type": "step_started", "scenarioId": "sc:0", "stepIndex": 0},
         {"type": "step_done", "scenarioId": "sc:0", "stepIndex": 0, "status": "error", "errorType": error_type,
          "message": message},

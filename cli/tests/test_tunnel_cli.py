@@ -41,7 +41,8 @@ from gherkai_runtime import tunnel as gtunnel
 
 from _backend_data_versions import stub_backend_data_versions, with_interface
 from _exits import (
-    call_exit, CallExit, cli_exit, Dir, Exit, File, json_doc, KEEP_OPEN, matching, matching_text, parse_output, process_exit,
+    aws_requests, call_exit, CallExit, cli_exit, Dir, Exit, File, json_doc, KEEP_OPEN, matching, matching_text, parse_output,
+    process_exit,
     raised_exit, Raised, running_process, tree, Tree, typed, wait_for_path, WorkerExit,
 )
 from _inline_children import daemon_logs, inline_children  # noqa: F401 —— 夹具：后台进程在线程里执行
@@ -1142,19 +1143,20 @@ def _stopped_waiting(reports: Path) -> str:
             f"查过之后照常建立并执行。请先用 gherkai list-runs --backend local --report-dir {reports} 确认，再决定是否重新提交。")
 
 
-def test_ctrl_c_while_waiting_lets_the_advancer_see_submit_gone_before_building_the_run(tmp_path, inline_children,
-                                                                                       tunnel_service, advanced,
-                                                                                       interrupt_submit):
+def test_ctrl_c_while_waiting_lets_the_advancer_see_submit_gone_before_building_the_run(tmp_path, monkeypatch,
+                                                                                       inline_children, tunnel_service,
+                                                                                       advanced, interrupt_submit):
     """Ctrl-C 落在后台推进进程起隧道期间（它查 submit 是否还在之前）：提交进程关闭标准输入、说明已停止等待、以 130 结束；后台推进进程
     查到标准输入读到文件结束，不建 run、不输出，关闭会话、以 2 退出。"""
     marker = "已停止等待提交结果。"
     tunnel_service.on_start = interrupt_submit(marker)
     reports = tmp_path / "reports"
+    requests = aws_requests(monkeypatch)
     got = cli_exit(_local_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
     assert got == Exit(130, "", "plan: 1 job(s)  (default_engine=novaact)\n" + _stopped_waiting(reports) + "\n")
     assert inline_children.only().returncode == 2
-    assert _run_dirs(reports) == [] and advanced == [] and tunnel_service.closed
+    assert _run_dirs(reports) == [] and advanced == [] and tunnel_service.closed and requests == []
 
 
 def _interrupted_local_submit_after_the_built_report(tmp_path, monkeypatch, inline_children, advanced, interrupt) -> Exit:
@@ -1168,11 +1170,12 @@ def _interrupted_local_submit_after_the_built_report(tmp_path, monkeypatch, inli
     monkeypatch.setattr(compose, "now", lambda: T0)
     installed_as(monkeypatch, "1.5.0")
     reports = tmp_path / "reports"
+    requests = aws_requests(monkeypatch)
     got = cli_exit(_local_submit_argv(tmp_path, "--expose-local", ORIGIN))
     inline_children.settle()
     assert _run_dirs(reports) == [reports / FIXED_RUN_ID]
     assert typed([meta for _advancer, meta in advanced]) == typed([_built_run_meta(tmp_path / "t.feature", through_tunnel=True)])
-    assert inline_children.only().returncode == 0
+    assert inline_children.only().returncode == 0 and requests == []   # 本机后端的提交不发 AWS 请求
     return got
 
 
@@ -2191,8 +2194,8 @@ def _daemon_log_watched_to_the_end() -> dict[str, str]:
 
 
 def _cloud_submission(feature: Path, *, tunneled: bool) -> tuple:
-    """云端 submit 建成时写下的提交记录整份，按 (头那一条写入, 运行态那一条写入, 头里的 meta_json 读成的值, 产物桶里 jobs 对象的那次
-    写入, jobs 对象的正文读成的值) 排列；两次写入里另列的那一项不在其中。前提：输入经 `_fix_cloud_submission` 固定，前缀取缺省、区域
+    """云端 submit 建成时写下的提交记录整份，按 (为哪几张表建了句柄, 头那一条写入, 运行态那一条写入, 头里的 meta_json 读成的值, 产物桶里
+    jobs 对象的那次写入, jobs 对象的正文读成的值) 排列：提交只为 runs 表建句柄，两条写入都落在它上面；两次写入里另列的那一项不在其中。前提：输入经 `_fix_cloud_submission` 固定，前缀取缺省、区域
     us-east-1、不带 profile，`_patch_cloud_handles` 的替身解析到 base 变体；feature 是 `_write_feature` 写的那一份。带隧道时 job 里的
     地址已映射成公网地址，请求头与预热地址只在头里；头里的 jobs_ref 指向这一次写下的那个 jobs 对象。"""
     revision = "arn:aws:ecs:us-east-1:111122223333:task-definition/gherkai-novaact-worker:7"
@@ -2211,7 +2214,7 @@ def _cloud_submission(feature: Path, *, tunneled: bool) -> tuple:
     jobs = [{"scope_id": f"{feature}:2", "scope_name": "s", "engine": "novaact",
              "scenarios": [{"id": f"{feature}:2", "name": "s", "steps": [{"index": 0, "keyword": "When", "text": f'"打开 {url}"'}]}],
              "assertion_votes": 1, "timeout_s": 300.0, "target": {"device": "desktop", "ui_kind": "web"}, "device_request": None}]
-    return head_item, state_item, head, jobs_put, jobs
+    return ["gherkai-runs"], head_item, state_item, head, jobs_put, jobs
 
 
 def _written_cloud_submission(made: dict, fake_s3) -> tuple:
@@ -2221,7 +2224,7 @@ def _written_cloud_submission(made: dict, fake_s3) -> tuple:
     [jobs_put] = [dict(put) for put in fake_s3.puts]
     head = json_doc(head_item.pop("meta_json"), end="")
     jobs = json_doc(jobs_put.pop("Body").decode("utf-8"), end="")
-    return head_item, state_item, head, jobs_put, jobs
+    return [table.name for table in made["ddb_tables"]], head_item, state_item, head, jobs_put, jobs
 
 
 @pytest.mark.parametrize("expose", [True, False], ids=["tunneled", "plain"])

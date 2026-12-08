@@ -8619,12 +8619,13 @@ class _EventsClient:
     """云端 events 表的低层 DynamoDB client 替身，经 `compose._make_ddb_client` 交给真实的 `DdbEventLog`：`query` 按
     ExpressionAttributeValues 里的分区键（`run_id#scope_id`，原始形态）分流，只交出所查 scope 的条目，形态与 worker 写的相同（seq、
     body、expires_at 三项，都带类型标记）。列表的先后即书写序：字符串原样作为 body，字典补上 scopeId 之后写成一行，`_RawEntry` 的属性
-    原样交出。`failing` 里的 scope 被查到时抛出给定的异常。所查的分区键依次记在 `queried` 里。"""
+    原样交出。`failing` 里的 scope 被查到时抛出给定的异常。所查的分区键依次记在 `queried` 里，每次查询的表名依次记在 `tables` 里。"""
 
     def __init__(self, monkeypatch, lines_by_scope: dict, *, failing: "dict | None" = None):
         self.lines = lines_by_scope
         self.failing = failing or {}
         self.queried: list = []
+        self.tables: list = []
         monkeypatch.setattr(m.compose, "_make_ddb_client", lambda **kw: self)
 
     def query(self, **kwargs):
@@ -8632,6 +8633,7 @@ class _EventsClient:
 
         pk = kwargs["ExpressionAttributeValues"][":pk"]["S"]
         self.queried.append(pk)
+        self.tables.append(kwargs["TableName"])
         scope_id = pk.split("#", 1)[1]
         if scope_id in self.failing:
             raise self.failing[scope_id]
@@ -8699,7 +8701,7 @@ def test_explain_cloud_says_only_that_the_events_table_was_not_found(monkeypatch
     hint = (f"{_NOT_RECOVERED_WITH_SESSIONS}云端没有找到用 --prefix='vfy-' 拼出的 events 表 vfy-events"
             + (f"；{_CHECK_ON_THE_DEVICE_CONSOLE}" if kind == "device" else ""))
     got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
-    assert client.queried == ["r#d"]
+    assert (client.tables, client.queried) == (["vfy-events"], ["r#d"])   # 查的就是说明里点名的那张表
     if kind == "device":
         scope_d = _explain_scope_d_json(message=_ADVANCER_EXITED_ABORTED_TEXT, aborted_hint=hint, recovered_steps=0, sessions=[],
                                         device_observed_s=None, device_observed_missing=None, sessions_source=None,
@@ -8719,6 +8721,7 @@ def test_explain_cloud_says_only_that_the_events_table_was_not_found(monkeypatch
         (2, "诊断细节见 worker 日志"),
         (2, hint),
         *_unrecorded_scenario_nodes(2)])], "")
+    assert (client.tables, client.queried) == (["vfy-events", "vfy-events"], ["r#d", "r#d"])   # 文本的那一次同样只查这张表
 
 
 def test_explain_cloud_events_table_not_found_gives_every_job_of_the_read_the_same_reason(monkeypatch):
@@ -8734,7 +8737,7 @@ def test_explain_cloud_events_table_not_found_gives_every_job_of_the_read_the_sa
     not_found = ClientError({"Error": {"Code": "ResourceNotFoundException", "Message": "Requested resource not found"}}, "Query")
     client = _EventsClient(monkeypatch, {}, failing={"d": not_found, "v": not_found})
     got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
-    assert client.queried == ["r#d"]
+    assert (client.tables, client.queried) == (["vfy-events"], ["r#d"])
     reason = "云端没有找到用 --prefix='vfy-' 拼出的 events 表 vfy-events"
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [
         _explain_scope_d_json(message=_ADVANCER_EXITED_ABORTED_TEXT,
@@ -8758,8 +8761,9 @@ def test_explain_cloud_denied_query_on_the_events_table_keeps_the_sentence_that_
                         lambda **kw: _explain_cloud_stores(None, state, definitions=(_device_explain_job("d"),)))
     _fix_now(monkeypatch)
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, "Query")
-    _EventsClient(monkeypatch, {}, failing={"d": denied})
+    client = _EventsClient(monkeypatch, {}, failing={"d": denied})
     got = cli_exit([*_EXPLAIN_CLOUD_ARGV, "--json"])
+    assert (client.tables, client.queried) == (["vfy-events"], ["r#d"])
     reason = ("云端事件流记录读取失败（events 表 vfy-events 不可达或缺读权限）：An error occurred (AccessDeniedException) when calling "
               "the Query operation: not authorized。排除网络、凭证与权限问题之后重新执行 explain")
     assert (got.code, json_doc(got.out), got.err) == (0, {"run_id": "r", "status": "aborted", "scopes": [_explain_scope_d_json(

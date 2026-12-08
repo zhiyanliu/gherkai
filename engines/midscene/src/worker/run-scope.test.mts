@@ -496,8 +496,11 @@ for (const [name, theStep, ballots, aiCalls, done] of [
       deterministic(String.raw`^购物车\n数量是 (?<n>\d+)$`, () => { throw new DeterministicAssertion(""); },
         { description: "测试：确定性断言", example: "Then 购物车数量是 2", keywords: ["Then"] });
       const { agent, calls } = fakeAgent([...ballots]);
-      const r = await runStep(await desktopSeam(agent), "sc:0", theStep, 1, testSink);
-      assert.deepStrictEqual({ r, calls, events: events() }, { r: done.status, calls: [...aiCalls], events: stepEvents(done) });
+      const seam = await desktopSeam(agent);
+      let r: string | undefined;
+      const stderr = await captureStderr(async () => { r = await runStep(seam, "sc:0", theStep, 1, testSink); });
+      assert.deepStrictEqual({ r, calls, events: events(), stderr },
+        { r: done.status, calls: [...aiCalls], events: stepEvents(done), stderr: "" });
     } finally {
       _restore(saved);
     }
@@ -1926,12 +1929,15 @@ test("设备上判为 failed 的确定性 step：断言的说明折成一行，e
   try {
     const trace: string[] = [];
     const { seam, sink, events } = deviceSeam(trace);
-    const hook = evidenceHook(trace);
-    const r = await runStep(seam, "sc:0", step("Then", "购物车数量是 3"), 1, sink, hook);
+    // 证据的日志照生产的接法写到标准错误（run-scope.mts 把模块的 log 交给它）：这一步没有超出上限的说明，标准错误为空
+    const hook = { ...evidenceHook(trace), logFn: (line: string) => { process.stderr.write(`${line}\n`); } };
+    let r: string | undefined;
+    const stderr = await captureStderr(async () => { r = await runStep(seam, "sc:0", step("Then", "购物车数量是 3"), 1, sink, hook); });
     const message = "购物车数量不对 3 !== 2";
-    assert.deepStrictEqual({ r, events, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
+    assert.deepStrictEqual({ r, events, stderr, evidence: jsonValue(readText(evidencePath(hook.runDir))) }, {
       r: "failed",
       events: stepEvents({ status: "failed", errorType: "assertion_failed", message, reportRefs: evidenceRefs(hook.runDir) }),
+      stderr: "",
       evidence: deviceEvidence("Then", "购物车数量是 3",
         { status: "failed", message, step_kind: "deterministic", url: null, url_missing: "no_web_context", acts: [] }),
     });

@@ -53,11 +53,11 @@ _IMPLS = [
 
 @pytest.mark.parametrize("one_line", _IMPLS)
 def test_secrets_are_redacted_before_the_text_is_folded(one_line):
-    """先对整段原文脱敏、再分行与折叠（第 1 步）：脱敏夹具的每条样本一行化之后与它的期望一行化之后相同，令牌或签名参数的值里带
-    U+0085、U+FEFF 一类字符的样本因此整段盖住（先折叠时它们变成空格，令牌的后半段露在外面）；对一行化夹具的每条输入，一行化原文与
-    一行化脱敏之后的原文相同。不截断时一行化的结果再脱敏不变。"""
+    """先对整段原文脱敏、再分行与折叠（第 1 步）：脱敏夹具的每条样本一行化之后恰是夹具里写出的脱敏结果（样本都是一行、没有要折叠
+    的空白，脱敏结果就是一行化的整份结果），令牌或签名参数的值里带 U+0085、U+FEFF 一类字符的样本因此整段盖住（先折叠时它们变成
+    空格，令牌的后半段露在外面）；对一行化夹具的每条输入，一行化原文与一行化脱敏之后的原文相同。不截断时一行化的结果再脱敏不变。"""
     for raw, redacted in REDACTION_CASES:
-        assert one_line(raw) == one_line(redacted), raw
+        assert one_line(raw) == redacted, raw
     for text in [raw for raw, _ in REDACTION_CASES] + [c["input"] for c in CASES]:
         got = one_line(text)
         assert got == one_line(redact_secrets(text)), text

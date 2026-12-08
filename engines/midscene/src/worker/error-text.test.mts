@@ -36,10 +36,11 @@ test("oneLineError: 跨语言夹具逐条相等（两引擎每份一行化实现
 
 for (const lines of ["first", "all"] as const) {
   test(`oneLineError: 先对整段原文脱敏、再分行与折叠（取行 ${lines}，不截断）`, () => {
-    // 脱敏夹具的每条样本一行化之后与它的期望一行化之后相同：令牌或签名参数的值里带 U+0085、U+FEFF 一类字符的样本因此整段盖住
-    // （先折叠时它们变成空格，令牌的后半段露在外面）。对一行化夹具的每条输入，一行化原文与一行化脱敏之后的原文相同；结果再脱敏不变
+    // 脱敏夹具的每条样本一行化之后恰是夹具里写出的脱敏结果（样本都是一行、没有要折叠的空白，脱敏结果就是一行化的整份结果）：令牌或
+    // 签名参数的值里带 U+0085、U+FEFF 一类字符的样本因此整段盖住（先折叠时它们变成空格，令牌的后半段露在外面）。对一行化夹具的每条
+    // 输入，一行化原文与一行化脱敏之后的原文相同；结果再脱敏不变
     for (const [raw, redacted] of REDACTION_CASES) {
-      assert.equal(oneLineError(raw, null, lines), oneLineError(redacted, null, lines), JSON.stringify(raw));
+      assert.equal(oneLineError(raw, null, lines), redacted, JSON.stringify(raw));
     }
     for (const text of [...REDACTION_CASES.map(([raw]) => raw), ...CASES.map((c) => c.input)]) {
       const got = oneLineError(text, null, lines);

@@ -142,6 +142,7 @@ def _patch_cloud_handles(monkeypatch, record, *, preflight_err=None, variant_err
     def fake_make_ddb(table, *, region, profile):
         record.append(("make", "ddb_table", table, region, profile))
         t = _FakeTable(record)
+        t.name = table   # 这个句柄是为哪张表建的：要核写入落在哪张表上的用例取它
         made["ddb_tables"].append(t)
         return t
 
@@ -2744,13 +2745,14 @@ def test_doctor_that_checks_the_cloud_because_of_a_prefix_against_the_rule_exits
 def test_cloud_command_with_a_prefix_that_follows_the_rule_goes_on_with_the_same_prefix(tmp_path, monkeypatch, command, given):
     # 解析出的前缀合规则（含恰好 47 个字符的）时走过入口检查、到开头的数据版本比对，比对拿到的云端目标用的是入口核过的同一个解析值；
     # 被它盖住的低的一层不合规则也不拦它。替身记下前缀、以退出码 2 结束且不写字，所以标准输出为空，标准错误只有 submit 在这之前给出的
-    # plan 一行
+    # plan 一行；到这一步为止没有发出 AWS 请求（数据版本比对是云端命令的第一次读）
     reached: list = []
     monkeypatch.setattr(m, "_cloud_data_versions_gate", lambda target: (reached.append(target.prefix), 2)[1])
     extra, _origin = _give_prefixes(given, tmp_path, monkeypatch)
+    requests = aws_requests(monkeypatch)
     got = cli_exit([*_DEPLOYMENT_PREFIX_ARGV[command](tmp_path), *extra])
     before = "plan: 1 job(s)  (default_engine=novaact)\n" if command == "submit" else ""
-    assert (got, reached) == (Exit(2, "", before), [given[0][1]])
+    assert (got, reached, requests) == (Exit(2, "", before), [given[0][1]], [])
 
 
 # 本机后端下用到部署前缀的各条命令（不给 --backend，缺省即本机）与它照常给出的出口：报告目录是空的；submit 给出一个不存在的 steps 目录，
